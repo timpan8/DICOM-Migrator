@@ -1,0 +1,2 @@
+# Keep every file byte for byte, so that the checksum of the program holds
+* -text

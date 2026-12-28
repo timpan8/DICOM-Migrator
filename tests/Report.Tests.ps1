@@ -1,0 +1,103 @@
+# The report: counts through scan, send, compare, send again, change, restart, crash and damage. Invented files, a test PACS on this computer only
+param([string]$Work = (Join-Path $env:TEMP 'dm-report'), [int]$Port = 21950, [int]$Big = 0, [switch]$Child)
+$ErrorActionPreference = 'Stop'; . "$PSScriptRoot\Load.ps1"
+if ($Child) {
+    # Writes answers all the time until it is killed. Every line it prints is a promise: so many answers are safely in the file
+    $c = [Dm.Gen]::Big(20000, "$Work\kill"); $st = New-Object Dm.State("$Work\kill", 'pacs'); $st.Apply($c); [Dm.Gen]::SendAll($st, $c); $st.Flush(); $ok = $c.Where(''); $n = 0
+    for ($i = 0; $i -lt $ok.Count; $i += 10) { $s = New-Object Dm.StudyRow; $s.Files = New-Object 'ArraySegment[Dm.Rec]' (, $ok.GetRange($i, [Math]::Min(10, $ok.Count - $i)).ToArray()); $s.Here = $s.Files.Count; $s.There = $s.Here; $s.Status = 'Complete'; $st.Rep.Take($s, $null); $n += $s.Here; if ($i % 200 -eq 0) { [void]$st.Rep.Write($true); [Console]::Out.WriteLine($n); [Console]::Out.Flush() }; Start-Sleep -Milliseconds 1 }; Start-Sleep 60; exit
+}
+if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory $Work)
+$bad = 0; $good = 0; function Is($n, $g, $w) { if ("$g" -eq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'" -ForegroundColor Red } }
+function Run($j, $what = '', $note = '') { if ($st) { [void]$st.Rep.Begin($j, $what, $note) }; [void]$j.Start(); if (-not $j.Join(120000)) { throw "$($j.Title) did not end" }; if ($j.Error) { throw "$($j.Title): $($j.Error)" }; $j }
+function Board { $b = New-Object Dm.Board; if (-not $cat) { return $b }; [void]$b.SetNames([Dm.Names]::Of($cat, $b.Links)); [void]$b.SetClinics($cat.Progress()); $b }
+function View { $v = New-Object Dm.ReportView($cat, $st, (Board), $false, 'KLINIK01'); [void]$v.Start(); [void]$v.Join(60000); if ($v.Error) { throw $v.Error }; $v }
+function Todo($v, $k) { $r = $v.Todo | Where-Object Key -eq $k; if ($r) { "$($r.Left)/$($r.Fixed -replace ' .*')" } else { '-' } }
+function Sums($v) { $a = $v.All; "$($a.Images) $($a.Sent) $($a.Right) $($a.Wrong) $($a.Unchecked) $($a.NotSent)" }
+function Target($p) { $t = New-Object Dm.Target; $t.Calling = 'MIGRATOR'; $t.Timeout = 10; $t.Nodes.Add([Dm.Node]::Make('127.0.0.1', $p, 1, 0, 0, 0)); $t }
+$ae = New-Object 'Collections.Generic.Dictionary[string,string]'; $none = New-Object 'Collections.Generic.Dictionary[string,string]'
+function Send($recs, $p = $Port, $what = '') { $recs = @($recs | Where-Object { $_ }); if (-not $recs.Count) { return }; [void](Run (New-Object Dm.Sender((Target $p), [Dm.Rec[]]@($recs), $ae, 'KLINIK01', $cat.Root, $st)) $what "127.0.0.1:$p") }
+function Compare-Pacs($recs, $only = $true, $p = $Port) { Run (New-Object Dm.VerifyJob((Target $p), [Dm.Rec[]]@($recs), $ae, 'KLINIK01', $none, $only)) '' "127.0.0.1:$p" }
+function Scan($root, $dir) { $j = New-Object Dm.Scanner($root, $dir, $false, $cat); $j.St = $st; [void](Run $j); $script:cat = $j.Result }
+function Reopen($dir, $target = 'pacs') { if ($script:st) { $script:st.Dispose() }; $script:cat = [Dm.Catalog]::Load($dir); $script:st = New-Object Dm.State($dir, $target); if ($cat) { $st.Apply($cat); $script:ok = @($cat.Where('') | Where-Object { -not $_.Dup }) } }
+function Lose($pacs, $sops) { $o = ''; foreach ($s in $sops) { if (-not $pacs.Images.TryRemove($s, [ref]$o)) { throw "$s was not there" } } }
+
+$in = "$Work\in"; $dir = "$Work\data"; [Dm.Gen]::Many($in, 400, 3000, $false); $img = [IO.File]::ReadAllBytes("$in\0000\000000\IM0000000.dcm")
+[IO.File]::WriteAllText("$in\notes.txt", 'only a text file, not an image at all'); [IO.File]::WriteAllBytes("$in\cut.dcm", $img[0..1500]); [void][IO.Directory]::CreateDirectory("$in\more"); [IO.File]::Copy("$in\0000\000000\IM0000004.dcm", "$in\more\copy.dcm")
+$pacs = New-Object Dm.TestPacs($Port); $pacs2 = New-Object Dm.TestPacs($Port + 1); $cat = $null; $st = New-Object Dm.State($dir, 'pacs')
+
+# ---- scan, then nothing is checked
+Is 'before the scan' (View).Head 'The files are not scanned yet'; Scan $in $dir; $v = View
+Is 'after scan' (Sums $v) '400 0 0 0 0 400'; Is 'not checked yet, never nothing missing' (Todo $v 'missing') 'Not checked yet/'; Is 'headline' "$($v.Head)|$($v.Next)|$($v.Level)" 'Not finished|unsent|warn'
+Is 'not sent' (Todo $v 'unsent') '400/'; Is 'broken' (Todo $v 'broken') '1/'; Is 'extra copies' (Todo $v 'dup') '1/'; Is 'not DICOM' (Todo $v 'other') '1/'; Is 'without clinic' (Todo $v 'clinic') '56/'; Is 'no row without content' (Todo $v 'zip') '-'
+
+# ---- one part is sent
+$ok = $cat.Where('') | Where-Object { -not $_.Dup }; $sopOf = @{}; foreach ($r in $ok) { $sopOf[$r.Name] = "1.2.826.0.1.9.$([int]$r.Name.Substring(2, 7) + 1)" }
+Send $ok[0..159]; $v = View; Is 'after part' (Sums $v) '400 160 0 0 160 240'; Is 'unchecked' (Todo $v 'unchecked') '160/'; Is 'sent counts as fixed' (Todo $v 'unsent') '240/160'
+Is 'percent' ($v.Clinics | Where-Object { $_.Status -like '*% sent' } | Measure-Object).Count (@($v.Clinics | Where-Object { $_.Sent -gt 0 -and $_.NotSent -gt 0 }).Count)
+$known = $ok[0..7] + $ok[16..18]; Lose $pacs ($known | ForEach-Object { $sopOf[$_.Name] })   # one whole study and three images of another
+$j = Compare-Pacs $ok; Is 'compare' "$($j.Complete) $($j.Missing) $($j.Absent)" '18 1 1'; $v = View; Is 'after compare' (Sums $v) '400 160 149 11 0 240'; Is 'missing' (Todo $v 'missing') '11/'; Is 'checked counts as fixed' (Todo $v 'unchecked') '0/160'
+Is 'exactly the lost images' ((@($cat.Files | Where-Object { [Dm.Report]::Wrong($_) } | ForEach-Object Name | Sort-Object)) -join ',') ((@($known | ForEach-Object Name | Sort-Object)) -join ','); Is 'headline first' "$($v.Next) $($v.Level) $($v.More -like '400 images: 11 missing in the PACS, 240 not sent.*')" 'missing bad True'
+$w = New-Object Dm.WrongJob($cat, (Board), $false, $null); [void](Run $w); Is 'studies' (($w.Rows | ForEach-Object { "$($_.Here) $($_.There) $($_.Status)" }) -join '|') '8 0 Not in the PACS|8 5 3 missing'; Is 'images to send' "$($w.Images) $($w.Again.Count)" '11 16'
+
+# ---- restart in this state
+Reopen $dir; $v = View; Is 'restart' (Sums $v) '400 160 149 11 0 240'; Is 'restart, list of what was done' (($v.Deeds | ForEach-Object What) -join ',') 'Compare,Send,Scan'; Is 'texts' "$($v.Deeds[0].Text -replace ' in \d.*')|$($v.Deeds[2].Text -replace ' in \d.*')" "149 images in the PACS, 11 missing|400 images, 1 broken, 1 extra copy, 1 not DICOM"
+
+# ---- the missing images are sent again and compared
+$w = New-Object Dm.WrongJob($cat, (Board), $false, $null); [void](Run $w); [void](Run (New-Object Dm.ForgetJob($st, $w.Rows))); $v = View; Is 'marked' (Sums $v) '400 149 149 0 0 251'; $got = $pacs.Got; Send ([Dm.WrongJob]::Files($w.Rows)) $Port 'Send again'; Is 'only the missing ones are sent' ($pacs.Got - $got) 11
+$v = View; Is 'sent again, not checked' (Sums $v) '400 160 149 0 11 240'; Is 'not said to be fixed yet' (Todo $v 'missing') '-'; [void](Compare-Pacs $w.Again); $v = View; Is 'compared again' (Sums $v) '400 160 160 0 0 240'; Is 'fixed' (Todo $v 'missing') '0/11'; Is 'send again in the list' $v.Deeds[1].What 'Send again'
+Send $ok; [void](Compare-Pacs $ok); $v = View; Is 'everything' (Sums $v) '400 400 400 0 0 0'; Is 'finished' "$($v.Head) $($v.Level)" 'Finished ok'; Is 'clinics done' (@($v.Clinics | Where-Object Status -ne 'Done').Count) 0; Is 'fixed stays' (Todo $v 'missing') '0/11'
+
+# ---- images that change after the check
+$st.Edited($ok[30], "$Work\copies"); $v = View; Is 'edited' (Sums $v) '400 399 399 0 0 1'; $p = $ok[31].Path; $b = [IO.File]::ReadAllBytes($p); [IO.File]::WriteAllBytes($p, $b + (New-Object byte[] 64)); [IO.File]::Delete("$in\cut.dcm"); Scan $in $dir; $v = View
+Is 'changed on the disk' (Sums $v) '400 398 398 0 0 2'; Is 'broken is fixed' (Todo $v 'broken') '0/1'; Is 'not finished again' $v.Head 'Not finished'; Reopen $dir; $v = View; Is 'also after restart' (Sums $v) '400 398 398 0 0 2'; $st.Unedited(($cat.Files | Where-Object Name -eq $ok[30].Name)); Send ($cat.Where('') | Where-Object { -not $_.Sent }); $v = View; Is 'sent again after the change' (Sums $v) '400 400 398 0 2 0'; [void](Compare-Pacs $cat.Where('')); $v = View; Is 'checked again' (Sums $v) '400 400 400 0 0 0'
+
+# ---- when the PACS cannot say which images are missing, and when it cannot answer at all
+$r = @($cat.Where('') | Where-Object { -not $_.Dup })[40..47]; $s = New-Object Dm.StudyRow; $s.Files = New-Object 'ArraySegment[Dm.Rec]' (, [Dm.Rec[]]$r); $s.Here = 8; $s.There = 6; $s.Status = '2 missing'; $st.Rep.Take($s, $null); $v = View; Is 'unknown which: all are sent again' (Todo $v 'missing') '8/11'
+$s.Status = 'Error: No answer'; $st.Rep.Take($s, $null); Is 'no answer changes nothing' (Todo (View) 'missing') '8/11'; $s.Status = 'Different content'; $s.There = 8; $st.Rep.Take($s, $null); $v = View; Is 'different' "$($v.All.Differs) $(($v.Todo | Where-Object Key -eq 'missing').Text)" '8 Different in the PACS'; [void](Compare-Pacs $cat.Where('')); $s.Gone = $null; $s.There = 8; $s.Status = [Dm.VerifyJob]::NotCompared; $st.Rep.Take($s, $null); Is 'only a number changes nothing' (Sums (View)) '400 400 400 0 0 0'; $x = @($cat.Where(''))[60]; $st.Unsent($x); $st.Sent($x, ''); $s.Files = New-Object 'ArraySegment[Dm.Rec]' (, [Dm.Rec[]]@($x)); $s.Here = 1; $s.There = 1; $st.Rep.Take($s, $null); Is 'only a number proves nothing' (Sums (View)) '400 400 399 0 1 0'; $s.Files = New-Object 'ArraySegment[Dm.Rec]' (, [Dm.Rec[]]$r); $s.Here = 8; [void](Compare-Pacs $cat.Where('')); Is 'and right again' (Sums (View)) '400 400 400 0 0 0'
+
+# ---- held for a correction, the PACS kept its old version, replaced since sent, same ID. None of them is sent or complete
+$ok = @($cat.Where('') | Where-Object { -not $_.Dup }); $h = $ok[100..104]; foreach ($x in $h) { $st.Need($x, 'Owner') }; $v = View; Is 'held images' (Sums $v) '400 395 395 0 0 5'; Is 'held row' "$(Todo $v 'held') $(Todo $v 'unsent')" '5/ 0/395'; Is 'held is told' "$($v.Head) $($v.More)" 'Not finished 400 images: 5 need a correction first.'; Is 'held clinic is not done' (@($v.Clinics | Where-Object Status -like '*held back').Count -ge 1) $true
+[void](Compare-Pacs $ok); Is 'held after a check' (Sums (View)) '400 395 395 0 0 5'; Reopen $dir; Is 'held after restart' (Sums (View)) '400 395 395 0 0 5'; foreach ($x in $ok[100..104]) { $st.NeedDone($x) }; [void](Compare-Pacs $ok); Is 'no longer held' (Sums (View)) '400 400 400 0 0 0'
+$x = $ok[110]; $st.Edited($x, "$Work\copies"); $st.Kept($x); $v = View; Is 'kept' "$(Sums $v) $(Todo $v 'kept') $(Todo $v 'unsent')" '400 399 399 0 0 1 1/ 0/399'; [void](Compare-Pacs $ok $false); $v = View; Is 'kept is not complete after a check' "$(Sums $v) $($v.Head)" '400 399 399 0 0 1 Not finished'; Is 'kept is not called missing' (Todo $v 'missing') '0/19'
+$st.Unedited($x); $p = $ok[111].Path; $b = [IO.File]::ReadAllBytes($p); $b[$b.Length - 1] = $b[$b.Length - 1] -bxor 1; [IO.File]::WriteAllBytes($p, $b + (New-Object byte[] 32)); [void][IO.Directory]::CreateDirectory("$in\twin"); $b2 = [IO.File]::ReadAllBytes($ok[120].Path); for ($i = 1; $i -lt 900; $i++) { $b2[$b2.Length - $i] = $b2[$b2.Length - $i] -bxor 85 }; [IO.File]::WriteAllBytes("$in\twin\twin.dcm", $b2 + (New-Object byte[] 500)); Scan $in $dir; $v = View; Is 'replaced' (Todo $v 'replaced') '1/'; Is 'same ID' (Todo $v 'twin') '1/'; Is 'told' ($v.More -like '*1 not sent because another image has the same ID*') $true
+Send ($cat.Where('') | Where-Object { -not $_.Sent }); [void](Compare-Pacs $cat.Where('')); $v = View; Is 'all right but the same ID' "$($v.All.Right) $($v.Head) $($v.Next)" '400 Not finished twin'; [IO.File]::Delete("$in\twin\twin.dcm"); Scan $in $dir; Send ($cat.Where('') | Where-Object { -not $_.Sent }); [void](Compare-Pacs $cat.Where('')); $v = View; Is 'finished again' "$(Sums $v) $($v.Head)" '400 400 400 0 0 0 Finished'
+# a PACS that only tells the number
+$pacs.NoLists = $true; $x = @($cat.Where(''))[0..7]; $r = @($cat.Where('') | Where-Object { -not $_.Dup })[40..47]; foreach ($y in $x) { $st.Unsent($y); $st.Sent($y, '') }; $was = Sums (View); $pacs.NoLists = $false; $s.Files = New-Object 'ArraySegment[Dm.Rec]' (, [Dm.Rec[]]$x); $s.Here = 8; $s.There = 8; $s.Gone = $null; $s.Status = [Dm.VerifyJob]::NotCompared; $d = New-Object Dm.Deed; $d.What = 'Compare'; $d.How = 1; $st.Rep.Take($s, $d); Is 'only the number: still not checked' (Sums (View)) $was; Is 'only the number: told so' (New-Object Dm.DeedRow $d).Text '0 images in the PACS, 8: the number matches, the images are not compared'; [void](Compare-Pacs $cat.Where('')); $s.Files = New-Object 'ArraySegment[Dm.Rec]' (, [Dm.Rec[]]$r)
+
+# ---- saved lists
+foreach ($fmt in 'csv', 'xlsx') { foreach ($ids in $false, $true) { $s.Status = '8 missing'; $s.There = 0; $st.Rep.Take($s, $null); $f = "$Work\report-$ids.$fmt"; $x = New-Object Dm.ReportSave((New-Object Dm.ReportView($cat, $st, (Board), $false, 'KLINIK01')), (New-Object Dm.WrongJob($cat, (Board), $false, $null)), $f, $fmt, $in, '127.0.0.1', $ids); [void](Run $x)
+        if ($fmt -eq 'csv') { $t = [IO.File]::ReadAllText($f) } else { Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem; $z = [IO.Compression.ZipFile]::OpenRead($f); $rd = New-Object IO.StreamReader($z.GetEntry('xl/worksheets/sheet1.xml').Open()); $t = $rd.ReadToEnd(); $rd.Dispose(); $z.Dispose(); [void][xml]$t }
+        Is "$fmt patient ID $ids" "$($t.Contains($r[0].M.PatientId)) $($t.Contains('Patient ID')) $($t.Contains($r[0].M.Study)) $($t.Contains('Not in the PACS'))" "$ids $ids True True" } }
+[void](Compare-Pacs $cat.Where(''))
+
+# ---- two PACS and two folders
+$one = Sums (View); $n1 = (View).Deeds.Count; Reopen $dir 'other pacs'; Is 'the other PACS has its own' (Sums (View)) '400 0 0 0 0 400'; Is 'and its own list' (View).Deeds.Count 0; Send ($cat.Where('') | Select-Object -First 80) ($Port + 1); [void](Compare-Pacs $cat.Where('') $true ($Port + 1)); $two = Sums (View); Is 'part in the other PACS' ($two -split ' ')[2] ($two -split ' ')[1]
+$in2 = "$Work\in2"; $dir2 = "$Work\data2"; [Dm.Gen]::Many($in2, 40, 500, $false); Reopen $dir2; Is 'new folder is empty' (View).Head 'The files are not scanned yet'; Scan $in2 $dir2; Is 'the other folder' (Sums (View)) '40 0 0 0 0 40'; Reopen $dir; Is 'back to the first' (Sums (View)) $one; Is 'with its list' (View).Deeds.Count $n1; Reopen $dir 'other pacs'; Is 'and the other PACS' (Sums (View)) $two; Reopen $dir2; Is 'and the other folder' (Sums (View)) '40 0 0 0 0 40'; Reopen $dir
+
+# ---- half a block, zeros after a power failure, damage in the middle, only rubbish, a newer version, a locked file
+$file = "$dir\report-pacs.dat"; $st.Dispose(); $st = $null; $whole = [IO.File]::ReadAllBytes($file); $want = $one
+function Try-File([byte[]]$b) { if ($script:st) { $script:st.Dispose(); $script:st = $null }; [IO.File]::WriteAllBytes($file, $b); Reopen $dir; $script:v = View; $st.Rep.Warning }
+Is 'half a block' (Try-File ($whole + $whole[0..40])) ''; Is 'nothing is lost' (Sums $v) $want; Is 'zeros at the end' (Try-File ($whole + (New-Object byte[] 5000))) ''; Is 'still nothing lost' (Sums $v) $want; Is 'only a beginning' (Try-File $whole[0..9]) ''; Is 'starts again' (Sums $v) '400 400 0 0 400 0'
+$st.Dispose(); $st = $null; [IO.File]::WriteAllBytes($file, $whole); Reopen $dir; [void](Compare-Pacs ($cat.Where('') | Select-Object -First 8)); $st.Dispose(); $st = $null; $b = [IO.File]::ReadAllBytes($file); $b[[int]($whole.Length / 2)] = $b[[int]($whole.Length / 2)] -bxor 255; $msg = Try-File $b
+Is 'damage is told' ($msg -like 'A part of the report was damaged*') $true; Is 'the damaged file is kept' (@([IO.Directory]::GetFiles($dir, 'report-pacs.dat.damaged-*')).Count) 1; $x = (Sums $v) -split ' '; Is 'never more than was known' ($x[0] -eq 400 -and $x[1] -eq 400 -and [int]$x[2] + [int]$x[3] + [int]$x[4] -eq 400) $true; Is 'the message is on the page' ($v.Note -eq $msg) $true
+Reopen $dir; Is 'only told once' $st.Rep.Warning ''; Start-Sleep -Milliseconds 1100; $rnd = New-Object byte[] 9000; (New-Object Random 5).NextBytes($rnd); Is 'rubbish' ((Try-File $rnd) -like 'A part of the report was damaged*') $true; Is 'rubbish counts as not checked' (Sums $v) '400 400 0 0 400 0'; Is 'and it says so' (Todo $v 'missing') 'Not checked yet/'
+$st.Dispose(); $st = $null; [IO.File]::WriteAllBytes($file, $whole); $lock = [IO.File]::Open($file, 'Open', 'ReadWrite', 'None'); Reopen $dir; Is 'locked file' ($st.Rep.Problem.Length -gt 0) $true; Is 'the page says so' ((View).Note -like 'The report cannot be saved now*') $true; $lock.Dispose(); [void](Compare-Pacs $cat.Where('')); [void]$st.Rep.Write($true); Is 'saved when it is free' $st.Rep.Problem ''; Reopen $dir; Is 'and kept' (Sums (View)) $want; Is 'no damage' $st.Rep.Warning ''
+
+# ---- the program is killed while it writes
+[void][IO.Directory]::CreateDirectory("$Work\kill"); $i = New-Object Diagnostics.ProcessStartInfo; $i.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName; $i.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Work `"$Work`" -Child"; $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true; $i.CreateNoWindow = $true
+$k = [Diagnostics.Process]::Start($i); $said = 0; while ($said -lt 4000) { $l = $k.StandardOutput.ReadLine(); if ($null -eq $l) { throw 'The child ended' }; $said = [int]$l }; $k.Kill(); $k.WaitForExit(); while ($null -ne ($l = $k.StandardOutput.ReadLine())) { if ($l -match '^\d+$') { $said = [int]$l } }
+$st.Dispose(); $cat = [Dm.Gen]::Big(20000, "$Work\kill"); $st = New-Object Dm.State("$Work\kill", 'pacs'); $st.Apply($cat); $v = View; Is 'killed: all that was promised is there' ($v.All.Right -ge $said -and $v.All.Right -le $said + 210) $true; Is 'killed: no damage' $st.Rep.Warning ''; Write-Host "killed after $said answers, $($v.All.Right) found"
+$st.Dispose(); $st = $null; $pacs.Close(); $pacs2.Close()
+
+if ($Big) {
+    $mx = New-Object Threading.Mutex($false, 'Local\dm-bench'); try { [void]$mx.WaitOne() } catch [Threading.AbandonedMutexException] { }
+    try {
+        function Mem { [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect(); [GC]::GetTotalMemory($true) / 1MB }; $sw = New-Object Diagnostics.Stopwatch; $dirB = "$Work\big"; $cat = [Dm.Gen]::Big($Big, $dirB); $st = New-Object Dm.State($dirB, 'pacs'); $st.Apply($cat); [Dm.Gen]::SendAll($st, $cat); $st.Flush(); $b = Board; $m0 = Mem
+        $ok = $cat.Where('').ToArray(); $rows = New-Object 'Collections.Generic.List[Dm.StudyRow]'; for ($i = 0; $i -lt $ok.Count; $i += 1000) { $s = New-Object Dm.StudyRow; $s.Files = [ArraySegment[Dm.Rec]]::new($ok, $i, [Math]::Min(1000, $ok.Count - $i)); $s.Here = $s.Files.Count; $s.There = if ($i % 100000) { $s.Here } else { 0 }; $s.Status = if ($s.There) { 'Complete' } else { 'Not in the PACS' }; $rows.Add($s) }
+        $sw.Restart(); foreach ($s in $rows) { $st.Rep.Take($s, $null) }; $t1 = $sw.ElapsedMilliseconds; $sw.Restart(); [void]$st.Rep.Write($true); $t2 = $sw.ElapsedMilliseconds; $s = $null; $m1 = Mem
+        function Look { $v = New-Object Dm.ReportView($cat, $st, $b, $false, 'KLINIK01'); [void]$v.Start(); [void]$v.Join(60000); if ($v.Error) { throw $v.Error }; $v }; [void](Look); $sw.Restart(); $v = Look; $t3 = $sw.Elapsed.TotalMilliseconds; $before = Sums $v; $w = New-Object Dm.WrongJob($cat, $b, $false, $null); $sw.Restart(); [void]$w.Start(); [void]$w.Join(60000); $t4 = $sw.ElapsedMilliseconds; $wi = $w.Images; $w = $null
+        for ($i = 0; $i -lt 50; $i++) { $st.Need($ok[$i * 1000 + 1500], 'x') }; $sw.Restart(); $v = Look; $t8 = $sw.ElapsedMilliseconds; $sw.Restart(); $v = Look; $t9 = $sw.ElapsedMilliseconds; Is 'big: held' $v.All.Held 50; for ($i = 0; $i -lt 50; $i++) { $st.NeedDone($ok[$i * 1000 + 1500]) }; $sw.Restart(); $st.Rep.Apply($cat); $t5 = $sw.ElapsedMilliseconds; Is 'big: same after reading' (Sums (Look)) $before; $size = (Get-Item "$dirB\report-pacs.dat").Length / 1MB; $st.Dispose(); $sw.Restart(); $rep = New-Object Dm.Report($dirB, 'pacs'); $t6 = $sw.ElapsedMilliseconds; $sw.Restart(); $rep.Apply($cat); $t7 = $sw.ElapsedMilliseconds; $rep.Dispose()
+        "{0:N0} images: answers noted {1} ms, written {2} ms, file {3:N0} MB, extra memory {4:N0} MB, report counted {5:N1} ms, {6:N0} wrong images found {7} ms, read again {8} ms, opened after restart {9} + {10} ms, with held images {11} ms the first time and {12} ms after that" -f $Big, $t1, $t2, $size, ($m1 - $m0), $t3, $wi, $t4, $t5, $t6, $t7, $t8, $t9
+    } finally { $mx.ReleaseMutex() }
+}
+Write-Host "$good passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }

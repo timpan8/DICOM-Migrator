@@ -1,0 +1,109 @@
+<#
+.SYNOPSIS
+  DICOM Migrator #VERSION# - scan, correct, sort and send DICOM files to a PACS.
+.DESCRIPTION
+  This one file is the whole program. Right-click it and choose "Run with PowerShell", or run
+    powershell -ExecutionPolicy Bypass -File .\DICOM-Migrator.ps1
+  It works as an ordinary user in the Windows PowerShell 5.1 that is part of Windows. Nothing has to be installed.
+  Settings, log and status are kept in %LOCALAPPDATA%\DICOM-Migrator.
+#>
+[CmdletBinding()]
+param([switch]$Child, [string]$DataDir = '', [switch]$Test, [switch]$Wait)
+$ErrorActionPreference = 'Stop'
+$AppVersion = '#VERSION#'
+$ScriptPath = $PSCommandPath
+# ---- SETTINGS AS CODE. The text from Settings, Import and export, takes the place of the next line. It is used on a computer that has no settings yet
+$Preset = ''
+# A locked down PowerShell cannot show a message box, so the text is shown in a console window
+if ("$($ExecutionContext.SessionState.LanguageMode)" -ne 'FullLanguage') {
+    $t = 'PowerShell is locked down on this computer (Constrained Language Mode), so DICOM Migrator cannot run. Ask IT to allow the file DICOM-Migrator.ps1.'
+    Write-Host $t -ForegroundColor Yellow; if (-not $Test) { Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/c title DICOM Migrator & echo $t & echo. & pause" }; exit 1
+}
+function Stop-WithMessage([string]$Text) { if ($Test) { throw $Text }; Add-Type -AssemblyName PresentationFramework; [void][Windows.MessageBox]::Show($Text, 'DICOM Migrator', 'OK', 'Error'); exit 1 }
+if (-not $ScriptPath) { Stop-WithMessage 'Save DICOM-Migrator.ps1 to a folder first, then right-click it and choose Run with PowerShell.' }
+if ($DataDir) { $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir) } else { $DataDir = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'DICOM-Migrator') }
+try { [void][IO.Directory]::CreateDirectory($DataDir) } catch { Stop-WithMessage "The settings folder cannot be used.`n`n$DataDir`n$($_.Exception.InnerException.Message)`n`nCheck that your account may write there and that the disk is not full." }
+
+# ---------------------------------------------------------------- settings
+$cfg = @{
+    servers = @(); aelist = @(); originals = ''; export = ''; logdir = ''; logkeep = 0; upd = ''; updauto = $false
+    hours = $false; hourFrom = '18:00'; hourTo = '06:00'; hourWeek = $true
+    mode = ''; dicom = ''; win = ''; max = $false; work = ''; theme = 0; files = 0; conn = 0; low = $false; ps7 = $false; full = $false; one = $false
+    ae = 'MIGRATOR'; rae = ''; tls = $false; thumb = ''; timeout = 60; retries = 3; share = 0; nodes = @(); links = @(); aes = @(); off = @(); clinicTag = $true; menu = @('Files', 'Pacs')
+    copies = ''; sorted = ''; unpacked = ''; pictures = ''; pics = ''; levels = @('Clinic', 'Patient ID', 'Study date', ''); target = 'pacs'; pacs = ''; known = @(); team = ''; teamdir = ''; teamsend = $true; teamat = @(); teamjob = 0; clDay = ''
+}
+$CfgFile = [IO.Path]::Combine($DataDir, 'settings.json'); $cfgNote = ''; $cfgNew = @{}; foreach ($k in $cfg.Keys) { $cfgNew[$k] = $cfg[$k] }
+# One value that is wrong does not stop the others
+function Set-Value([string]$k, $v) { try { if ($cfg[$k] -is [array]) { $cfg[$k] = @($v) } elseif ($cfg[$k] -is [int]) { $cfg[$k] = [int]$v } elseif ($cfg[$k] -is [bool]) { $cfg[$k] = [bool]$v } else { $cfg[$k] = "$v" } } catch { } }
+function Limit-Config {
+    foreach ($r in @('theme', 0, 2), @('share', 0, 3), @('files', 0, 128), @('conn', 0, 64), @('timeout', 5, 600), @('retries', 0, 20)) { $cfg[$r[0]] = [Math]::Max($r[1], [Math]::Min($r[2], $cfg[$r[0]])) }
+    if ('read', 'hybrid', 'open' -notcontains $cfg.mode) { $cfg.mode = '' }; if (0, 1, 3, 12 -notcontains $cfg.logkeep) { $cfg.logkeep = 0 }; $cfg.levels = @(0..3 | ForEach-Object { "$($cfg.levels[$_])" })
+}
+function Import-Config([string]$File, [string]$Text = '') {
+    if ($File) { $Text = [IO.File]::ReadAllText($File) }; $o = $Text | ConvertFrom-Json; if ($null -eq $o -or $o -isnot [Management.Automation.PSCustomObject]) { throw 'The file has no settings.' }
+    foreach ($k in @($cfg.Keys)) { if ($o.PSObject.Properties[$k] -and $null -ne $o.$k) { Set-Value $k $o.$k } }; Limit-Config
+}
+$presetUsed = ''
+if ([IO.File]::Exists($CfgFile) -or [IO.File]::Exists("$CfgFile.bak")) {
+    try { Import-Config $CfgFile } catch {
+        # The damaged file is put aside, so it never replaces the good copy
+        if (($Child -or $Test) -and [IO.File]::Exists($CfgFile)) { $old = $CfgFile + '.damaged'; try { [IO.File]::Delete($old); [IO.File]::Move($CfgFile, $old) } catch { } }; $cfgNote = 'The settings file was damaged. Choose access and folders again. What has been sent is remembered.'
+        # First the copy from the last save, then the newest of the earlier settings that is whole
+        $l = @("$CfgFile.bak"); try { $l += @([IO.Directory]::GetFiles([IO.Path]::Combine($DataDir, 'history'), '*.json') | Sort-Object -Descending | Select-Object -First 5) } catch { }
+        foreach ($f in $l) { try { Import-Config $f; $cfgNote = 'The settings file was damaged, so the copy before the last change is used. Check the servers and clinics before you send.'; break } catch { } }
+    }
+}
+elseif ($Preset) { try { Import-Config '' $Preset; $presetUsed = "$(($Preset | ConvertFrom-Json).used)"; if ($cfg.mode -eq 'open') { $cfg.mode = 'hybrid' } } catch { $cfgNote = 'The settings in the program file (SETTINGS AS CODE) are damaged and were not used.' } }
+
+# ---------------------------------------------------------------- only one window for the same settings, so nothing is sent twice
+$LockFile = [IO.Path]::Combine($DataDir, 'open.lock'); $ShowFile = [IO.Path]::Combine($DataDir, 'show'); $lock = $null
+function Lock-Data([int]$Seconds) { for ($i = 0; ; $i++) { try { $script:lock = [IO.File]::Open($LockFile, 'OpenOrCreate', 'ReadWrite', 'None'); return $true } catch { if ($i -ge $Seconds * 5) { return $false } }; Start-Sleep -Milliseconds 200 } }
+function Unlock-Data { if ($script:lock) { $script:lock.Dispose(); $script:lock = $null } }
+
+# ---------------------------------------------------------------- the right PowerShell, without a console window
+$pwshAt = $null
+function Find-Pwsh {
+    if ($null -ne $script:pwshAt) { return $script:pwshAt }; $script:pwshAt = ''
+    foreach ($p in "$env:ProgramFiles\PowerShell\7\pwsh.exe", "$env:LOCALAPPDATA\Microsoft\WindowsApps\pwsh.exe") { if (Test-Path -LiteralPath $p) { $script:pwshAt = $p; return $p } }
+    $c = Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $script:pwshAt = $c.Source }; $script:pwshAt
+}
+function New-Start([switch]$Admin, [switch]$Wait, [switch]$Plain) {
+    # A 32-bit PowerShell runs out of memory with large archives
+    $exe = "$env:SystemRoot\$(if ([IntPtr]::Size -eq 4 -and [Environment]::Is64BitOperatingSystem) { 'Sysnative' } else { 'System32' })\WindowsPowerShell\v1.0\powershell.exe"; if ($cfg.ps7 -and -not $Plain) { $p = Find-Pwsh; if ($p) { $exe = $p } }
+    $d = $DataDir; if ($d.EndsWith('\')) { $d += '\' }; $i = New-Object Diagnostics.ProcessStartInfo; $i.FileName = $exe; $i.Arguments = '-NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Child -DataDir "{1}"{2}' -f $ScriptPath, $d, $(if ($Wait) { ' -Wait' })
+    $i.UseShellExecute = $true; $i.WindowStyle = 'Hidden'; $i.WorkingDirectory = $env:SystemRoot; if ($Admin) { $i.Verb = 'runas' }; $i
+}
+if (-not $Child -and -not $Test) {
+    if (Lock-Data 0) { Unlock-Data } else {   # it is already open: bring that window to the front
+        try { [IO.File]::WriteAllText($ShowFile, '') } catch { }; for ($i = 0; $i -lt 20 -and [IO.File]::Exists($ShowFile); $i++) { Start-Sleep -Milliseconds 200 }
+        if ([IO.File]::Exists($ShowFile)) { try { [IO.File]::Delete($ShowFile) } catch { }; Stop-WithMessage 'DICOM Migrator is already open. If you cannot see its window, end PowerShell in Task Manager and start again.' }; exit
+    }
+    $p = [Diagnostics.Process]::Start((New-Start))
+    # A company policy can stop the second start without a word
+    if ('Undefined', 'Bypass', 'Unrestricted' -notcontains "$(Get-ExecutionPolicy -Scope MachinePolicy)" -or $cfg.ps7) { if ($p -and $p.WaitForExit(3000) -and $p.ExitCode) { if ($cfg.ps7) { $cfg.ps7 = $false; $p = [Diagnostics.Process]::Start((New-Start -Plain)) } else { Stop-WithMessage 'A company policy stops DICOM-Migrator.ps1 from running. Ask IT to allow it.' } } }
+    exit
+}
+if (-not (Lock-Data $(if ($Wait) { 20 } else { 2 }))) { Stop-WithMessage "DICOM Migrator is already open, or your account may not write in $DataDir." }
+try { [IO.File]::Delete($ShowFile) } catch { }
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+
+# ---------------------------------------------------------------- the engine. Compiled once by the compiler in Windows, then kept
+$EngineSource = @'
+#ENGINE#
+'@
+# .NET does not load a program file from a share. Then it is loaded from a copy on this computer
+function Use-Engine([string]$File) { try { [Reflection.Assembly]::LoadFrom($File) } catch { $c = [IO.Path]::Combine([IO.Path]::GetTempPath(), "dm-$([Guid]::NewGuid().ToString('N')).dll"); [IO.File]::Copy($File, $c); [Reflection.Assembly]::LoadFrom($c) } }
+function Import-Engine {
+    $sha = [Security.Cryptography.SHA256]::Create(); $h = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($EngineSource))) -replace '-').Substring(0, 16)
+    $v = $PSVersionTable.PSVersion.Major; $dir = [IO.Path]::Combine($DataDir, 'engine'); $dll = [IO.Path]::Combine($dir, "dm-$h-$v.dll")
+    if ([IO.File]::Exists($dll)) { try { $a = Use-Engine $dll; [void]$a.GetTypes(); return } catch { try { [IO.File]::Delete($dll) } catch { } } }
+    [void][IO.Directory]::CreateDirectory($dir); $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "dm-$([Guid]::NewGuid().ToString('N')).dll")
+    if ($v -ge 6) { Add-Type -TypeDefinition $EngineSource -CompilerOptions '-optimize+' -IgnoreWarnings -WarningAction SilentlyContinue -OutputAssembly $tmp -OutputType Library }
+    else { $p = New-Object CodeDom.Compiler.CompilerParameters; $p.CompilerOptions = '/optimize+ /nowarn:420'; $p.OutputAssembly = $tmp; [void]$p.ReferencedAssemblies.AddRange(@('System.dll', 'System.Core.dll', 'System.IO.Compression.dll')); Add-Type -TypeDefinition $EngineSource -CompilerParameters $p }
+    foreach ($f in [IO.Directory]::GetFiles($dir, "*-$v.dll")) { try { [IO.File]::Delete($f) } catch { } }
+    try { [IO.File]::Move($tmp, $dll) } catch { $dll = $tmp }; [void](Use-Engine $dll)
+}
+try { Import-Engine } catch { Stop-WithMessage ("The program could not start its engine. An antivirus, a full disk or a company policy may have stopped it.`n`n" + $_.Exception.Message) }
+[Dm.Desk]::Quiet(); [Dm.Desk]::Smooth()
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
