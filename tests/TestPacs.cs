@@ -13,6 +13,8 @@ namespace Dm
         public bool NoWindow, Swap, WrongId;        // cancels connections that ask for a window, answers in the wrong order, answers with the wrong number
         public string RefuseTs = ""; public volatile int Status; public int StatusEvery = 1; public string Poison = "", PoisonHow = "cut";   // one image that always fails: cut or a status in hex
         public bool Hash; public readonly ConcurrentDictionary<string, string> Hashes = new ConcurrentDictionary<string, string>(); public long Assocs, Finds, Twice; public int MaxOpen, Blocked; public bool NoLists, AllForLists, LockStudy, NoImages, EmptyImages; readonly ConcurrentDictionary<string, object> locks = new ConcurrentDictionary<string, object>(); public Dictionary<string, int> Fake;   // study -> images, instead of Images
+        // The values of the first image of every study, for searches. NoTags: does not answer about them, OddTags: refuses a question about them
+        public readonly ConcurrentDictionary<string, Dictionary<uint, byte[]>> Values = new ConcurrentDictionary<string, Dictionary<uint, byte[]>>(); public bool NoTags, OddTags; public void Set(string study, uint tag, string v) { Values[study][tag] = Encoding.GetEncoding(28591).GetBytes(v); }
         public X509Certificate2 Cert; public readonly ConcurrentDictionary<string, long> PerTs = new ConcurrentDictionary<string, long>();
         // Changes the name of the patient on the way, the pixels stay
         public static void FakeTags(Target t, string name) { t.Press = delegate(Loaded l) { if (l.Ts != Assoc.ExplicitVr) return; Head h = new Head(); byte[] c = new byte[l.N]; Buffer.BlockCopy(l.B, 0, c, 0, l.N); h.Load(c, l.N); int i = h.Find(0x00100010); El e = h.E[i]; MemoryStream m = new MemoryStream(); m.Write(l.B, l.Start, e.Pos + 6 - l.Start); byte[] v = Encoding.ASCII.GetBytes(name.Length % 2 == 1 ? name + " " : name); m.WriteByte((byte)v.Length); m.WriteByte((byte)(v.Length >> 8)); m.Write(v, 0, v.Length); l.ReplaceHead(m.ToArray(), (int)m.Length, e.End); }; }
@@ -22,7 +24,7 @@ namespace Dm
         public void Down() { On = false; Cut(); }
         public void Cut() { lock (live) foreach (Socket s in live) try { s.Close(); } catch (Exception) { } }
         public void Up() { On = true; } public void Close() { Hang = false; Down(); l.Stop(); }
-        public void Reset() { Images.Clear(); Hashes.Clear(); PerAe.Clear(); PerTs.Clear(); Got = Bytes = Errors = Assocs = Finds = Twice = 0; MaxOpen = MaxBusy = Blocked = 0; KeepOld = MuteSaves = false; Mute = 0; DelayMs = FailEvery = CutEvery = CloseAfter = KBps = Status = 0; StatusEvery = 1; Window = 1; MaxConn = 999; Pdu = 131072; Accept = SaveTo = RefuseTs = Poison = ""; PoisonHow = "cut"; Hang = NoWindow = Swap = WrongId = Hash = LockStudy = NoImages = EmptyImages = NoLists = AllForLists = NoCounts = false; Fake = null; On = true; }
+        public void Reset() { Images.Clear(); Hashes.Clear(); PerAe.Clear(); PerTs.Clear(); Got = Bytes = Errors = Assocs = Finds = Twice = 0; MaxOpen = MaxBusy = Blocked = 0; KeepOld = MuteSaves = false; Mute = 0; DelayMs = FailEvery = CutEvery = CloseAfter = KBps = Status = 0; StatusEvery = 1; Window = 1; MaxConn = 999; Pdu = 131072; Accept = SaveTo = RefuseTs = Poison = ""; PoisonHow = "cut"; Hang = NoWindow = Swap = WrongId = Hash = LockStudy = NoImages = EmptyImages = NoLists = AllForLists = NoCounts = NoTags = OddTags = false; Values.Clear(); Fake = null; On = true; }
         // "" when the images that are marked as sent are exactly the images in the PACS, otherwise what differs
         public static string Compare(IEnumerable<Rec> files, params TestPacs[] all)
         {
@@ -92,7 +94,7 @@ namespace Dm
             internal static void Mix(ref Key k, byte[] b, int o, int n) { ulong x = k.A; for (int i = o; i < o + n; i++) x = (x ^ b[i]) * 1099511628211UL; k.A = x; }
             string Study(byte[] d, int n, string t)
             {
-                byte[] tb = As(t), a = new byte[140 + tb.Length + n]; Buffer.BlockCopy(Encoding.ASCII.GetBytes("DICM"), 0, a, 128, 4); new byte[] { 2, 0, 16, 0, 85, 73, (byte)tb.Length, 0 }.CopyTo(a, 132); tb.CopyTo(a, 140); Buffer.BlockCopy(d, 0, a, 140 + tb.Length, n); try { he.Load(a, a.Length); return he.Str(0x0020000D); } catch (Exception) { return ""; }
+                byte[] tb = As(t), a = new byte[140 + tb.Length + n]; Buffer.BlockCopy(Encoding.ASCII.GetBytes("DICM"), 0, a, 128, 4); new byte[] { 2, 0, 16, 0, 85, 73, (byte)tb.Length, 0 }.CopyTo(a, 132); tb.CopyTo(a, 140); Buffer.BlockCopy(d, 0, a, 140 + tb.Length, n); try { he.Load(a, a.Length); string id = he.Str(0x0020000D); if (!P.Values.ContainsKey(id)) { Dictionary<uint, byte[]> v = new Dictionary<uint, byte[]>(); foreach (uint x in new uint[] { 0x00080005, 0x00080020, 0x00100010, 0x00100020, 0x00100030 }) { int i = he.Find(x); if (i < 0) continue; byte[] c = new byte[he.E[i].Len]; Buffer.BlockCopy(he.B, he.E[i].Val, c, 0, c.Length); v[x] = c; } P.Values.TryAdd(id, v); } return id; } catch (Exception) { return ""; }
             }
             bool Associate(byte[] b, int n)
             {
@@ -101,17 +103,17 @@ namespace Dm
                 if (asks && P.NoWindow) return false; bool win = asks && P.Window >= 0;
                 o.WriteByte(0x50); o.WriteByte(0); Be(o, win ? 16 : 8, 2); o.WriteByte(0x51); o.WriteByte(0); Be(o, 4, 2); Be(o, P.Pdu, 4); if (win) { o.WriteByte(0x53); o.WriteByte(0); Be(o, 4, 2); Be(o, P.Window, 2); Be(o, 1, 2); } byte[] r = o.ToArray(); MemoryStream z = new MemoryStream(); z.WriteByte(2); z.WriteByte(0); Be(z, r.Length, 4); z.Write(r, 0, r.Length); Put(z.ToArray()); return true;
             }
-            void Row(byte id, Dictionary<uint, byte[]> rq, string lv, string st, int n) { MemoryStream m = new MemoryStream(); if (lv == "STUDY") El(m, 0x00080052, As("STUDY ")); El(m, 0x0020000D, As(st)); if (lv == "SERIES") El(m, 0x0020000E, As("1.2.3")); if (!P.NoCounts) El(m, lv == "SERIES" ? 0x00201209u : 0x00201208u, As(n.ToString())); Put(Reply(id, 0x8020, rq, 0xFF00, m.ToArray(), false)); }
+            void Row(byte id, Dictionary<uint, byte[]> rq, string lv, string st, int n, Dictionary<uint, byte[]> q) { MemoryStream m = new MemoryStream(); Dictionary<uint, byte[]> vs; P.Values.TryGetValue(st, out vs); Action<uint, uint> tags = delegate(uint a, uint b) { if (lv == "STUDY" && !P.NoTags) foreach (uint t in q.Keys.Where(delegate(uint x) { return x >= a && x <= b; }).OrderBy(delegate(uint x) { return x; })) { byte[] v = new byte[0]; if (vs != null && vs.ContainsKey(t)) v = vs[t]; if (v.Length % 2 == 1) { Array.Resize(ref v, v.Length + 1); v[v.Length - 1] = 32; } if (t != 0x00080005 || v.Length > 0) El(m, t, v); } }; tags(0x00080005, 0x00080051); if (lv == "STUDY") El(m, 0x00080052, As("STUDY ")); tags(0x00100010, 0x00109999); El(m, 0x0020000D, As(st)); if (lv == "SERIES") El(m, 0x0020000E, As("1.2.3")); if (!P.NoCounts) El(m, lv == "SERIES" ? 0x00201209u : 0x00201208u, As(n.ToString())); Put(Reply(id, 0x8020, rq, 0xFF00, m.ToArray(), false)); }
             void Find(byte id, Dictionary<uint, byte[]> rq, Dictionary<uint, byte[]> q)
             {
-                Interlocked.Increment(ref P.Finds); if (P.DelayMs > 0) Thread.Sleep(P.DelayMs); string lv = S(q, 0x00080052), st = S(q, 0x0020000D); string[] ask = st.Split('\\');
+                Interlocked.Increment(ref P.Finds); if (P.DelayMs > 0) Thread.Sleep(P.DelayMs); string lv = S(q, 0x00080052), st = S(q, 0x0020000D); string[] ask = st.Split('\\'); if (P.OddTags && q.ContainsKey(0x00100010)) { Put(Reply(id, 0x8020, rq, 0xA900, null, false)); return; }
                 if (st.Length == 0 || ask.Length > 1 && P.AllForLists) ask = P.Images.Values.Distinct().ToArray(); else if (ask.Length > 1 && P.NoLists) ask = new string[0];
                 if (lv == "IMAGE" && P.NoImages) { Put(Reply(id, 0x8020, rq, 0xA900, null, false)); return; } if (lv == "IMAGE" && P.EmptyImages) ask = new string[0];
                 foreach (string one in ask)
                 {
-                    int c; if (P.Fake != null) { if (P.Fake.TryGetValue(one, out c) && lv != "IMAGE") Row(id, rq, lv, one, c); continue; }
+                    int c; if (P.Fake != null) { if (P.Fake.TryGetValue(one, out c) && lv != "IMAGE") Row(id, rq, lv, one, c, q); continue; }
                     string[] im = P.Images.Where(delegate(KeyValuePair<string, string> v) { return v.Value == one; }).Select(delegate(KeyValuePair<string, string> v) { return v.Key; }).ToArray(); if (im.Length == 0) continue;
-                    if (lv == "IMAGE") foreach (string i in im) { MemoryStream m = new MemoryStream(); El(m, 0x00080018, As(i)); Put(Reply(id, 0x8020, rq, 0xFF00, m.ToArray(), false)); } else Row(id, rq, lv, one, im.Length);
+                    if (lv == "IMAGE") foreach (string i in im) { MemoryStream m = new MemoryStream(); El(m, 0x00080018, As(i)); Put(Reply(id, 0x8020, rq, 0xFF00, m.ToArray(), false)); } else Row(id, rq, lv, one, im.Length, q);
                 }
                 Put(Reply(id, 0x8020, rq, 0, null, false));
             }

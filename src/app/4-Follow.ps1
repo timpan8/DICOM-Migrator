@@ -76,15 +76,16 @@ foreach ($k in 'SendTab0', 'SendTab1') { $ui[$k].Add_Checked({ Update-Page }) }
 
 # ---------------------------------------------------------------- trial round. A second button in "Check before start", only before the first image is sent
 $trialPick = $null; $checkT = 'Check before start'
-function Find-Trial([bool]$Then, $List) { $script:trialPick = $null; if (-not $Then -or -not $List -or $List.Sent -or $script:onlyFailed -or -not $cat) { return }; Start-Look 'trial' (New-Object Dm.TrialFind($cat, $List, $board.Map, $nameRows, $cfg.one)) { param($j) $script:trialPick = $j.Pick; Show-TrialButton } }
+function Find-Trial([bool]$Then, $List) { $script:trialPick = $null; $script:trialFits = $null; $script:trialList = $List; if (-not $Then -or -not $List -or $List.Sent -or $script:onlyFailed -or $sendOnly -or -not $cat) { return }; Start-Look 'trial' (New-Object Dm.TrialFind($cat, $List, $board.Map, $nameRows, $cfg.one)) { param($j) $script:trialPick = $j.Pick; $script:trialFits = @($j.Fits); Show-TrialButton } }
 # When the check is on the screen. The clinic may be found before or after it
 function Show-TrialButton {
     if (-not $script:askOn -or $ui.AskT.Text -ne $checkT -or -not $ui.AskOk.IsEnabled) { return }; $p = $script:trialPick
     if ($ui.AskB.Tag -ne $script:askNr) { $ui.AskB.Tag = $script:askNr; $o = Get-Opening (Get-Hours); if ($o) { Add-AskLine "Outside the send hours. Sending begins $o." } }
-    if ($p -and "$($ui.AskAlt.Visibility)" -ne 'Visible') { $script:askAlt = { Start-Trial $script:trialPick }; $ui.AskAlt.Content = if ($p.Whole) { 'Send one small clinic first' } else { 'Send a few studies first' }; Add-AskLine "First time? Try with $(if ($p.Whole) { $p.Clinic } else { "a part of $($p.Clinic)" }): $(Plural $p.Images 'image') in $(Plural $p.Studies 'study'), $(Size $p.Bytes). They are sent now and compared with the PACS at once."; Set-Vis $ui.AskAlt $true }
+    if ($p -and "$($ui.AskAlt.Visibility)" -ne 'Visible') { $script:askAlt = { Start-Trial $script:trialPick }; $ui.AskAlt.IsEnabled = $true; $ui.AskAlt.Content = Get-TrialName; Add-AskLine (Get-TrialText); $script:trialText = $ui.AskB.Children[$ui.AskB.Children.Count - 1]; $x = New-TrialBox; if ($x) { [void]$ui.AskB.Children.Add($x) }; Set-Vis $ui.AskAlt $true }
 }
 function Add-AskLine([string]$Text) { $t = New-Object Windows.Controls.TextBlock; $t.Text = $Text; $t.Margin = '0,6,0,4'; [void]$ui.AskB.Children.Add($t) }
 function Start-Trial($Pick) {
+    $q = Test-SqlSend; if ($q) { Show-Error $q; return }
     $t = Get-Target; $l = $board.ToSend($cfg.one, $cfg.rae.Trim()); Write-AppLog 'info' "Trial round: $(N $Pick.Images) images from $($Pick.Clinic) to $(($t.Nodes | ForEach-Object Address) -join ', ')"
     if ($script:job) { Show-Error 'Another job is running. Wait until it is done, or stop it first.'; return }; $j = New-Object Dm.Trial($t, $Pick, $l.Ae, $cfg.rae.Trim(), $cfg.dicom, $state, $board.Map); [void]$state.Rep.Begin($j, '', (Get-PacsText))
     Start-Work $j -Bytes $Pick.Bytes -Done {

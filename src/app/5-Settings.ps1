@@ -12,7 +12,7 @@ function ConvertTo-Pacs($o) {
 }
 function Get-FreeName([string]$Name, $List) { $Name = $Name.Trim(); if ($Name.Length -gt 36) { $Name = $Name.Substring(0, 36).Trim() }; if (-not $Name) { $Name = 'PACS' }; $n = $Name; for ($i = 2; @($List | Where-Object { $_.name -eq $n }).Count; $i++) { $n = "$Name $i" }; $n }
 function Get-Pacs([string]$Id = $cfg.target) { foreach ($p in $cfg.servers) { if ($p.id -ceq $Id) { return $p } } }
-function Set-PacsAes($p) { $board.Aes.Clear(); foreach ($x in $p.aes) { $i = $x.LastIndexOf("`t"); if ($i -gt 0) { $board.Aes[$x.Substring(0, $i)] = $x.Substring($i + 1) } } }
+function Set-PacsAes($p) { $board.Forget(); $board.Aes.Clear(); foreach ($x in $p.aes) { $i = $x.LastIndexOf("`t"); if ($i -gt 0) { $board.Aes[$x.Substring(0, $i)] = $x.Substring($i + 1) } } }
 # The PACS in use is written back to the list
 function Save-Pacs { $p = Get-Pacs; if (-not $p) { return }; foreach ($k in $pacsKeys) { $p[$k] = $cfg[$k] }; $p.at = $cfg.pacs; $p.nodes = @(ConvertTo-Nodes $cfg.nodes); $p.aes = @(foreach ($a in $board.Aes.GetEnumerator()) { "$($a.Key)`t$($a.Value)" }) }
 # Also moves settings from an earlier version over: its PACS gets a name, and every PACS that images have been sent to before gets a place in the list
@@ -59,6 +59,7 @@ function Split-Pacs {
 }
 # True when the address is known. Otherwise it asks, and goes on with Next when it is the same PACS
 function Confirm-Pacs([scriptblock]$Next) {
+    if (-not (Test-SharedReady)) { return $false }
     $a = Get-PacsAt; if (-not (Test-PacsMoved)) { if ($a) { Set-Pacs $cfg.target $a }; return $true }; $script:pacsNext = $Next; $k = Find-Known $a
     if (-not $cfg.pacs) {   # a new PACS in the list, with an address from before. Its list may belong to another PACS in the list or to one that was removed
         $p = Get-Pacs (Get-Field $k 'id'); Show-Ask 'This address has been used before' @("$(Format-Pacs $a)$(if ($p) { " is also $($p.name)" }).", 'Use the earlier list: images that were sent there are not sent again.', 'Start from zero: nothing counts as sent, so all images are sent.') 'Use the earlier list' {
@@ -75,12 +76,14 @@ function Confirm-Pacs([scriptblock]$Next) {
 $titleRows = New-Object 'Collections.ObjectModel.ObservableCollection[Dm.TitleRow]'; $ui.TiGrid.ItemsSource = $titleRows; $titleView = [Windows.Data.CollectionViewSource]::GetDefaultView($titleRows)
 $titleView.Filter = [Predicate[object]] { param($r) $q = $ui.TiQ.Text.Trim(); -not $q -or $r.Title.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $r.Text.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
 function Get-Uses {
-    Save-Pacs; $u = @{}; $many = @($cfg.servers).Count -gt 1; $add = { param($t, $what) $t = [Dm.TitleRow]::Clean($t); if ($t) { if (-not $u.ContainsKey($t)) { $u[$t] = New-Object Collections.ArrayList }; [void]$u[$t].Add($what) } }
-    foreach ($p in $cfg.servers) { $in = if ($many) { " ($($p.name))" } else { '' }; & $add $p.ae "This program$in"; & $add $p.rae "Default$in"; $c = @{}; foreach ($x in $p.aes) { $i = $x.LastIndexOf("`t"); $t = $x.Substring($i + 1); if (-not $c[$t]) { $c[$t] = @() }; $c[$t] += $x.Substring(0, $i) }; foreach ($t in $c.Keys) { & $add $t "$(if ($c[$t].Count -eq 1) { $c[$t][0] } else { "$($c[$t].Count) clinics" })$in" } }; $u
+    Save-Pacs; $u = @{}; $many = @($cfg.servers).Count -gt 1; $add = { param($t, $what) $t = [Dm.TitleRow]::Clean($t); if ($t) { if (-not $u.ContainsKey($t)) { $u[$t] = [Collections.ArrayList]@() }; [void]$u[$t].Add($what) } }
+    foreach ($p in $cfg.servers) { $in = if ($many) { " ($($p.name))" } else { '' }; & $add $p.ae "This program$in"; & $add $p.rae "Default$in"; $c = @{}; foreach ($x in $p.aes) { $i = $x.LastIndexOf("`t"); $t = $x.Substring($i + 1); if (-not $c[$t]) { $c[$t] = @() }; $c[$t] += $x.Substring(0, $i) }; foreach ($t in $c.Keys) { $n = $c[$t]; $k = [Dm.TitleRow]::Clean($t); if ($k) { $h = $u[$k]; if (-not $h) { $h = $u[$k] = [Collections.ArrayList]@() }; [void]$h.Add($(if ($n.Count -eq 1) { $n[0] + $in } else { "$($n.Count) clinics$in" })) } } }; $u
 }
 function Get-TitleOf($x) { [Dm.TitleRow]::Clean("$(Get-Field $x 'a')") }
 # A title that is written somewhere else joins the list by itself
-function Sync-Titles { $u = Get-Uses; $have = @{}; $l = @(foreach ($x in $cfg.aelist) { $t = Get-TitleOf $x; if ($t -and -not $have[$t]) { $have[$t] = $true; @{ a = $t; d = "$(Get-Field $x 'd')" } } }); $new = @($u.Keys | Where-Object { -not $have[$_] -and -not [Dm.TitleRow]::Wrong($_) } | Sort-Object | ForEach-Object { @{ a = $_; d = '' } }); if ($new.Count -or $l.Count -ne @($cfg.aelist).Count) { $cfg.aelist = @($l + $new); Save-Config }; $u }
+function Get-Rows($List, [string[]]$Keys) { $l = [object[]]@(foreach ($x in $List) { if ($null -ne $x) { $x } }); if ([Dm.Bulk]::Can($l)) { return $l }; foreach ($x in $l) { $h = @{}; foreach ($k in $Keys) { $h[$k] = "$(Get-Field $x $k)" }; $h } }   # lines that the engine can read
+function Get-TitleList($List, [bool]$Right) { [Dm.Bulk]::Titles([object[]]@(Get-Rows $List @('a', 'd')), $Right) }
+function Sync-Titles { $u = Get-Uses; $l = @(Get-TitleList $cfg.aelist $false); $have = @{}; foreach ($x in $l) { $have[$x.a] = $true }; $new = @(@(foreach ($t in $u.Keys) { if (-not $have[$t] -and -not [Dm.TitleRow]::Wrong($t)) { $t } }) | Sort-Object | ForEach-Object { @{ a = $_; d = '' } }); $n = @($cfg.aelist).Count; $cfg.aelist = @($l + $new); if ($new.Count -or $l.Count -ne $n) { Save-Config }; $u }
 function Save-Titles { $cfg.aelist = @(foreach ($r in $titleRows) { @{ a = $r.Title; d = $r.Text } }); Save-Config }
 function Show-Titles {
     $u = Sync-Titles; $now = @($titleRows | ForEach-Object Title); $want = @($cfg.aelist | ForEach-Object { $_.a } | Sort-Object)
@@ -104,23 +107,22 @@ $ui.TiGrid.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Win
 # ---- the list under a field
 $aeFor = $null
 function Show-Pick($Button, $For) { $script:aeFor = $For; [void](Sync-Titles); $ui.AePop.PlacementTarget = $Button; $ui.AeQ.Text = ''; Update-Pick; $ui.AePop.IsOpen = $true; [void]$ui.AeQ.Focus() }
-function Update-Pick { $q = $ui.AeQ.Text.Trim(); $l = @($cfg.aelist | Where-Object { -not $q -or $_.a.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or "$($_.d)".IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | Sort-Object { $_.a } | ForEach-Object { $r = New-Object Dm.TitleRow; $r.Set($_.a); $r.SetText($_.d); $r }); $ui.AeList.ItemsSource = [Dm.TitleRow[]]$l; Set-Vis $ui.AeList ($l.Count -gt 0); Set-Vis $ui.AeNone ($l.Count -eq 0) }
-function Set-Pick($Row) { $ui.AePop.IsOpen = $false; if (-not $Row -or -not $script:aeFor) { return }; if ($script:aeFor -is [Dm.ClinicRow]) { $script:aeFor.Ae = $Row.Title } else { $script:aeFor.Text = $Row.Title; [void]$script:aeFor.Focus(); Save-Aes } }
+function Update-Pick { $q = $ui.AeQ.Text.Trim(); $l = @($cfg.aelist | Where-Object { -not $q -or $_.a.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or "$($_.d)".IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | Sort-Object { $_.a } | ForEach-Object { $r = New-Object Dm.TitleRow; $r.Set($_.a); $r.SetText($_.d); $r }); if ($script:aeFor -is [scriptblock]) { $x = [Dm.TitleRow]::Clean($q); $r = New-Object Dm.TitleRow; if (-not $q) { if ($cfg.rae.Trim()) { $r.Set(''); $r.SetText("Use the default, $($cfg.rae.Trim())"); $l = @($r) + $l } } elseif ($hit = @($l | Where-Object { $_.Title -ceq $x })[0]) { $l = @($hit) + @($l | Where-Object { $_ -ne $hit }) } elseif (-not [Dm.TitleRow]::Wrong($x)) { $r.Set($x); $r.SetText('New AE title'); $l = @($r) + $l } }; $ui.AeList.ItemsSource = [Dm.TitleRow[]]$l; Set-Vis $ui.AeList ($l.Count -gt 0); Set-Vis $ui.AeNone ($l.Count -eq 0) }
+function Set-Pick($Row) { $ui.AePop.IsOpen = $false; if (-not $Row -or -not $script:aeFor) { return }; if ($script:aeFor -is [scriptblock]) { & $script:aeFor $Row.Title } else { $script:aeFor.Text = $Row.Title; [void]$script:aeFor.Focus(); Save-Aes } }
 $ui.AeQ.Add_TextChanged({ Update-Pick }); $ui.AeQ.Add_PreviewKeyDown({ if ($_.Key -eq 'Down' -and $ui.AeList.Items.Count) { $_.Handled = $true; $ui.AeList.SelectedIndex = 0; $ui.AeList.UpdateLayout(); [void]$ui.AeList.ItemContainerGenerator.ContainerFromIndex(0).Focus() } elseif ($_.Key -eq 'Return') { $_.Handled = $true; if ($ui.AeList.Items.Count) { Set-Pick $ui.AeList.Items[0] } } elseif ($_.Key -eq 'Escape') { $_.Handled = $true; $ui.AePop.IsOpen = $false } })
 $ui.AeList.Add_PreviewMouseLeftButtonUp({ $x = $_.OriginalSource; if ($x -is [Windows.FrameworkElement] -and $x.DataContext -is [Dm.TitleRow]) { Set-Pick $x.DataContext } }); $ui.AeList.Add_KeyDown({ if ($_.Key -eq 'Return') { $_.Handled = $true; Set-Pick $ui.AeList.SelectedItem } })
 $ui.SrvAeGo.Add_Click({ Show-Pick $ui.SrvAeGo $ui.SrvAe }); $ui.SrvRaeGo.Add_Click({ Show-Pick $ui.SrvRaeGo $ui.SrvRae })
-$ui.SendGrid.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler] { param($s, $e) if ($e.OriginalSource -is [Windows.Controls.Button] -and $e.OriginalSource.Tag -is [Dm.ClinicRow]) { Show-Pick $e.OriginalSource $e.OriginalSource.Tag } })
-$ui.SendGrid.Add_LostKeyboardFocus({ if ($_.OriginalSource -is [Windows.Controls.TextBox]) { [void](Sync-Titles) } })
 
 # ---------------------------------------------------------------- the parts of the settings, for export, import and the names of earlier settings
 $parts = [ordered]@{
     titles  = @{ n = 'AE titles'; k = @('aelist') }
-    clinics = @{ n = 'Clinics and their names in the files'; k = @('one', 'clinicTag') }
+    clinics = @{ n = 'Clinics and their names in the files'; k = @('one', 'clinicTag', 'like', 'likeRings', 'likeShort', 'likeTypos', 'oneName', 'nameOff') }
     pacs    = @{ n = 'PACS servers'; k = @() }
-    access  = @{ n = 'Access and folders'; k = @('mode', 'dicom', 'work', 'copies', 'originals', 'sorted', 'unpacked', 'pictures', 'export', 'logdir', 'pics') }
+    access  = @{ n = 'Access and folders'; k = @('mode', 'dicom', 'work', 'copies', 'originals', 'sorted', 'unpacked', 'moved', 'repaired', 'pictures', 'export', 'logdir', 'pics') }
     tags    = @{ n = 'Changes of tags'; k = @() }
-    sort    = @{ n = 'Sorting'; k = @('levels') }
+    sort    = @{ n = 'Sorting'; k = @('levels', 'sortname', 'sorts', 'sortdate', 'sortsame') }
     speed   = @{ n = 'Speed and sending'; k = @('files', 'conn', 'low', 'timeout', 'retries', 'hours', 'hourFrom', 'hourTo', 'hourWeek', 'full') }
+    storage = @{ n = 'Storage'; k = @('sqlkind', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust') }
     log     = @{ n = 'How long the log is kept'; k = @('logkeep') }
     update  = @{ n = 'Where updates come from'; k = @('upd', 'updauto') }
 }
@@ -128,13 +130,13 @@ foreach ($k in @($parts.Keys)) { $parts[$k].k = @($parts[$k].k | Where-Object { 
 $pastDir = [IO.Path]::Combine($DataDir, 'history'); $pastAt = @{}; $savedText = ''
 # A text for each part. When it is another one, that part has been changed. Counters such as the images of today do not count
 function Get-Marks {
-    $m = @{}; foreach ($k in $parts.Keys) { $m[$k] = @($parts[$k].k | Where-Object { $_ -ne 'aelist' } | ForEach-Object { "$_=$(@($cfg[$_]) -join '|')" }) -join "`n" }; $m.titles = @($cfg.aelist | ForEach-Object { "$(Get-Field $_ 'a')`t$(Get-Field $_ 'd')" }) -join "`n"; $m.clinics += $board.Json()
+    $m = @{}; foreach ($k in $parts.Keys) { $m[$k] = @($parts[$k].k | Where-Object { $_ -ne 'aelist' } | ForEach-Object { "$_=$(@($cfg[$_]) -join '|')" }) -join "`n" }; $m.titles = [Dm.Bulk]::Text([object[]]@(Get-Rows $cfg.aelist @('a', 'd'))); $m.clinics += $board.Json()
     $m.pacs = "$($cfg.target)`n" + (@($cfg.servers | ForEach-Object { $p = $_; "$($p.id)|$($p.name)|$(@($pacsKeys | ForEach-Object { $p[$_] }) -join '|')|$(@($p.nodes | ForEach-Object { "$($_.host):$($_.port):$($_.share):$($_.ps):$($_.gb)" }) -join ',')" }) -join "`n"); $m.Remove('tags'); $m
 }
 function Add-Past([string]$What, [bool]$Now) { if (-not $savedText) { return }; if ($Now) { try { [void][Dm.Past]::Put($pastDir, $What, $savedText, [DateTime]::Now, 60) } catch { Write-AppLog 'warn' "The earlier settings could not be saved: $($_.Exception.GetBaseException().Message)" } } else { [Dm.Past]::Later($pastDir, $What, $savedText, [DateTime]::Now, 60) } }
 # Every save of the settings goes through here. The settings from before the change are kept. Many small changes of the same thing within three minutes count as one
 function Write-Config([switch]$Now) {
-    $t = Get-ConfigText; $m = Get-Marks; $ch = @($parts.Keys | Where-Object { $m.ContainsKey($_) -and $m[$_] -cne $script:marks[$_] })
+    $t = Get-LocalText (Get-ConfigText); $m = Get-Marks; $ch = @($parts.Keys | Where-Object { $m.ContainsKey($_) -and $m[$_] -cne $script:marks[$_] })
     if ($ch.Count) { $t0 = [DateTime]::UtcNow; if (@($ch | Where-Object { -not $pastAt[$_] -or ($t0 - $pastAt[$_]).TotalMinutes -ge 3 }).Count) { Add-Past (@($ch | ForEach-Object { $parts[$_].n }) -join ', ') $Now; foreach ($k in $ch) { $pastAt[$k] = $t0 } }; $script:marks = $m }
     $script:savedText = $t; $saver.Put($t)
 }
@@ -142,13 +144,15 @@ function Write-Config([switch]$Now) {
 function Save-Step([string]$What) { Save-Config -Now; $pastAt.Clear(); Add-Past $What $true }
 
 # ---- export
-function Get-PartCount([string]$k) { switch ($k) { 'titles' { @($cfg.aelist).Count } 'clinics' { $board.Links.Count + $board.Aes.Count } 'pacs' { @($cfg.servers | Where-Object { @($_.nodes | Where-Object { $_.host }).Count }).Count } 'access' { [int][bool]$cfg.dicom } 'tags' { @(Get-TagList).Count } 'sort' { @($cfg.levels | Where-Object { $_ }).Count } 'update' { [int][bool]$cfg.upd } default { 1 } } }
+function Get-PartCount([string]$k) { switch ($k) { 'titles' { @($cfg.aelist).Count } 'clinics' { $board.Links.Count + $board.Aes.Count } 'pacs' { @($cfg.servers | Where-Object { @($_.nodes | Where-Object { $_.host }).Count }).Count } 'access' { [int][bool]$cfg.dicom } 'tags' { @(Get-TagList).Count } 'sort' { @($cfg.levels | Where-Object { $_ }).Count } 'update' { [int][bool]$cfg.upd } 'storage' { [int]([bool]$cfg.sqlsrv -or $cfg.sqlon) } default { 1 } } }
 function Format-Count([string]$k, [int]$n) { if ($n -eq 0) { return 'Nothing yet' }; switch ($k) { 'titles' { Plural $n 'title' } 'clinics' { Plural $n 'link' } 'pacs' { if ($n -eq 1) { '1 PACS' } else { "$n PACS" } } 'tags' { Plural $n 'change' } 'sort' { Plural $n 'folder level' } default { '' } } }
 # The changes on the page Change tags, or else those that are saved for this DICOM folder. A list goes along with its values
 function Get-TagList {
-    if ($ruleRows.Count) { foreach ($r in $ruleRows) { $m = $null; if ($r.How -eq 'From a list') { try { $d = Read-Map $r.Value; $m = @($d.GetEnumerator() | ForEach-Object { "$($_.Key)`t$($_.Value)" }) } catch { continue } }; @{ tag = $r.Tag; how = $r.How; find = $r.Find; value = $(if ($m) { '' } else { $r.Value }); map = $m } }; return }
-    $h = @{ set = 'Set to'; empty = 'Empty'; replace = 'Replace text'; prefix = 'Add before'; suffix = 'Add after'; trim = 'Remove extra spaces'; map = 'From a list' }
-    if ($fixes) { foreach ($r in $fixes.Rules) { @{ tag = "$([Dm.Tags]::Show($r.Tag)) $([Dm.Tags]::Name($r.Tag))"; how = $h[$r.How]; find = "$($r.Find)"; value = "$($r.Value)"; map = $(if ($r.Map) { @($r.Map.GetEnumerator() | ForEach-Object { "$($_.Key)`t$($_.Value)" }) }) } } }
+    $t = { param($n) if ($n) { "$([Dm.Tags]::Show($n)) $([Dm.Tags]::Name($n))".Trim() } else { '' } }; $ls = @($listSets.Values | Where-Object { $_.Lines().Count })
+    if ($ruleRows.Count + $ls.Count) { foreach ($s in $ls) { @{ tag = (& $t $s.Tag); how = 'From a list'; find = ''; value = ''; map = @($s.Lines()) } }; foreach ($r in $ruleRows) { @{ tag = $r.Tag; how = $r.How; find = $r.Find; value = $r.Value; map = $null; off = -not $r.On; from = $r.From; when = $r.When; iftag = $r.IfTag; iftext = $r.IfText } }; return }
+    $h = @{ set = 'Set to'; empty = 'Empty'; replace = 'Replace text'; prefix = 'Add before'; suffix = 'Add after'; trim = 'Remove extra spaces'; map = 'From a list'; copy = 'Copy from another tag' }
+    # Anonymising is not in the file: its codes are made from a secret that stays in the work folder
+    if ($fixes) { foreach ($r in $fixes.Rules) { if ($r.Set) { continue }; @{ tag = (& $t $r.Tag); how = $h[$r.How]; find = "$($r.Find)"; value = "$($r.Value)"; off = $false; from = (& $t $r.From); when = [Dm.RuleRow]::Whens[[Array]::IndexOf([Dm.Rule]::Ifs, $r.IfHow)]; iftag = (& $t $r.IfTag); iftext = $r.IfText; map = $(if ($r.Map) { @($r.Map.GetEnumerator() | ForEach-Object { "$($_.Key)`t$($_.Value)" }) }) } } }
 }
 function Get-ExportText([string[]]$Keys) {
     [void](Sync-Titles); $o = [ordered]@{ app = 'DICOM Migrator'; format = 2; version = $AppVersion; saved = [DateTime]::Now.ToString('yyyy-MM-dd HH:mm', $inv); parts = @($Keys) }
@@ -167,13 +171,13 @@ function Read-Settings([string]$File) {
     try { $o = [IO.File]::ReadAllText($File) | ConvertFrom-Json } catch { throw 'The file is damaged or is not a settings file from DICOM Migrator.' }; if ($o -isnot [Management.Automation.PSCustomObject]) { throw 'This is not a settings file from DICOM Migrator.' }; ConvertTo-Import $o
 }
 function ConvertTo-Import($o) {
-    $f = @{ o = $o; n = [ordered]@{}; servers = @(); used = '' }; $has = { param($k) $p = $o.PSObject.Properties[$k]; $p -and $null -ne $p.Value }; $list = { param($k) @((Get-Field $o $k) | Where-Object { $null -ne $_ }) }
+    $f = @{ o = $o; n = [ordered]@{}; servers = @(); used = '' }; $has = { param($k) $p = $o.PSObject.Properties[$k]; $p -and $null -ne $p.Value }; $list = { param($k) foreach ($x in (Get-Field $o $k)) { if ($null -ne $x) { $x } } }
     if (& $has 'servers') { $f.servers = @(foreach ($s in (& $list 'servers')) { ConvertTo-Pacs $s }); $f.used = "$(Get-Field $o 'used')"; if (-not $f.used) { $f.used = "$(@($f.servers | Where-Object { $_.id -and $_.id -ceq "$(Get-Field $o 'target')" } | ForEach-Object { $_.name })[0])" } }
     elseif (& $has 'nodes') { $p = ConvertTo-Pacs $o; $p.name = Get-FreeName "$(Get-Field @($p.nodes)[0] 'host')" @(); $p.aes = @(foreach ($a in (& $list 'aes')) { if ((Get-Field $a 'c') -and (Get-Field $a 'a')) { "$(Get-Field $a 'c')`t$(Get-Field $a 'a')" } }); if (@($p.nodes | Where-Object { $_.host }).Count) { $f.servers = @($p); $f.used = $p.name } }   # from the version with one PACS
     foreach ($p in $f.servers) { if (-not $p.name) { $p.name = Get-FreeName '' @($f.servers | Where-Object { $_.name }) } }; $chosen = & $list 'parts'
     foreach ($k in $parts.Keys) {
         if ($chosen.Count -and $chosen -notcontains $k) { continue }
-        $n = switch ($k) { 'titles' { @(& $list 'aelist').Count } 'clinics' { @(& $list 'links').Count + @(& $list 'aes').Count } 'pacs' { @($f.servers).Count } 'access' { [int]((& $has 'mode') -and [bool](Get-Field $o 'dicom')) } 'tags' { @(& $list 'changes').Count } 'sort' { @(& $list 'levels' | Where-Object { $_ }).Count } 'update' { [int][bool](Get-Field $o 'upd') } default { [int](@($parts[$k].k | Where-Object { & $has $_ }).Count -gt 0) } }
+        $n = switch ($k) { 'titles' { @(& $list 'aelist').Count } 'clinics' { @(& $list 'links').Count + @(& $list 'aes').Count } 'pacs' { @($f.servers).Count } 'access' { [int]((& $has 'mode') -and [bool](Get-Field $o 'dicom')) } 'tags' { @(& $list 'changes').Count } 'sort' { @(& $list 'levels' | Where-Object { $_ }).Count } 'update' { [int][bool](Get-Field $o 'upd') } 'storage' { [int]((& $has 'sqlkind') -or [bool](Get-Field $o 'sqlsrv')) } default { [int](@($parts[$k].k | Where-Object { & $has $_ }).Count -gt 0) } }
         if ($n) { $f.n[$k] = $n }
     }
     if (-not $f.n.Count) { throw 'There are no settings from DICOM Migrator in this file.' }; $f
@@ -187,63 +191,69 @@ function Read-SettingsList([string]$File) {
     else { throw 'The first line must have the names of the columns: Name, Clinic and AE title, or AE title and Description.' }
     ConvertTo-Import ([pscustomobject]$o)
 }
-function Merge-Titles($List, [bool]$Replace) { $l = @(foreach ($x in $List) { $t = Get-TitleOf $x; if ($t -and -not [Dm.TitleRow]::Wrong($t)) { @{ a = $t; d = "$(Get-Field $x 'd')" } } }); if ($Replace) { $cfg.aelist = $l; return }; $all = @($cfg.aelist | ForEach-Object { @{ a = (Get-TitleOf $_); d = "$(Get-Field $_ 'd')" } }); foreach ($x in $l) { $h = @($all | Where-Object { $_.a -ceq $x.a })[0]; if ($h) { if ($x.d) { $h.d = $x.d } } else { $all += $x } }; $cfg.aelist = $all }
+function Merge-Titles($List, [bool]$Replace) { $l = @(Get-TitleList $List $true); if ($Replace) { $cfg.aelist = $l; return }; $all = @(Get-TitleList $cfg.aelist $false); $at = @{}; foreach ($x in $all) { if (-not $at[$x.a]) { $at[$x.a] = $x } }; $new = @(foreach ($x in $l) { $h = $at[$x.a]; if ($h) { if ($x.d) { $h.d = $x.d } } else { $at[$x.a] = $x; $x } }); $cfg.aelist = @($all + $new) }
 # Puts the chosen parts in the settings. Gives lines about what could not be used. Images that have been sent stay with the PACS of the same name, and a new address is asked about before anything is sent to it
 function Merge-Import($f, [string[]]$Keys, [bool]$Replace) {
-    $o = $f.o; $say = @(); Save-Pacs; $v = { param($k) Get-Field $o $k }
-    foreach ($k in 'access', 'sort', 'speed', 'log', 'update') {
+    $o = $f.o; $say = @(); Save-Pacs; $v = { param($k) Get-Field $o $k }; $kept = [ordered]@{}   # kept: AE titles of clinics that are here already
+    # storage first: when the database is turned off, what stops the sending is kept for the archive that is open now, and access can change that
+    foreach ($k in 'storage', 'access', 'sort', 'speed', 'log', 'update') {
         if ($Keys -notcontains $k) { continue }; $before = @{}; foreach ($n in $parts[$k].k) { $before[$n] = $cfg[$n]; $x = & $v $n; if ($null -ne $x) { Set-Value $n $x } }
+        # Profiles of the user are added to those that are here
+        if ($k -eq 'sort' -and -not $Replace) { $names = @($cfg.sorts | ForEach-Object { "$_".Split("`t")[0] }); $cfg.sorts = @($cfg.sorts) + @($before.sorts | Where-Object { $names -notcontains "$_".Split("`t")[0] }) }
+        if ($k -eq 'storage') { $say += @(Import-Sql $before) }
         if ($k -eq 'access') {
             if ($cfg.mode -eq 'open' -and $before.mode -ne 'open') { $cfg.mode = 'hybrid'; $say += 'Full access is not imported. The access is Hybrid until you choose something else here.' }
             if ($cfg.work -and $cfg.dicom -and @(Get-Clash $cfg.work @($cfg.dicom)).Count) { foreach ($n in $before.Keys) { $cfg[$n] = $before[$n] }; $say += 'Access and folders were not changed: the work folder and the DICOM folder in the file are inside each other.' }
-            foreach ($n in 'copies', 'originals', 'sorted', 'unpacked', 'pictures', 'export', 'logdir') { if ($cfg[$n] -and $cfg.dicom -and $cfg[$n] -ne $before[$n] -and @(Get-Clash $cfg[$n] @($cfg.dicom)).Count) { $cfg[$n] = ''; $say += 'A folder of its own was left out, because it is inside the DICOM folder.' } }
+            foreach ($n in 'copies', 'originals', 'sorted', 'unpacked', 'moved', 'repaired', 'pictures', 'export', 'logdir') { if ($cfg[$n] -and $cfg.dicom -and $cfg[$n] -ne $before[$n] -and @(Get-Clash $cfg[$n] @($cfg.dicom)).Count) { $cfg[$n] = ''; $say += 'A folder of its own was left out, because it is inside the DICOM folder.' } }
             if ($cfg.logdir -ne $before.logdir) { Set-LogPlace $cfg.logdir }
         }
     }
     if ($Keys -contains 'update' -and $cfg.upd -and [Dm.UpdateJob]::Wrong($cfg.upd)) { $cfg.upd = ''; $say += 'The address for updates was not used. It has to be a folder or begin with https.' }; Limit-Config
     if ($Keys -contains 'pacs') {
         $l = if ($Replace) { @() } else { @($cfg.servers) }; $had = @($cfg.servers)
-        foreach ($p in $f.servers) { $me = @($had | Where-Object { $_.name -eq $p.name })[0]; $x = ConvertTo-Pacs $p; if ($me) { $x.id = $me.id; $x.at = $me.at; if ($me.sure) { $x.sure = $me.sure }; if (-not $Replace) { $have = @{}; foreach ($a in $x.aes) { $have[$a.Substring(0, $a.LastIndexOf("`t"))] = $true }; $x.aes = @($x.aes) + @($me.aes | Where-Object { -not $have[$_.Substring(0, $_.LastIndexOf("`t"))] }) } } else { $x.id = New-PacsId; $x.at = ''; $x.Remove('sure') }
+        foreach ($p in $f.servers) { $me = @($had | Where-Object { $_.name -eq $p.name })[0]; $x = ConvertTo-Pacs $p; if ($me) { $x.id = $me.id; $x.at = $me.at; if ($me.sure) { $x.sure = $me.sure }; if (-not $Replace) { $have = New-Object 'Collections.Generic.Dictionary[string,string]'; foreach ($a in $me.aes) { $i = $a.LastIndexOf("`t"); $have[$a.Substring(0, $i)] = $a.Substring($i + 1) }; $x.aes = @($me.aes) + @(foreach ($a in $x.aes) { $i = $a.LastIndexOf("`t"); $c = $a.Substring(0, $i); if (-not $have.ContainsKey($c)) { $a } elseif ($have[$c] -cne [Dm.TitleRow]::Clean($a.Substring($i + 1))) { $kept["$c ($($have[$c]) here, $([Dm.TitleRow]::Clean($a.Substring($i + 1))) in the file)"] = $true } }) } } else { $x.id = New-PacsId; $x.at = ''; $x.Remove('sure') }
             $l = @(@($l | Where-Object { $_.id -cne $x.id }) + $x) }
         $cfg.servers = @($l); if (-not (Get-Pacs) -or $Replace) { $u = @($l | Where-Object { $_.name -eq $f.used })[0]; if (-not $u) { $u = $l[0] }; $cfg.target = $u.id }
         $p = Get-Pacs; foreach ($k in $pacsKeys) { $cfg[$k] = $p[$k] }; $cfg.pacs = $p.at; $cfg.nodes = @($p.nodes); Set-PacsAes $p
     }
     if ($Keys -contains 'clinics') {
-        if ($Replace) { $board.Links.Clear(); $board.Aes.Clear(); $board.Off.Clear(); foreach ($x in (& $v 'off')) { [void]$board.Off.Add("$x") } }
-        foreach ($x in (& $v 'links')) { $n = "$(Get-Field $x 'n')"; $c = "$(Get-Field $x 'c')".Trim(); if ($c -and -not $board.Links.ContainsKey($n)) { $board.Links[$n] = $c } }   # a name that is linked already stays where it is
-        foreach ($x in (& $v 'aes')) { $c = "$(Get-Field $x 'c')".Trim(); $a = [Dm.TitleRow]::Clean("$(Get-Field $x 'a')"); if ($c -and $a -and -not [Dm.TitleRow]::Wrong($a)) { $board.Aes[$c] = $a } }
+        $board.Forget(); if ($Replace) { $board.ClearSaved(); $board.Aes.Clear(); $board.Off.Clear(); foreach ($x in (& $v 'off')) { [void]$board.Off.Add("$x") } }
+        [Dm.Bulk]::Links($board.Links, [object[]]@(Get-Rows (& $v 'links') @('n', 'c')))   # a name that is linked already stays where it is. An empty clinic: the user has said that the name is not linked
+        foreach ($x in [Dm.Bulk]::Aes($board.Aes, [object[]]@(Get-Rows (& $v 'aes') @('c', 'a')), $Replace)) { $kept[$x] = $true }
         foreach ($n in $parts.clinics.k) { $x = & $v $n; if ($null -ne $x) { Set-Value $n $x } }; Save-Pacs; if ($Keys -notcontains 'titles') { Merge-Titles (& $v 'aelist') $false }
     }
     if ($Keys -contains 'titles') { Merge-Titles (& $v 'aelist') $Replace }
     if ($Keys -contains 'tags') {
-        if ($Replace) { $ruleRows.Clear() }; foreach ($r in (& $v 'changes')) {
-            $value = "$(Get-Field $r 'value')"; $m = @((Get-Field $r 'map') | Where-Object { $_ }); $how = "$(Get-Field $r 'how')"; if ($ctx.Hows -notcontains $how -or -not [Dm.RuleRow]::TagOf("$(Get-Field $r 'tag')")) { $say += "A change of a tag was left out: $(Get-Field $r 'tag')"; continue }
-            if ($m.Count) { $d = [IO.Path]::Combine($DataDir, 'lists'); [void][IO.Directory]::CreateDirectory($d); $t = (@($m | ForEach-Object { $x = $_.Split("`t"); "`"$($x[0])`";`"$($x[1])`"" }) -join "`r`n") + "`r`n"; $value = [IO.Path]::Combine($d, "list $([Dm.Setup]::Sha([Text.Encoding]::UTF8.GetBytes($t)).Substring(0, 16)).csv"); [Dm.Saver]::Write($value, $t) }
-            if (-not @($ruleRows | Where-Object { $_.Tag -eq (Get-Field $r 'tag') -and $_.How -eq $how -and $_.Value -eq $value -and $_.Find -eq "$(Get-Field $r 'find')" }).Count) { New-Rule "$(Get-Field $r 'tag')" $how $value; $ruleRows[$ruleRows.Count - 1].Find = "$(Get-Field $r 'find')" }
+        if ($Replace) { $ruleRows.Clear(); foreach ($s in $listSets.Values) { if ($s.Rows.Count) { $s.Clear() } } }; foreach ($r in (& $v 'changes')) {
+            $value = "$(Get-Field $r 'value')"; $m = @((Get-Field $r 'map') | Where-Object { $_ }); $how = "$(Get-Field $r 'how')"; if (($ctx.Hows -notcontains $how -and $how -ne 'From a list') -or -not [Dm.RuleRow]::TagOf("$(Get-Field $r 'tag')")) { $say += "A change of a tag was left out: $(Get-Field $r 'tag')"; continue }
+            if ($how -eq 'From a list') { if ($m.Count) { $s = Get-ListSet ([Dm.RuleRow]::TagOf("$(Get-Field $r 'tag')")); $have = @{}; foreach ($x in $s.Lines()) { $have["$x"] = 1 }; $a = New-Object 'Collections.Generic.List[string[]]'; foreach ($x in $m) { if (-not $have["$x"]) { $a.Add([string[]]"$x".Split("`t")) } }; if ($a.Count) { [void]$s.Add($a) } }; continue }
+            $when = "$(Get-Field $r 'when')"; if ([Dm.RuleRow]::Whens -notcontains $when) { $when = [Dm.RuleRow]::Whens[0] }; $if = "$(Get-Field $r 'iftag')"; $ift = "$(Get-Field $r 'iftext')"; $from = "$(Get-Field $r 'from')"
+            if (-not @($ruleRows | Where-Object { $_.Tag -eq (Get-Field $r 'tag') -and $_.How -eq $how -and $_.Value -eq $value -and $_.Find -eq "$(Get-Field $r 'find')" -and $_.When -eq $when -and $_.IfTag -eq $if -and $_.IfText -eq $ift -and $_.From -eq $from }).Count) { New-Rule "$(Get-Field $r 'tag')" $how $value; $x = $ruleRows[$ruleRows.Count - 1]; $x.Find = "$(Get-Field $r 'find')"; $x.When = $when; $x.IfTag = $if; $x.IfText = $ift; $x.From = $from; $x.On = "$(Get-Field $r 'off')" -ne 'True' }
         }
     }
+    if ($kept.Count) { $say += "$(Plural $kept.Count 'clinic') kept the AE title from before: $(@($kept.Keys | Select-Object -First 8) -join ', ')$(if ($kept.Count -gt 8) { " and $(N ($kept.Count - 8)) more" })." }
     [void](Sync-Titles); $say | Select-Object -Unique
 }
 # The whole window shows the settings as they are now
 function Use-Config([bool]$Reload) {
-    Show-Live; $b = $script:busyUi; $script:busyUi = $true; try { for ($i = 0; $i -lt $lvBox.Count; $i++) { $lv = @($cfg.levels); $v = "$($lv[$i])"; $lvBox[$i].SelectedItem = $(if ($v) { $v } else { '(none)' }); $cfg.levels = $lv }; $ui.ChClinic.IsChecked = $cfg.clinicTag; $ui.ScanHow.SelectedIndex = [int]$cfg.full } finally { $script:busyUi = $b }
+    Show-Live; $b = $script:busyUi; $script:busyUi = $true; try { Show-SortChoices; $ui.ChClinic.IsChecked = $cfg.clinicTag; $script:nameKey = ''; $ui.ScanHow.SelectedIndex = [int]$cfg.full } finally { $script:busyUi = $b }
     Reset-How; $script:edit = $null; Update-Theme; if ($Reload -and $cfg.dicom -and $cfg.mode) { Open-Data }; Update-Page
 }
 function Import-Parts($f, [string[]]$Keys, [bool]$Replace, [string]$From) {
-    $was = "$($cfg.target)|$($cfg.dicom)|$($cfg.work)"; Save-Step "Import of $From"; $say = @(Merge-Import $f $Keys $Replace); $script:marks = Get-Marks; Use-Config ($was -ne "$($cfg.target)|$($cfg.dicom)|$($cfg.work)" -or $Keys -contains 'clinics'); Save-Config -Now
+    $was = "$($cfg.target)|$($cfg.dicom)|$($cfg.work)"; Save-Step "Import of $From"; $say = @(Merge-Import $f $Keys $Replace); if ($Keys -contains 'tags' -and (Get-PartCount 'tags')) { $script:ruleFrom = "the file $From" }; $script:marks = Get-Marks; Use-Config ($was -ne "$($cfg.target)|$($cfg.dicom)|$($cfg.work)" -or $Keys -contains 'clinics'); Save-Config -Now
     Write-AppLog 'info' "Imported from ${From}: $(@($Keys | ForEach-Object { $parts[$_].n }) -join ', ')$(if ($Replace) { '. Replaced what was there' })"; foreach ($x in $say) { Write-AppLog 'warn' $x }; $say
 }
 # Everything becomes as it was. What has been sent, and where, is never taken back
 function Restore-Past([string]$File) {
     $o = [IO.File]::ReadAllText($File) | ConvertFrom-Json; if ($o -isnot [Management.Automation.PSCustomObject]) { throw 'The file has no settings.' }; Save-Step 'Restored earlier settings'; $day = @{}; foreach ($p in $cfg.servers) { foreach ($n in $p.nodes) { $day["$($p.id) $($n.host) $($n.port)"] = $n } }; $log = $cfg.logdir
-    foreach ($k in @($cfg.Keys)) { if ('win', 'max', 'known', 'ps7', 'menu', 'team', 'teamdir', 'teamat', 'teamjob', 'clDay' -contains $k) { continue }; $cfg[$k] = $cfgNew[$k]; $v = Get-Field $o $k; if ($null -ne $v) { Set-Value $k $v } }; $ids = @($cfg.known | ForEach-Object { "$(Get-Field $_ 'id')" }); $cfg.known = @($cfg.known) + @((Get-Field $o 'known') | Where-Object { $_ -and $ids -notcontains "$(Get-Field $_ 'id')" }); Limit-Config; Read-Lists; Read-Servers
+    foreach ($k in @($cfg.Keys)) { if ('win', 'max', 'known', 'ps7', 'menu', 'team', 'teamdir', 'teamat', 'teamjob', 'clDay', 'shared', 'sqlon', 'sqlkind', 'sqlfile', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust' -contains $k) { continue }; $cfg[$k] = $cfgNew[$k]; $v = Get-Field $o $k; if ($null -ne $v) { Set-Value $k $v } }; $ids = @($cfg.known | ForEach-Object { "$(Get-Field $_ 'id')" }); $cfg.known = @($cfg.known) + @((Get-Field $o 'known') | Where-Object { $_ -and $ids -notcontains "$(Get-Field $_ 'id')" }); Limit-Config; Read-Lists; Read-Servers
     foreach ($p in $cfg.servers) { foreach ($n in $p.nodes) { $x = $day["$($p.id) $($n.host) $($n.port)"]; if ($x) { $n.day = $x.day; $n.used = $x.used } } }; $cfg.nodes = @((Get-Pacs).nodes); if ($cfg.logdir -ne $log) { Set-LogPlace $cfg.logdir }; $script:marks = Get-Marks; Use-Config $true; Save-Config -Now; Write-AppLog 'info' "Earlier settings restored: $([IO.Path]::GetFileNameWithoutExtension($File))"
 }
 # Letters outside ASCII are written as numbers, because the program file has only ASCII
 function Get-Code { $k = @($parts.Keys | Where-Object { $_ -ne 'tags' -and (Get-PartCount $_) }); $t = (Get-ExportText $k | ConvertFrom-Json | ConvertTo-Json -Depth 8 -Compress); "`$Preset = @'`r`n$([regex]::Replace($t, '[^\x20-\x7E]', { param($m) '\u{0:x4}' -f [int][char]$m.Value }))`r`n'@" }
 
 # ---------------------------------------------------------------- the Settings page: one tab at a time
-$setTabs = [ordered]@{ Folders = 'SpFolders'; Pacs = 'SpPacs'; Titles = 'SpTitles'; Speed = 'SpSpeed'; Move = 'SpMove'; Program = 'SpProgram' }; $setFrom = ''; $pcEdit = $null
+$setTabs = [ordered]@{ Folders = 'SpFolders'; Pacs = 'SpPacs'; Titles = 'SpTitles'; Speed = 'SpSpeed'; Storage = 'SpStorage'; Move = 'SpMove'; Program = 'SpProgram' }; $setFrom = ''; $pcEdit = $null
 function Get-SetTab { foreach ($k in $setTabs.Keys) { if ($ui["St$k"].IsChecked) { return $k } }; 'Folders' }
 foreach ($k in $setTabs.Keys) { $ui["St$k"].Add_Checked({ foreach ($x in $setTabs.Keys) { Set-Vis $ui[$setTabs[$x]] ($this.Name -eq "St$x") }; Update-Page }) }; foreach ($k in $setTabs.Keys) { Set-Vis $ui[$setTabs[$k]] ($k -eq 'Folders') }
 # Other pages lead here, and a button leads back
@@ -253,12 +263,12 @@ $folds = 'FoFiles', 'FoRun', 'FoOut'; foreach ($k in $folds) { $ui[$k].Add_Expan
 $ui.PSettings.Add_SizeChanged({ $w = $ui.PSettings.ActualWidth; $ui.MvTwo.Columns = $(if ($w -ge 560) { 2 } else { 1 }); $ui.PcAes.Columns = $(if ($w -ge 560) { 2 } else { 1 }); if ($page -eq 'Settings') { Update-Places } })
 function Update-SetPage {
     Set-Vis $ui.SetBackP ([bool]$setFrom); if ($setFrom) { $ui.SetBack.Content = "Back to $($ui["Nav$setFrom"].Content)" }
-    switch (Get-SetTab) { 'Folders' { Update-Places } 'Pacs' { Update-Pacs } 'Titles' { Show-Titles } 'Speed' { Update-Speed } 'Move' { Update-Move } 'Program' { Update-Program } }
+    switch (Get-SetTab) { 'Folders' { Update-Places } 'Pacs' { Update-Pacs } 'Titles' { Show-Titles } 'Speed' { Update-Speed } 'Storage' { Update-Storage } 'Move' { Update-Move } 'Program' { Update-Program } }
 }
 
 # ---- Folders
-$heavy = 'copies', 'originals', 'sorted', 'unpacked'; $placeRows = [Dm.PlaceRow[]]@(foreach ($x in @('copies', 'Copies', 'Corrected copies. Send uses them'), @('originals', 'Originals', 'Saved before a file is overwritten'), @('sorted', 'Sorted', 'Sorted files'), @('unpacked', 'Unpacked', 'Files from archives'), @('pictures', 'Pictures', 'Images and films from Convert to images'), @('export', 'Export', 'Lists and reports'), @('logdir', 'Log', 'What the program has done')) { $r = New-Object Dm.PlaceRow; $r.Key = $x[0]; $r.Name = $x[1]; $r.About = $x[2]; $r }); $ui.PlaceList.ItemsSource = $placeRows
-function Get-Place([string]$k) { if ($cfg[$k]) { $cfg[$k] } else { switch ($k) { 'logdir' { [IO.Path]::Combine($DataDir, 'log') } 'copies' { Sub 'Copies' } 'originals' { Sub 'Originals' } 'sorted' { Sub 'Sorted' } 'unpacked' { Sub 'Unpacked' } 'pictures' { Sub 'Pictures' } 'export' { Sub 'Export' } } } }
+$heavy = 'copies', 'originals', 'sorted', 'unpacked', 'repaired'; $placeRows = [Dm.PlaceRow[]]@(foreach ($x in @('copies', 'Copies', 'Corrected copies. Send uses them'), @('originals', 'Originals', 'Saved before a file is overwritten'), @('sorted', 'Sorted', 'Sorted files'), @('unpacked', 'Unpacked', 'Files from archives'), @('repaired', 'Repaired', 'Files from Repair files. Send uses them'), @('pictures', 'Pictures', 'Images and films from Convert to images'), @('export', 'Export', 'Lists and reports'), @('logdir', 'Log', 'What the program has done')) { $r = New-Object Dm.PlaceRow; $r.Key = $x[0]; $r.Name = $x[1]; $r.About = $x[2]; $r }); $ui.PlaceList.ItemsSource = $placeRows
+function Get-Place([string]$k) { if ($cfg[$k]) { $cfg[$k] } else { switch ($k) { 'logdir' { [IO.Path]::Combine($DataDir, 'log') } 'copies' { Sub 'Copies' } 'originals' { Sub 'Originals' } 'sorted' { Sub 'Sorted' } 'unpacked' { Sub 'Unpacked' } 'repaired' { Sub 'Repaired' } 'pictures' { Sub 'Pictures' } 'export' { Sub 'Export' } } } }
 # Where a list is saved from the start
 function Get-ExportDir { $p = Get-Place 'export'; if ($p -and ($cfg.export -or [Dm.Space]::There($cfg.work))) { try { [void][IO.Directory]::CreateDirectory($p); return $p } catch { } }; if ($cfg.work -and [Dm.Space]::There($cfg.work)) { $cfg.work } else { '' } }
 function Get-PathRoom([double]$Taken) { if (-not $script:pathWide) { $t = New-Object Windows.Controls.TextBlock; $t.Style = $win.Resources['Path']; $t.Text = 'm' * 100; $t.Measure((New-Object Windows.Size([double]::PositiveInfinity, 100))); $script:pathWide = $t.DesiredSize.Width / 100 }; [int][Math]::Max(20, [Math]::Floor(($ui.PSettings.ActualWidth - $Taken) / $script:pathWide)) }
@@ -284,7 +294,7 @@ function Set-Place([string]$k, [string]$p) {
 }
 function Request-Place([string]$k, [string]$p) {
     $old = Get-Place $k; $script:plKey = $k; $script:plTo = $p; $set = { $e = Set-Place $script:plKey $script:plTo; if ($e) { "!$e" } }; if ($p) { $e = Test-Place $k $p; if ($e) { Show-Error $e; return } }
-    $t = switch ($k) { 'originals' { 'Originals that are saved there stay there. To put them back you have to choose that folder here again.' } 'unpacked' { 'Images that are unpacked there are left out of the next scan.' } 'copies' { 'Copies that are made already stay there, and Send still uses them.' } 'logdir' { 'The log so far stays there.' } default { '' } }
+    $t = switch ($k) { 'originals' { 'Originals that are saved there stay there. To put them back you have to choose that folder here again.' } 'unpacked' { 'Images that are unpacked there are left out of the next scan.' } 'copies' { 'Copies that are made already stay there, and Send still uses them.' } 'repaired' { 'Files that are repaired already stay there, and Send still uses them.' } 'logdir' { 'The log so far stays there.' } default { '' } }
     if ($t -and $old -and ($k -eq 'logdir' -or [Dm.Space]::There($old))) { Show-Ask 'Change the folder?' @("From $old", "To $(if ($p) { $p } else { 'the root folder' })", $t) 'Change' $set } else { $e = & $set; if ($e) { Show-Error $e.TrimStart('!') } }
 }
 $ui.PlaceList.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler] { param($s, $e) $r = $e.OriginalSource.Tag; if ($r -isnot [Dm.PlaceRow]) { return }; if ($e.OriginalSource.Content -eq 'Follow the root folder') { Request-Place $r.Key '' } else { $p = Select-Folder "Folder for $($r.Name)" $r.Full; if ($p) { Request-Place $r.Key $p } } })
@@ -348,10 +358,10 @@ function Get-Ticked { [string[]]@($partRows | Where-Object { $_.On } | ForEach-O
 function Show-Export { [void](Sync-Titles); $n = [ordered]@{}; foreach ($k in $parts.Keys) { $n[$k] = Get-PartCount $k }; $l = New-PartList $n @('tags') 'Changes of tags can have patient data in their lists. Passwords are never in the file.'; Show-Ask 'What do you want to export?' @($l) 'Export...' { $f = Select-Save 'DICOM-Migrator-settings' 'json'; if ($f) { Save-Export $f (Get-Ticked) } else { '!Nothing was saved.' } }; Update-PartList }
 function Save-Export([string]$File, [string[]]$Keys) { [Dm.Saver]::Write($File, (Get-ExportText $Keys)); try { [IO.File]::Delete("$File.bak") } catch { }; $ui.SetMsg.Text = "Saved: $File"; Update-Page; Write-AppLog 'info' "Settings exported to ${File}: $(@($Keys | ForEach-Object { $parts[$_].n }) -join ', ')" }
 $ui.SetExp.Add_Click({ Show-Export })
-function Show-Import([string]$File) {
-    if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; try { $f = Read-Settings $File } catch { Show-Error $_.Exception.Message; return }; $script:impData = $f; $script:impFrom = [IO.Path]::GetFileName($File); $note = @($(if ($f.n.Contains('access')) { 'Access and folders belong to one computer, so they are not ticked.' }), $(if ($f.n.Contains('tags')) { 'Changes of tags can have patient data. They are only put on the page Change tags.' }) | Where-Object { $_ }) -join ' '
+function Show-Import([string]$File, [string]$Text) {
+    if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; try { $f = if ($Text) { ConvertTo-Import ($Text | ConvertFrom-Json) } else { Read-Settings $File } } catch { Show-Error $_.Exception.Message; return }; $script:impData = $f; $script:impFrom = [IO.Path]::GetFileName($File); $note = @($(if ($f.n.Contains('access')) { 'Access and folders belong to one computer, so they are not ticked.' }), $(if ($f.n.Contains('tags')) { 'Changes of tags can have patient data. They are only put on the page Change tags.' }) | Where-Object { $_ }) -join ' '
     $s = New-Object Windows.Controls.StackPanel; $s.Margin = '0,4,0,0'; $script:impAdd = New-Object Windows.Controls.ComboBox; foreach ($x in 'Add to what I have', 'Replace what I have, in the parts I tick') { [void]$impAdd.Items.Add($x) }; $impAdd.SelectedIndex = 0; [Windows.Automation.AutomationProperties]::SetName($impAdd, 'How to import'); $script:impD = New-Object Windows.Controls.TextBlock; $impD.Style = $win.Resources['D']; $impD.Margin = '0,6,0,0'
-    $say = { $impD.Text = if ($impAdd.SelectedIndex) { 'What you have now in these parts is taken away. It is saved under Earlier settings.' } else { 'The same name is updated. Clinic names that are linked already stay where they are.' } }; $impAdd.Add_SelectionChanged($say); & $say; [void]$s.Children.Add($impAdd); [void]$s.Children.Add($impD)
+    $say = { $impD.Text = if ($impAdd.SelectedIndex) { 'What you have now in these parts is taken away. It is saved under Earlier settings.' } else { 'The same name is updated. Clinic names that are linked already stay where they are, and clinics keep their AE titles.' } }; $impAdd.Add_SelectionChanged($say); & $say; [void]$s.Children.Add($impAdd); [void]$s.Children.Add($impD)
     Show-Ask "Import from $($script:impFrom)" @((New-PartList $f.n @('access', 'tags') $note), $s) 'Import' { $k = Get-Ticked; if (-not $k.Count) { return '!Choose at least one part.' }; $say = @(Import-Parts $script:impData $k ([bool]$impAdd.SelectedIndex) $script:impFrom | Where-Object { $_ }); $ui.SetMsg.Text = "Imported from $($script:impFrom)."; Update-Page; if ($say.Count) { Show-Ask 'Imported' $say 'OK' $null } }; Update-PartList
 }
 $ui.SetImp.Add_Click({ if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; $d = New-Object Microsoft.Win32.OpenFileDialog; $d.Filter = 'Settings and lists (*.json;*.csv)|*.json;*.csv'; if ($d.ShowDialog($win)) { Show-Import $d.FileName } })
@@ -421,7 +431,7 @@ $ui.UpBack.Add_Click({ if ($job -or $send) { Show-Error 'Wait until the job is d
 function Update-Program {
     Update-Install; $busy = [bool]$script:upJob; $ui.UpT.Text = if ($upText) { $upText } else { 'The program is never updated by itself.' }; $ui.UpGo.Content = if ($upFound) { "Update to $($upFound.Version)..." } else { 'Check for updates' }; $ui.UpGo.Style = $win.Resources[$(if ($upFound) { 'Pri' } else { [Windows.Controls.Button] })]; $ui.UpGo.IsEnabled = -not $busy; $ui.UpFile.IsEnabled = -not $busy -and -not $job -and -not $send
     if (-not $ui.UpSrc.IsKeyboardFocused -and -not ($upText -and [Dm.UpdateJob]::Wrong($ui.UpSrc.Text))) { $ui.UpSrc.Text = $cfg.upd }; $ui.UpAuto.IsChecked = $cfg.updauto; $old = [Dm.Setup]::VersionOf([Dm.Setup]::PreviousOf((Get-ProgramFile))); Set-Vis $ui.UpBack ([bool]$old); $ui.UpBack.Content = "Go back to $old..."
-    if ($ui.FoFiles.IsExpanded) { $ui.HomeList.ItemsSource = [Dm.PlaceRow[]]@(Get-Homes) }
+    Update-SharedCard; if ($ui.FoFiles.IsExpanded) { $ui.HomeList.ItemsSource = [Dm.PlaceRow[]]@(Get-Homes) }
     if ($ui.FoRun.IsExpanded) {
         $now7 = $PSVersionTable.PSVersion.Major -ge 7; $has = [bool](Find-Pwsh); $ui.SetPs7T.Text = if ($now7) { "The program runs in PowerShell $($PSVersionTable.PSVersion)" } else { "The program runs in Windows PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)" }; $ui.SetPs7D.Text = if ($has) { 'PowerShell 7 has a newer .NET. It can be a little faster when the disk is not the limit.' } else { 'PowerShell 7 is not installed. It is optional and can be a little faster when the disk is not the limit.' }; $ui.SetPs7.Content = if ($now7) { 'Turn off' } elseif ($has) { 'Turn on' } else { 'Install...' }
         $ui.SetAdminT.Text = if ($IsAdmin) { 'The program runs as administrator' } else { 'The program runs as an ordinary user' }; Set-Vis $ui.SetAdmin (-not $IsAdmin)
@@ -429,7 +439,7 @@ function Update-Program {
     if ($ui.FoOut.IsExpanded) { $ui.OutD.Text = if ($inst) { 'The settings and what is known to be sent stay on the computer.' } else { 'The program is not installed.' }; $ui.OutGo.IsEnabled = [bool]$inst -and -not $job -and -not $send; $ui.OutAll.IsEnabled = -not $job -and -not $send }
 }
 function Get-Homes {
-    $n = Get-PathRoom 170; foreach ($x in @('Program', "Version $AppVersion", [IO.Path]::GetDirectoryName((Get-ProgramFile))), @('Settings and status', 'Settings, list of files, what has been sent', $DataDir), @('Log', 'One file for each month', $LogDir), @('Work folder', 'Copies, saved originals, sorted files and lists', $cfg.work)) { if (-not $x[2]) { continue }; $r = New-Object Dm.PlaceRow; $r.Name = $x[0]; $r.About = $x[1]; $r.Full = $x[2]; $r.Tip = $x[2]; $r.Path = [Dm.Many]::Short($x[2], $n); $r.Can = -not [Dm.Space]::Lost($x[2]); $r }
+    $n = Get-PathRoom 170; foreach ($x in @('Program', "Version $AppVersion", [IO.Path]::GetDirectoryName((Get-ProgramFile))), @('Settings and status', 'Settings, list of files, what has been sent', $DataDir), @('Database', 'The built-in database', $(if ($cfg.sqlon -and $cfg.sqlkind -eq 1) { [IO.Path]::GetDirectoryName((Get-SqlFile)) })), @('Log', 'One file for each month', $LogDir), @('Work folder', 'Copies, saved originals, sorted files and lists', $cfg.work)) { if (-not $x[2]) { continue }; $r = New-Object Dm.PlaceRow; $r.Name = $x[0]; $r.About = $x[1]; $r.Full = $x[2]; $r.Tip = $x[2]; $r.Path = [Dm.Many]::Short($x[2], $n); $r.Can = -not [Dm.Space]::Lost($x[2]); $r }
 }
 $ui.HomeList.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler] { param($s, $e) if ($e.OriginalSource.Tag -is [Dm.PlaceRow]) { [void][Dm.Away]::Start((New-Object Diagnostics.ProcessStartInfo('explorer.exe', "`"$($e.OriginalSource.Tag.Full)`""))) } })
 $ui.SetAdmin.Add_Click({ Restart-Program -Admin })
@@ -437,9 +447,9 @@ $ui.SetPs7.Add_Click({ if ($PSVersionTable.PSVersion.Major -ge 7) { $cfg.ps7 = $
 
 # ---- uninstall. The list on the screen is the list that is used
 function Get-Removal([bool]$All) {
-    $r = New-Object Dm.Removal(, [string[]]@(@($cfg.dicom, $cfg.copies, $cfg.originals, $cfg.sorted, $cfg.unpacked, $cfg.pictures) + @(if ($cfg.work) { foreach ($n in 'Copies', 'Originals', 'Sorted', 'Unpacked', 'Fixed', 'Edited', 'Moved', 'Pictures') { Sub $n } }) | Where-Object { $_ })); $i = Get-Install
+    $r = New-Object Dm.Removal(, [string[]]@(@($cfg.dicom, $cfg.copies, $cfg.originals, $cfg.sorted, $cfg.unpacked, $cfg.moved, $cfg.repaired, $cfg.pictures) + @(if ($cfg.work) { foreach ($n in 'Copies', 'Originals', 'Sorted', 'Unpacked', 'Repaired', 'Repaired from other folders', 'Fixed', 'Edited', 'Moved', 'New image IDs', 'Pictures') { Sub $n } }) | Where-Object { $_ })); $i = Get-Install
     if ($i) { foreach ($f in $i.to, [Dm.Setup]::PreviousOf($i.to)) { $r.File($f) }; foreach ($k in 'desk', 'menu') { if ($i[$k]) { $r.File($i.links[$k]) } }; $r.File($setup.file); if ($i.dir -ne $DataDir) { $r.Folders.Add($i.dir) } }
-    if ($All) { if ($cfg.logdir) { foreach ($f in [IO.Directory]::GetFiles($cfg.logdir)) { if ([Dm.LogKeep]::Mine([IO.Path]::GetFileName($f))) { $r.File($f) } } }; $r.Data($DataDir) }; $r
+    if ($All) { if ($cfg.logdir) { foreach ($f in [IO.Directory]::GetFiles($cfg.logdir)) { if ([Dm.LogKeep]::Mine([IO.Path]::GetFileName($f))) { $r.File($f) } } }; $r.Data($DataDir); if ($cfg.sqlfile) { foreach ($x in '', '-wal', '-shm') { $r.File("$($cfg.sqlfile)$x") } } }; $r
 }
 function Request-Remove([bool]$All) {
     if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; if ($All) { Save-Config -Now; $book.Wait(2000) }; $r = Get-Removal $All; $script:rmAll = $All; $t = New-Object Windows.Controls.TextBlock; $t.Style = $win.Resources['D']; $t.Margin = '0,0,0,10'; $t.Text = @($r.Lines()) -join "`n"; $every = $null; if ($t.Text -match '(?m) \.\.\.$') { $t.Margin = '0,0,0,4'; $every = New-Object Windows.Controls.Button; $every.Style = $win.Resources['Link']; $every.Content = "Show all $(N $r.Files.Count) files"; $every.HorizontalAlignment = 'Left'; $every.Margin = '0,0,0,10'; $every.Tag = @($t, (@($r.Files) -join "`n")); $every.Add_Click({ param($b) $b.Tag[0].Text = $b.Tag[1]; $b.Visibility = 'Collapsed' }) }; $l = @($(if ($All) { 'This disappears. It cannot be undone:' } else { 'This disappears:' }), $t, $every) + @($(if ($All) { "What has been sent is forgotten, so a new installation would send all images again. Corrections are forgotten too, so make them again before you send. $(Size $r.Size) in all." } else { 'Settings, log and what has been sent stay.' }), "DICOM files, copies and saved originals stay$(if ($cfg.work) { ", with everything else in $($cfg.work)" })."); if ($All -and $r.Kept.Count) { $l += "Not made by the program, so it stays: $(@($r.Kept | Select-Object -First 5) -join ', ')$(if ($r.Kept.Count -gt 5) { " and $($r.Kept.Count - 5) more" })" }

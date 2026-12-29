@@ -12,6 +12,6 @@ if ($Role -eq 'helper') {
 } else {
     $c = [Dm.Catalog]::Load($Home1); $st = New-Object Dm.State($Home1, 'x'); $st.Apply($c); $t = New-Object Dm.Target; $t.Calling = 'MIGRATOR'; $t.Timeout = 5; $t.Nodes.Add([Dm.Node]::Make('127.0.0.1', $Port, 50, 0, 0, 0))
     $team = [Dm.Team]::Create($Folder, $Version, $Name); $team.LostSeconds = 6; $team.BatchSeconds = 3; $team.Setup($c.Files, $st, [string[]]($Src, $Copies), $null, $t, 'KLINIK01', 'x', "$Src"); $ae = New-Object 'Collections.Generic.Dictionary[string,string]'
-    $j = New-Object Dm.TeamSend($team, $t, $c.Files, $ae, 'KLINIK01', $Src, $st); [void]$j.Start(); Say 'started'; while ((& $go) -and $j.Running) { Logs $j; Start-Sleep -Milliseconds 100 }
-    $j.Stop = $true; [void]$j.Join(40000); Logs $j; $st.Dispose(); $team.Close(5000); Say "end|$($j.Done)|$($j.Total)|$($j.Failed)|$($j.Error)"
+    $j = New-Object Dm.TeamSend($team, $t, $c.Files, $ae, 'KLINIK01', $Src, $st); $trace = [Dm.TeamTest]::Watch($j); [void]$j.Start(); Say 'started'; while ((& $go) -and $j.Running) { Logs $j; Start-Sleep -Milliseconds 100 }
+    $j.Stop = $true; [void]$j.Join(40000); Logs $j; $st.Dispose(); $team.Close(5000); foreach ($x in $trace.ToArray()) { Say "trace|$x" }; Say "end|$($j.Done)|$($j.Total)|$($j.Failed)|$($j.Error)"
 }

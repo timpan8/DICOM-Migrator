@@ -6,9 +6,11 @@
     powershell -ExecutionPolicy Bypass -File .\DICOM-Migrator.ps1
   It works as an ordinary user in the Windows PowerShell 5.1 that is part of Windows. Nothing has to be installed.
   Settings, log and status are kept in %LOCALAPPDATA%\DICOM-Migrator.
+.PARAMETER Settings
+  A settings file on a disk or in a shared folder, or its https address. It is read at this start. The same can be chosen for every start under Settings, Program.
 #>
 [CmdletBinding()]
-param([switch]$Child, [string]$DataDir = '', [switch]$Test, [switch]$Wait)
+param([switch]$Child, [string]$DataDir = '', [string]$Settings = '', [switch]$Test, [switch]$Wait)
 $ErrorActionPreference = 'Stop'
 $AppVersion = '#VERSION#'
 $ScriptPath = $PSCommandPath
@@ -23,21 +25,25 @@ function Stop-WithMessage([string]$Text) { if ($Test) { throw $Text }; Add-Type 
 if (-not $ScriptPath) { Stop-WithMessage 'Save DICOM-Migrator.ps1 to a folder first, then right-click it and choose Run with PowerShell.' }
 if ($DataDir) { $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir) } else { $DataDir = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'DICOM-Migrator') }
 try { [void][IO.Directory]::CreateDirectory($DataDir) } catch { Stop-WithMessage "The settings folder cannot be used.`n`n$DataDir`n$($_.Exception.InnerException.Message)`n`nCheck that your account may write there and that the disk is not full." }
+# Where the settings come from in this run. The program starts itself again, from another folder, so a path is made whole here
+$SharedArg = $Settings.Replace('"', '').Trim(); if ($SharedArg -and $SharedArg -notmatch '^[A-Za-z][A-Za-z0-9+.-]+://') { try { $SharedArg = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SharedArg) } catch { } }
 
 # ---------------------------------------------------------------- settings
 $cfg = @{
-    servers = @(); aelist = @(); originals = ''; export = ''; logdir = ''; logkeep = 0; upd = ''; updauto = $false
+    servers = @(); aelist = @(); originals = ''; export = ''; logdir = ''; logkeep = 0; upd = ''; updauto = $false; shared = ''
     hours = $false; hourFrom = '18:00'; hourTo = '06:00'; hourWeek = $true
     mode = ''; dicom = ''; win = ''; max = $false; work = ''; theme = 0; files = 0; conn = 0; low = $false; ps7 = $false; full = $false; one = $false
-    ae = 'MIGRATOR'; rae = ''; tls = $false; thumb = ''; timeout = 60; retries = 3; share = 0; nodes = @(); links = @(); aes = @(); off = @(); clinicTag = $true; menu = @('Files', 'Pacs')
-    copies = ''; sorted = ''; unpacked = ''; pictures = ''; pics = ''; levels = @('Clinic', 'Patient ID', 'Study date', ''); target = 'pacs'; pacs = ''; known = @(); team = ''; teamdir = ''; teamsend = $true; teamat = @(); teamjob = 0; clDay = ''
+    ae = 'MIGRATOR'; rae = ''; tls = $false; thumb = ''; timeout = 60; retries = 3; share = 0; nodes = @(); links = @(); aes = @(); off = @(); clinicTag = $true; nameOff = @(); anon = @('name', 'id', 'birth', 'owner', 'vet', 'acc', 'note', 'private', 'clinic'); anonKey = $false; verTags = $false; menu = @('Files', 'Pacs')
+    copies = ''; sorted = ''; unpacked = ''; moved = ''; repaired = ''; rpend = '.dcm'; pictures = ''; pics = ''; levels = @('Clinic', 'Study date', 'Patient ID'); sortname = 'sop'; sorts = @(); sortdate = 0; sortsame = 0; target = 'pacs'; pacs = ''; known = @(); team = ''; teamdir = ''; teamsend = $true; teamat = @(); teamjob = 0; clDay = ''
+    sqlon = $false; sqlkind = 1; sqlfile = ''; sqltags = $false; sqlsrv = ''; sqldb = 'DicomMigrator'; sqlauth = 0; sqluser = ''; sqlenc = $true; sqltrust = $false
+    like = 1; likeRings = $true; likeShort = $true; likeTypos = $true; oneName = 'All files'; clueCols = @('Date', 'Address', 'Station', 'Device', 'Serial', 'Vet', 'Folder')
 }
 $CfgFile = [IO.Path]::Combine($DataDir, 'settings.json'); $cfgNote = ''; $cfgNew = @{}; foreach ($k in $cfg.Keys) { $cfgNew[$k] = $cfg[$k] }
 # One value that is wrong does not stop the others
 function Set-Value([string]$k, $v) { try { if ($cfg[$k] -is [array]) { $cfg[$k] = @($v) } elseif ($cfg[$k] -is [int]) { $cfg[$k] = [int]$v } elseif ($cfg[$k] -is [bool]) { $cfg[$k] = [bool]$v } else { $cfg[$k] = "$v" } } catch { } }
 function Limit-Config {
-    foreach ($r in @('theme', 0, 2), @('share', 0, 3), @('files', 0, 128), @('conn', 0, 64), @('timeout', 5, 600), @('retries', 0, 20)) { $cfg[$r[0]] = [Math]::Max($r[1], [Math]::Min($r[2], $cfg[$r[0]])) }
-    if ('read', 'hybrid', 'open' -notcontains $cfg.mode) { $cfg.mode = '' }; if (0, 1, 3, 12 -notcontains $cfg.logkeep) { $cfg.logkeep = 0 }; $cfg.levels = @(0..3 | ForEach-Object { "$($cfg.levels[$_])" })
+    foreach ($r in @('theme', 0, 2), @('share', 0, 3), @('files', 0, 128), @('conn', 0, 64), @('timeout', 5, 600), @('retries', 0, 20), @('sortdate', 0, 1), @('sortsame', 0, 2), @('sqlauth', 0, 1)) { $cfg[$r[0]] = [Math]::Max($r[1], [Math]::Min($r[2], $cfg[$r[0]])) }
+    if ('read', 'hybrid', 'open' -notcontains $cfg.mode) { $cfg.mode = '' }; if (0, 1, 3, 12 -notcontains $cfg.logkeep) { $cfg.logkeep = 0 }; $cfg.levels = @($cfg.levels | Where-Object { "$_" } | ForEach-Object { "$_" }); $cfg.sorts = @($cfg.sorts | Where-Object { "$_".Split("`t").Count -eq 3 } | ForEach-Object { "$_" })
 }
 function Import-Config([string]$File, [string]$Text = '') {
     if ($File) { $Text = [IO.File]::ReadAllText($File) }; $o = $Text | ConvertFrom-Json; if ($null -eq $o -or $o -isnot [Management.Automation.PSCustomObject]) { throw 'The file has no settings.' }
@@ -70,7 +76,7 @@ function Find-Pwsh {
 function New-Start([switch]$Admin, [switch]$Wait, [switch]$Plain) {
     # A 32-bit PowerShell runs out of memory with large archives
     $exe = "$env:SystemRoot\$(if ([IntPtr]::Size -eq 4 -and [Environment]::Is64BitOperatingSystem) { 'Sysnative' } else { 'System32' })\WindowsPowerShell\v1.0\powershell.exe"; if ($cfg.ps7 -and -not $Plain) { $p = Find-Pwsh; if ($p) { $exe = $p } }
-    $d = $DataDir; if ($d.EndsWith('\')) { $d += '\' }; $i = New-Object Diagnostics.ProcessStartInfo; $i.FileName = $exe; $i.Arguments = '-NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Child -DataDir "{1}"{2}' -f $ScriptPath, $d, $(if ($Wait) { ' -Wait' })
+    $d = $DataDir; if ($d.EndsWith('\')) { $d += '\' }; $i = New-Object Diagnostics.ProcessStartInfo; $i.FileName = $exe; $i.Arguments = '-NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Child -DataDir "{1}"{2}{3}' -f $ScriptPath, $d, $(if ($SharedArg) { ' -Settings "{0}"' -f $(if ($SharedArg.EndsWith('\')) { "$SharedArg\" } else { $SharedArg }) }), $(if ($Wait) { ' -Wait' })
     $i.UseShellExecute = $true; $i.WindowStyle = 'Hidden'; $i.WorkingDirectory = $env:SystemRoot; if ($Admin) { $i.Verb = 'runas' }; $i
 }
 if (-not $Child -and -not $Test) {
@@ -100,7 +106,7 @@ function Import-Engine {
     if ([IO.File]::Exists($dll)) { try { $a = Use-Engine $dll; [void]$a.GetTypes(); return } catch { try { [IO.File]::Delete($dll) } catch { } } }
     [void][IO.Directory]::CreateDirectory($dir); $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "dm-$([Guid]::NewGuid().ToString('N')).dll")
     if ($v -ge 6) { Add-Type -TypeDefinition $EngineSource -CompilerOptions '-optimize+' -IgnoreWarnings -WarningAction SilentlyContinue -OutputAssembly $tmp -OutputType Library }
-    else { $p = New-Object CodeDom.Compiler.CompilerParameters; $p.CompilerOptions = '/optimize+ /nowarn:420'; $p.OutputAssembly = $tmp; [void]$p.ReferencedAssemblies.AddRange(@('System.dll', 'System.Core.dll', 'System.IO.Compression.dll')); Add-Type -TypeDefinition $EngineSource -CompilerParameters $p }
+    else { $p = New-Object CodeDom.Compiler.CompilerParameters; $p.CompilerOptions = '/optimize+ /nowarn:420'; $p.OutputAssembly = $tmp; [void]$p.ReferencedAssemblies.AddRange(@('System.dll', 'System.Core.dll', 'System.IO.Compression.dll', 'System.Data.dll', 'System.Xml.dll')); Add-Type -TypeDefinition $EngineSource -CompilerParameters $p }
     foreach ($f in [IO.Directory]::GetFiles($dir, "*-$v.dll")) { try { [IO.File]::Delete($f) } catch { } }
     try { [IO.File]::Move($tmp, $dll) } catch { $dll = $tmp }; [void](Use-Engine $dll)
 }

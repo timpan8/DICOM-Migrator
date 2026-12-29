@@ -94,16 +94,17 @@ namespace Dm
             using (h) { if (h.IsInvalid) throw new DmException(Win.Text(e)); ulong s = 0; IntPtr m = w.Aligned(); while (true) { int got; if (!ReadFile(h, m, Tray.Block, out got, IntPtr.Zero)) { e = Marshal.GetLastWin32Error(); if (e == 38) break; throw new DmException(Win.Text(e)); } if (got == 0) break; for (int i = got; i % 8 != 0; i++) Marshal.WriteByte(m, i, 0); Marshal.Copy(m, w.Long, 0, (got + 7) / 8); Mix(ref s, w.Long, got); if (got < Tray.Block) break; } return s; }
         }
         // Copies a file under a temporary name and then gives it its name. sure: the copy is read back from the disk and compared before.
-        // kernel: Windows copies, which a server or a disk with block cloning can do without moving the data. False = the name is taken
+        // kernel: Windows copies. That is nearly twice as fast for small files, and a server or a disk with block cloning can do it without moving the data. False = the name is taken
         public static bool CopyFile(string from, string to, bool replace, bool sure, bool kernel, Tray w)
         {
-            int e; using (SafeFileHandle a = Win.OpenRead(from, out e))
+            int e; if (kernel && !sure)
+            {
+                string t = Tmp(to, ".dmtmp"); bool done = false;
+                try { try { Win.Copy(from, t); } catch (DmException x) { if (x.Code != 80 && x.Code != 183) throw; Win.Delete(t); Win.Copy(from, t); } e = Move(t, to, replace); if (e == 80 || e == 183) return false; if (e != 0) throw new DmException(Win.Text(e) + ": " + to); return done = true; } finally { if (!done) Win.Delete(t); }
+            }
+            using (SafeFileHandle a = Win.OpenRead(from, out e))
             {
                 Info was, now; if (a.IsInvalid) throw new DmException(Win.Text(e)); if (!Get(a, out was)) throw new DmException("The file cannot be read"); string tmp = Tmp(to, ".dmtmp");
-                if (kernel && !sure)
-                {
-                    try { Win.Delete(tmp); Win.Copy(from, tmp); Info t; if (Stat(tmp, out t) != 0 || t.Size != was.Size) throw new DmException("The copy is not complete"); e = Move(tmp, to, replace); if (e == 80 || e == 183) { Win.Delete(tmp); return false; } if (e != 0) throw new DmException(Win.Text(e) + ": " + to); return true; } catch { Win.Delete(tmp); throw; }
-                }
                 using (NewFile n = new NewFile(tmp, was.Size))
                 {
                     ulong s = 0; int got; while ((got = Win.Read(a, w.Buf, 0, w.Buf.Length)) > 0) { if (sure) { for (int i = got; i % 8 != 0; i++) w.Buf[i] = 0; Buffer.BlockCopy(w.Buf, 0, w.Long, 0, (got + 7) / 8 * 8); Mix(ref s, w.Long, got); } n.Write(w.Buf, got); if (got < w.Buf.Length) break; }
@@ -118,7 +119,7 @@ namespace Dm
     // so a stop at any moment leaves the old file or the new one
     sealed class NewFile : IDisposable
     {
-        public readonly SafeFileHandle H; public long Size; public Hash64 Hash; public bool ByHand; readonly string tmp; bool named;
+        public readonly SafeFileHandle H; public long Size; public Hash64 Hash; public bool ByHand; public List<Change> Ch; readonly string tmp; bool named;
         public NewFile(string tmp, long expect)
         {
             this.tmp = tmp; int e; H = Fs.Open(tmp, 0xC0010000, 5, 1, 0x80, out e); if (e == 80 || e == 183) { H.Dispose(); Win.Delete(tmp); H = Fs.Open(tmp, 0xC0010000, 5, 1, 0x80, out e); }   // left over after a power failure
@@ -127,8 +128,8 @@ namespace Dm
         public void Write(byte[] b, int n) { Win.Write(H, b, 0, n); Size += n; if (Hash != null) Hash.Add(b, 0, n); }
         // Date and attributes of another file. The date of change is only kept for exact copies
         public void Basic(Info i, bool exact) { byte[] b = new byte[40]; BitConverter.GetBytes(i.CtLow).CopyTo(b, 0); BitConverter.GetBytes(i.CtHigh).CopyTo(b, 4); if (exact) { BitConverter.GetBytes(i.WtLow).CopyTo(b, 16); BitConverter.GetBytes(i.WtHigh).CopyTo(b, 20); } uint a = i.Attr & 0x27; BitConverter.GetBytes(a == 0 ? 0x80 : a).CopyTo(b, 32); Fs.Set(H, 0, b); }
-        // False = the name is taken
-        public bool TryName(string to, bool replace) { int e = Fs.RenameWait(H, to, replace); if (e == 0) { named = true; return true; } if (!replace && (e == 80 || e == 183)) return false; throw new DmException(Win.Text(e) + ": " + to); }
+        // False = the name is taken. Windows also says "access denied" when somebody reads the file that has the name
+        public bool TryName(string to, bool replace) { int e = Fs.RenameWait(H, to, replace); if (e == 0) { named = true; return true; } if (!replace && (e == 80 || e == 183 || Win.Exists(to))) return false; throw new DmException(Win.Text(e) + ": " + to); }
         public void Name(string to, bool replace) { if (!TryName(to, replace)) throw new DmException("The file already exists: " + to); }
         // Takes the first free name. False = the same file is already there
         public bool Settle(string to, byte[] buf)
@@ -193,7 +194,8 @@ namespace Dm
             }
         }
         // All files with as many threads as the disk is fastest with
-        internal void Each(List<Rec> files, int max, Func<double> speed, Action<Rec, Tray> work, Action<Tray> end)
+        internal void Each(List<Rec> files, int max, Func<double> speed, Action<Rec, Tray> work, Action<Tray> end) { Each(files, max, speed, delegate(Rec r, int at, Tray w) { work(r, w); }, end); }
+        internal void Each(List<Rec> files, int max, Func<double> speed, Action<Rec, int, Tray> work, Action<Tray> end)
         {
             int next = -1; using (Tuner tune = Speed.Tune(speed)) All(max, delegate(int i)
             {
@@ -202,7 +204,7 @@ namespace Dm
                     while (Hold())
                     {
                         if (i >= tune.Target) { if (end != null) end(w); if (Volatile.Read(ref next) >= files.Count) break; Thread.Sleep(30); continue; } int k = Interlocked.Increment(ref next); if (k >= files.Count) break; Rec r = files[k]; if (i == 0) { Threads = Math.Min(max, tune.Target); Now = r.Dir; }
-                        if (Try(r.Path, w, delegate() { work(r, w); })) Interlocked.Increment(ref Done);
+                        if (Try(r.Path, w, delegate() { work(r, k, w); })) Interlocked.Increment(ref Done);
                     }
                     if (end != null) end(w);
                 }
@@ -424,120 +426,34 @@ namespace Dm
         }
     }
 
-    // Copies or moves files to folders that are built from the tags
-    public sealed class SortJob : FileJob
-    {
-        // One folder in the target and the names in it. Disk = the file was there before
-        sealed class Shelf { public string Path; public volatile bool Ready; public readonly Dictionary<string, Key> Names = new Dictionary<string, Key>(StringComparer.OrdinalIgnoreCase); }
-        static readonly Key Disk = new Key { A = ulong.MaxValue, B = ulong.MaxValue };
-        readonly List<Rec> files; readonly string[] levels; readonly string target; readonly bool move; readonly Dictionary<string, string> clinic; readonly ConcurrentDictionary<string, Shelf> shelves = new ConcurrentDictionary<string, Shelf>(StringComparer.OrdinalIgnoreCase); readonly ConcurrentDictionary<Meta, Shelf> byMeta = new ConcurrentDictionary<Meta, Shelf>(); public long Same; volatile bool far; Room room; bool server; public string Root = "";   // Root: the folder with the originals, so copies are not put there without permission
-        // Files with the same ID. They are compared, and every one with a content of its own is kept
-        sealed class Twins { public Rec First; public readonly List<string> Kept = new List<string>(); }
-        readonly Dictionary<Key, Twins> twins = new Dictionary<Key, Twins>();
-        public SortJob(List<Rec> files, string[] levels, string target, bool move, Dictionary<string, string> clinic) { this.files = files; this.levels = levels; this.target = target; this.move = move; this.clinic = clinic; Total = files.Count; Title = move ? "Moving files" : "Copying files"; }
-        static readonly char[] badChars = Path.GetInvalidFileNameChars();
-        public static string Safe(string s) { return Safe(s, 80); }
-        // A name that Windows can use for a file or a folder. A name that is cut gets a number, so two long names never become the same folder
-        internal static string Safe(string s, int max)
-        {
-            StringBuilder b = new StringBuilder(); s = s.Trim(); for (int i = 0; i < s.Length; i++) { char c = s[i]; bool pair = char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]); if (pair) { b.Append(c).Append(s[++i]); continue; } b.Append(c < 32 || char.IsSurrogate(c) || Array.IndexOf(badChars, c) >= 0 ? '_' : c); }
-            string r = b.ToString().TrimEnd('.', ' '); if (r.Length > max) { Key k = Key.New(); byte[] x = Encoding.Unicode.GetBytes(r); k.Add(x, 0, x.Length); int n = max - 7; if (char.IsHighSurrogate(r[n - 1])) n--; r = r.Substring(0, n).TrimEnd('.', ' ') + "~" + (k.B & 0xFFFFFF).ToString("x6"); }
-            string u = r.Split('.')[0].TrimEnd(' ').ToUpperInvariant(); return u == "CON" || u == "PRN" || u == "AUX" || u == "NUL" || u == "CONIN$" || u == "CONOUT$" || (u.Length == 4 && (u.StartsWith("COM", StringComparison.Ordinal) || u.StartsWith("LPT", StringComparison.Ordinal)) && (char.IsDigit(u[3]) || u[3] == '\u00B9' || u[3] == '\u00B2' || u[3] == '\u00B3')) ? "_" + r : r;
-        }
-        public static string Level(Meta m, string l, Dictionary<string, string> clinic)
-        {
-            string v = ""; switch (l) { case "Clinic": if (!clinic.TryGetValue(m.Institution, out v)) v = m.Institution; break; case "Patient ID": v = m.PatientId; break; case "Patient": v = (m.Patient + " " + m.PatientId).Trim(); break; case "Year": v = m.Date.Length >= 4 ? m.Date.Substring(0, 4) : ""; break; case "Study date": v = m.Date.Length == 8 ? m.Date.Substring(0, 4) + "-" + m.Date.Substring(4, 2) + "-" + m.Date.Substring(6, 2) : m.Date; break; case "Modality": v = m.Modality; break; case "Study": v = m.Study; break; case "Series": v = m.Series; break; } v = Safe(v ?? ""); return v.Length == 0 ? "Unknown " + l.ToLowerInvariant() : v;
-        }
-        public static string Folder(Meta m, string[] levels, Dictionary<string, string> clinic) { string p = ""; foreach (string l in levels) p = p.Length == 0 ? Level(m, l, clinic) : p + "\\" + Level(m, l, clinic); return p; }
-        Shelf Of(Meta m)
-        {
-            Shelf s; if (!byMeta.TryGetValue(m, out s)) { string f = Folder(m, levels, clinic); s = shelves.GetOrAdd(f, delegate(string x) { Shelf n = new Shelf(); n.Path = Win.Join(target, x); return n; }); byMeta[m] = s; }
-            if (!s.Ready) lock (s) if (!s.Ready) { if (!Fs.MakeNew(s.Path)) { int e = Win.List(s.Path, delegate(FindData d) { s.Names[d.Name] = Disk; }); if (e != 0) throw new DmException(Win.Text(e) + ": " + s.Path); } s.Ready = true; } return s;
-        }
-        protected override void Run()
-        {
-            if (move) Allow("Moving originals"); else Outside(Root, target); Win.ForgetFolders(); Win.MakeDir(target); room = new Room(this, target); Watch(target);
-            if (!move) { foreach (Rec r in files) if (r.Dup && r.Sop.A != 0 && !twins.ContainsKey(r.Sop)) twins[r.Sop] = new Twins(); if (twins.Count > 0) foreach (Rec r in files) { Twins t; if (!r.Dup && twins.TryGetValue(r.Sop, out t) && t.First == null) { t.First = r; t.Kept.Add(r.Path); } } } server = OneServer(files.Count == 0 ? "" : files[0].Dir, target);
-            Each(files, Math.Min(32, Speed.Max), delegate() { return Interlocked.Read(ref Bytes) + Interlocked.Read(ref Done) * 20000.0; }, One, null);
-        }
-        static bool OneServer(string a, string b) { a = Win.Unc(a); b = Win.Unc(b); return a.StartsWith(@"\\", StringComparison.Ordinal) && b.StartsWith(@"\\", StringComparison.Ordinal) && string.Equals(a.Split('\\')[2], b.Split('\\')[2], StringComparison.OrdinalIgnoreCase); }
-        void Skip() { Interlocked.Increment(ref Same); }
-        void One(Rec r, Tray w)
-        {
-            if (r.M == null) throw new DmException("The tags have not been read"); Twins twin;
-            if (!move && twins.TryGetValue(r.Sop, out twin) && twin.First != r)
-            {
-                lock (twin)
-                {
-                    foreach (string k in twin.Kept) { if (k == r.Path) break; int same = There(r.Path, k, w); if (same != 0) { Skip(); return; } }
-                    if (twin.Kept.Count > 0 && !twin.Kept.Contains(r.Path)) Log.Enqueue("warn|Two different images have the same ID. Both are kept: " + r.Path); Store(r, w); if (!twin.Kept.Contains(r.Path)) twin.Kept.Add(r.Path); return;
-                }
-            }
-            Store(r, w);
-        }
-        void Store(Rec r, Tray w)
-        {
-            Shelf s = Of(r.M); string p = r.Path;
-            for (int nr = 1; ; nr++)
-            {
-                string name = Fs.Numbered(r.Name, nr), dst = Win.Join(s.Path, name); Key k; bool mine = false; lock (s.Names) if (!s.Names.TryGetValue(name, out k)) { s.Names[name] = r.Sop; mine = true; }
-                if (mine)
-                {
-                    bool ok = false; try { ok = Put(p, dst, r.Size, w); } finally { if (!ok) lock (s.Names) s.Names[name] = Disk; } if (!ok) { nr--; continue; }   // somebody else made a file with this name just now: it is looked at like any other
-                    Interlocked.Add(ref Bytes, r.Size); return;
-                }
-                if (string.Equals(p, dst, StringComparison.OrdinalIgnoreCase)) { lock (s.Names) s.Names[name] = r.Sop; Skip(); return; }   // it is already in the right place
-                if (k.Equals(Disk)) { int same = There(p, dst, w); if (same == 0 || same == 3 && move) continue; if (same == 2) { lock (s.Names) s.Names[name] = r.Sop; Skip(); return; } if (same == 1 || same == 3) { if (move) { Fs.FlushPath(dst); int d = Win.Delete(p); if (d != 0 && d != 2) throw new DmException("The same file is already there, but this one could not be removed: " + Win.Text(d)); } lock (s.Names) s.Names[name] = r.Sop; Skip(); return; } }
-            }
-        }
-        // Compares with a file that was there before. 0 = other content or gone, 1 = an exact copy, 2 = it is the same file, 3 = the same content, but it is not known whether it is the same file
-        static int There(string p, string dst, Tray w)
-        {
-            int e; Info x, y; using (SafeFileHandle a = Win.OpenRead(p, out e)) { if (a.IsInvalid) throw new DmException(Win.Text(e)); using (SafeFileHandle b = Win.OpenRead(dst, out e)) { if (b.IsInvalid || !Fs.Get(a, out x) || !Fs.Get(b, out y)) return 0; if (x.Same(y)) return 2; return !Fs.Equal(a, b, w.Buf) ? 0 : (x.Numbered && y.Numbered ? 1 : 3); } }
-        }
-        bool Put(string p, string dst, long size, Tray w)
-        {
-            if (move && !far) { int e = Fs.Move(p, dst, false); if (e == 0) return true; if (e == 80 || e == 183) return false; if (e != 17) throw new DmException(Win.Text(e) + ": " + dst); far = true; }
-            room.Take(size); if (!Fs.CopyFile(p, dst, false, move, !move && (server || size >= Big), w)) return false; if (!move) return true;
-            Info x, y; if (Fs.Stat(p, out x) != 0 || Fs.Stat(dst, out y) != 0 || x.Same(y) || x.Size != y.Size) throw new DmException("The copy could not be checked. The file was left where it is"); int d = Win.Delete(p); if (d != 0 && d != 2) throw new DmException("The file is copied but could not be removed: " + Win.Text(d)); return true;
-        }
-        internal static long Big = 4L << 20;   // from this size Windows copies as fast or faster
-    }
-
     // ext: adds .dcm. meta: writes the missing file header. zip: unpacks. move: moves the files away
     public sealed class FixJob : FileJob
     {
-        readonly List<Rec> files; readonly string how, root, target; readonly bool inPlace; public long Made; Room here, there;
-        public FixJob(string how, List<Rec> files, string root, string target, bool inPlace) { this.how = how; this.files = files; this.root = root; this.target = target; this.inPlace = inPlace; Total = files.Count; Title = how == "zip" ? "Unpacking" : (how == "ext" ? "Adding .dcm" : (how == "meta" ? "Repairing files" : "Moving files")); }
-        protected override void Run() { if (inPlace || how == "move") Allow(how == "move" ? "Moving originals" : "Changing originals"); else Outside(root, target); Win.ForgetFolders(); if (how == "meta") Win.MakeDir(target); if (how == "meta" && Fs.SameFolder(root, target)) throw new DmException("Choose another folder. The files are in this one."); if (how == "meta" && inPlace) Origin.Set(target, root, this); here = new Room(this, root); there = new Room(this, target); Watch(root); Each(files, Math.Min(16, Speed.Max), delegate() { return Interlocked.Read(ref Done); }, One, null); }
+        readonly List<Rec> files; readonly string how, root, target; readonly bool inPlace; public long Made; Room here, there, aside;
+        // For archives. Layout: own = a folder for each archive, source = the same folders as where the archives are, one = all files in one folder. After: where archives are moved when all of it has been unpacked, "" = they stay. Text: shows how far each archive has come
+        public string Layout = "own", After = "", Protect = ""; public ArchiveText Text; public readonly ConcurrentQueue<Rec> Gone = new ConcurrentQueue<Rec>();
+        // Where a file in an archive ends up. Also used for the example on the page
+        public static string Folder(string layout, string root, string target, string archive) { string rel = EditJob.Rel(root, archive), up = Win.Parent(Win.Join(target, rel)); if (layout == "one") return target; if (layout == "source") return up; string n = archive.Substring(archive.LastIndexOf('\\') + 1), s = Path.GetFileNameWithoutExtension(n).TrimEnd(' ', '.'); return s.Length == 0 || s == n ? Win.Join(up, n) + " unpacked" : Win.Join(up, s); }
+        public long Inner;   // archives that were inside an archive. They are saved as files, and the user has to unpack them too
+        public FixJob(string how, List<Rec> files, string root, string target, bool inPlace) { this.how = how; this.files = files; this.root = root; this.target = target; this.inPlace = inPlace; Total = files.Count; Title = how == "zip" ? "Unpacking" : "Moving files"; }
+        protected override void Run() { if (inPlace || how == "move") Allow(how == "move" ? "Moving originals" : "Changing originals"); else Outside(root, target); Win.ForgetFolders(); if (Protect.Length > 0) { Outside(Protect, target); if (After.Length > 0) Outside(Protect, After); } if (After.Length > 0) { Allow("Moving archives"); Win.MakeDir(After); aside = new Room(this, After); } here = new Room(this, root); there = new Room(this, target); Watch(root); Each(files, Math.Min(16, Speed.Max), delegate() { return Interlocked.Read(ref Done); }, One, null); }
         // Moves or copies to the first free name. A file that is already there is never replaced
-        void Place(string p, string to, bool move, Tray w)
+        void Place(string p, string to, bool move, Tray w) { Place(p, to, move, w, there); }
+        internal static void Place(string p, string to, bool move, Tray w, Room there)
         {
             Win.MakeDir(Win.Parent(to)); for (int nr = 1; ; nr++)
             {
                 string c = Fs.NumberedPath(to, nr); int e;
                 if (Win.Exists(c)) { if (move) continue; using (SafeFileHandle a = Win.OpenRead(p, out e)) using (SafeFileHandle b = Win.OpenRead(c, out e)) if (!a.IsInvalid && !b.IsInvalid && Fs.Equal(a, b, w.Buf)) return; continue; }
-                if (move) { e = Fs.Move(p, c, false); if (e == 0) return; if (e == 80 || e == 183) continue; if (e != 17) throw new DmException(Win.Text(e) + ": " + c); }
-                Info x; if (Fs.Stat(p, out x) == 0) there.Take(x.Size); if (!Fs.CopyFile(p, c, false, move, false, w)) continue; if (move) { int d = Win.Delete(p); if (d != 0 && d != 2) throw new DmException("The file is copied but could not be removed: " + Win.Text(d)); } return;
+                if (move) { e = Fs.Move(p, c, false); if (e == 0) return; if (e == 80 || e == 183 || e != 17 && Win.Exists(c)) continue; if (e != 17) throw new DmException(Win.Text(e) + ": " + c); }
+                Info x; if (Fs.Stat(p, out x) == 0) if (there != null) there.Take(x.Size); if (!Fs.CopyFile(p, c, false, move, false, w)) continue; if (move) { int d = Win.Delete(p); if (d != 0 && d != 2) throw new DmException("The file is copied but could not be removed: " + Win.Text(d)); } return;
             }
         }
         void One(Rec r, Tray w)
         {
             string p = r.Path, dst = Win.Join(target, EditJob.Rel(root, p));
-            if (how == "ext") { Place(p, (inPlace ? p : dst) + ".dcm", inPlace, w); Interlocked.Increment(ref Made); }
-            else if (how == "move") { Place(p, dst, true, w); Interlocked.Increment(ref Made); }
-            else if (how == "meta") { Meta(r, p, dst, w); Interlocked.Increment(ref Made); }
-            else if (how == "zip") Unzip(r, p, dst, w);
-        }
-        void Meta(Rec r, string p, string dst, Tray w)
-        {
-            int e; Head h = w.H; using (SafeFileHandle src = Win.OpenRead(p, out e))
-            {
-                if (src.IsInvalid) throw new DmException(Win.Text(e)); if (h.Load(src) != Kind.Ok) throw new DmException(h.Why); if (h.HasMeta) throw new DmException("The file already has a header"); if (h.Guessed || h.Deflated || h.Ts.Length == 0) throw new DmException("How the image is stored is not known, so a header would only be a guess"); if (r.Sop.A != 0 && !Scanner.SopOf(h).Equals(r.Sop)) throw new DmException("The file has changed since the scan"); if (h.Str(0x00080016).Length == 0 || h.Str(0x00080018).Length == 0) throw new DmException("The type or the ID of the image is missing");
-                byte[] head = Editor.MetaHeader(h); int skip = h.DataStart; long size = head.Length + h.FileLen - skip;
-                if (inPlace) { Editor.Overwrite(p, src, h, head, skip, null, dst, w, here, there); return; }
-                there.Take(size); Win.MakeDir(Win.Parent(dst)); using (NewFile n = new NewFile(Fs.Tmp(dst, ".dmtmp"), size)) { Editor.Fill(n, src, h, head, skip, null, w); n.Settle(dst, w.Buf); }
-            }
+            if (how == "move") { Place(p, dst, true, w); Interlocked.Increment(ref Made); }
+            else if (how == "zip") Unzip1(r, p, dst, w);
         }
 
         // ---- archives
@@ -566,9 +482,14 @@ namespace Dm
             string[] x = full.Split('/', '\\').Where(delegate(string y) { y = y.Trim(); return y.Length > 0 && y != "." && y != ".."; }).ToArray(); if (x.Length == 0) return "";
             for (int i = 0; i < x.Length; i++) { string s = x[i], ext = ""; int d = s.LastIndexOf('.'); if (i == x.Length - 1 && s.Length > 180 && d > 0 && s.Length - d <= 12) { ext = SortJob.Safe(s.Substring(d + 1), 12); if (ext.Length > 0) ext = "." + ext; s = s.Substring(0, d); } s = SortJob.Safe(s, 180); x[i] = (s.Length == 0 ? "_" : s) + ext; } return string.Join("\\", x);
         }
+        void Say(Rec r, string s) { ArchiveInfo i; if (Text != null && Text.Info.TryGetValue(r, out i)) i.Status = s; }
+        void Unzip1(Rec r, string p, string dst, Tray w)
+        {
+            Say(r, "Unpacking"); long n = Interlocked.Read(ref Made); try { Unzip(r, p, dst, w); if (After.Length > 0) { Place(p, Win.Join(After, EditJob.Rel(root, p)), true, w, aside); Gone.Enqueue(r); Say(r, "Unpacked and moved"); } else Say(r, "Unpacked"); ArchivesJob.Unpacked[ArchivesJob.Key(r)] = "Unpacked"; } catch (Halt) { Say(r, "Stopped"); throw; } catch (Exception x) { Say(r, "Failed: " + x.Message); throw; }
+        }
         void Unzip(Rec r, string p, string dst, Tray w)
         {
-            string dir = Win.Join(inPlace ? r.Dir : Win.Parent(dst), Path.GetFileNameWithoutExtension(r.Name).TrimEnd(' ', '.')); if (string.Equals(dir, p, StringComparison.OrdinalIgnoreCase) || dir.EndsWith("\\", StringComparison.Ordinal)) dir = p + " unpacked"; Room room = inPlace ? here : there; int er, bad = 0; string why = "";
+            string dir = Folder(Layout, root, inPlace ? root : target, p); if (string.Equals(dir, p, StringComparison.OrdinalIgnoreCase)) dir = p + " unpacked"; Room room = inPlace ? here : there; int er, bad = 0; string why = ""; byte[] me = Encoding.UTF8.GetBytes(p.ToLowerInvariant()); Hash64 hm = new Hash64(); hm.Add(me, 0, me.Length); string mark = hm.Value.ToString("x16");   // temporary names of its own, because two archives can want the same name at the same time
             SafeFileHandle f = Win.OpenRead(p, out er); if (f.IsInvalid) { f.Dispose(); throw new DmException(Win.Text(er)); }
             using (FileStream fs = new FileStream(f, FileAccess.Read, 1 << 16))
             {
@@ -582,13 +503,13 @@ namespace Dm
                         try
                         {
                             if (it.Secret) throw new DmException("The archive has a password"); 
-                            string to = Win.Join(dir, Inside(e.FullName)); room.Take(it.Size); Win.MakeDir(Win.Parent(to)); byte[] buf = w.Buf; uint crc = 0;
-                            using (NewFile o = new NewFile(Fs.Tmp(to, ".dmtmp"), it.Size))
+                            string to = Win.Join(dir, Layout == "one" ? Inside(e.Name) : Inside(e.FullName)); room.Take(it.Size); Win.MakeDir(Win.Parent(to)); byte[] buf = w.Buf; uint crc = 0; bool zip = false;
+                            using (NewFile o = new NewFile(Win.Join(Win.Parent(to), ".dm-" + mark + "-" + k.ToString("x") + ".dmtmp"), it.Size))
                             {
-                                using (Stream s = e.Open()) { int n; while ((n = s.Read(buf, 0, buf.Length)) > 0) { if (Stop) throw new Halt(); if (o.Size + n > it.Size) break; crc = Fs.RtlComputeCrc32(crc, buf, n); o.Write(buf, n); Interlocked.Add(ref Bytes, n); } }
+                                using (Stream s = e.Open()) { int n; while ((n = s.Read(buf, 0, buf.Length)) > 0) { if (Stop) throw new Halt(); if (o.Size + n > it.Size) break; if (o.Size == 0) zip = n > 3 && buf[0] == 0x50 && buf[1] == 0x4B && buf[2] == 3 && buf[3] == 4; crc = Fs.RtlComputeCrc32(crc, buf, n); o.Write(buf, n); Interlocked.Add(ref Bytes, n); } }
                                 if (o.Size != it.Size || crc != it.Crc) throw new DmException("Damaged in the archive: " + e.FullName); o.Settle(to, buf);
                             }
-                            Interlocked.Increment(ref Made);
+                            Interlocked.Increment(ref Made); if (zip) Interlocked.Increment(ref Inner);
                         }
                         catch (Halt) { throw; }
                         catch (Exception x) { if (x.Message.StartsWith(Win.Text(112), StringComparison.Ordinal)) throw; if (bad++ == 0) why = x.Message; if (bad <= 100) Log.Enqueue("error|" + p + ": " + x.Message); if (it.Secret) break; }   // the other files are still unpacked
@@ -602,7 +523,10 @@ namespace Dm
     // Lists for Excel. Rows are written as they are read, so size does not matter. A sheet in Excel has at most 1,048,576 rows, so long lists continue in more sheets
     public sealed class Table : IDisposable
     {
-        readonly string fmt; readonly string file, tmp; StreamWriter w; ZipArchive zip; long rows; int sheet; readonly string[] head; public const int Max = 1048575;
+        readonly string fmt; readonly string file, tmp; StreamWriter w; ZipArchive zip; long rows; int sheet, part; string[] head; string title = "List"; readonly List<string> sheets = new List<string>(); public const int Max = 1048575;
+        // Another list in the same Excel file, on a sheet of its own. The first one is started before anything is written
+        public void Next(string name, string[] heads) { lock (this) { if (sheet > 0 || part > 0 || title != "List") { if (w == null || part == 0) Open(); EndSheet(); } title = name; head = heads; part = 0; rows = 0; } }
+        void Open() { EndSheet(); sheet++; part++; rows = 0; sheets.Add(title == "List" ? "List " + sheet : title + (part > 1 ? " " + part : "")); w = new StreamWriter(zip.CreateEntry("xl/worksheets/sheet" + sheet + ".xml", CompressionLevel.Fastest).Open(), new UTF8Encoding(false), 1 << 16); w.Write("<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"); w.Write(Line(head)); }
         public Table(string file, string fmt, string[] head) { this.file = file; this.fmt = fmt; this.head = head; tmp = file + ".tmp"; Directory.CreateDirectory(Path.GetDirectoryName(file)); if (fmt == "xlsx") zip = new ZipArchive(new FileStream(tmp, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 1 << 20), ZipArchiveMode.Create); else { w = new StreamWriter(tmp, false, new UTF8Encoding(fmt == "csv"), 1 << 20); if (fmt == "json") w.Write("["); else w.Write(Line(head)); } }
         // Text for XML. Signs that XML cannot have are left out, and Excel takes at most 32,767 in a cell
         public static string X(string s)
@@ -625,7 +549,7 @@ namespace Dm
         }
         public void Add(List<string> lines)
         {
-            lock (this) foreach (string l in lines) { if (fmt == "xlsx" && (w == null || rows == Max)) { EndSheet(); sheet++; rows = 0; w = new StreamWriter(zip.CreateEntry("xl/worksheets/sheet" + sheet + ".xml", CompressionLevel.Fastest).Open(), new UTF8Encoding(false), 1 << 16); w.Write("<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"); w.Write(Line(head)); } if (fmt == "json") w.Write(rows > 0 ? ",\r\n" : "\r\n"); w.Write(l); rows++; }
+            lock (this) foreach (string l in lines) { if (fmt == "xlsx" && (w == null || rows == Max)) Open(); if (fmt == "json") w.Write(rows > 0 ? ",\r\n" : "\r\n"); w.Write(l); rows++; }
         }
         public void Row(params string[] v) { List<string> l = new List<string>(); l.Add(Line(v)); Add(l); }
         void EndSheet() { if (w != null) { w.Write("</sheetData></worksheet>"); w.Dispose(); w = null; } }
@@ -634,8 +558,8 @@ namespace Dm
         {
             if (fmt == "xlsx")
             {
-                if (sheet == 0) { sheet = 1; w = new StreamWriter(zip.CreateEntry("xl/worksheets/sheet1.xml").Open(), new UTF8Encoding(false)); w.Write("<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>" + Line(head)); } EndSheet(); string a = "", b = "", c = "";
-                for (int i = 1; i <= sheet; i++) { a += "<Override PartName=\"/xl/worksheets/sheet" + i + ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"; b += "<sheet name=\"List " + i + "\" sheetId=\"" + i + "\" r:id=\"r" + i + "\"/>"; c += "<Relationship Id=\"r" + i + "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet" + i + ".xml\"/>"; }
+                if (part == 0) Open(); EndSheet(); string a = "", b = "", c = "";
+                for (int i = 1; i <= sheet; i++) { a += "<Override PartName=\"/xl/worksheets/sheet" + i + ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"; b += "<sheet name=\"" + X(sheets[i - 1]) + "\" sheetId=\"" + i + "\" r:id=\"r" + i + "\"/>"; c += "<Relationship Id=\"r" + i + "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet" + i + ".xml\"/>"; }
                 Part("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>" + a + "</Types>");
                 Part("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"); Part("xl/workbook.xml", "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>" + b + "</sheets></workbook>"); Part("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" + c + "</Relationships>"); zip.Dispose(); zip = null;
             }
@@ -647,15 +571,15 @@ namespace Dm
     // Tags from many files to one list. per: file, study or patient. Values that the scan already has are used without reading the files again
     public sealed class ExportJob : FileJob
     {
-        readonly string source; readonly List<Rec> files; readonly uint[] tags; readonly string file, fmt, per; public long RowCount, Read; readonly ConcurrentDictionary<string, byte> seen = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        readonly string source; readonly List<Rec> files; readonly uint[] tags; readonly string file, fmt, per; public Table Into; /* a table that others write in too */ public long RowCount, Read; public TagAsk Saved; SavedTags saved; readonly ConcurrentDictionary<string, byte> seen = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
         // files: null = everything in the source folder
         public ExportJob(string source, List<Rec> files, uint[] tags, string file, string fmt, string per) { this.source = source; this.files = files; this.tags = tags; this.file = file; this.fmt = fmt; this.per = per; Title = "Reading tags"; }
         // Two private tags must not get the same heading
-        string[] Heads() { List<string> o = new List<string>(); o.Add("File"); foreach (uint t in tags) { string n = Tags.Name(t); if (n.Length == 0 || (t >> 16 & 1) == 1 || (t & 0xFFFF) == 0 || o.Contains(n)) n = (Tags.Show(t) + " " + n).Trim(); o.Add(n); } return o.ToArray(); }
+        internal string[] Heads() { List<string> o = new List<string>(); o.Add("File"); foreach (uint t in tags) { string n = Tags.Name(t); if (n.Length == 0 || (t >> 16 & 1) == 1 || (t & 0xFFFF) == 0 || o.Contains(n)) n = (Tags.Show(t) + " " + n).Trim(); o.Add(n); } return o.ToArray(); }
         protected override void Run()
         {
             int next = -1, max = Speed.Max; int[] at = tags.Select(delegate(uint t) { return Array.IndexOf(Meta.T, t); }).ToArray(); bool known = at.All(delegate(int x) { return x >= 0; }); if (files != null) Total = files.Count;
-            using (Table tab = new Table(file, fmt, Heads())) using (Walk walk = files != null ? null : new Walk(source, delegate() { return Stop; }, delegate(int n) { Interlocked.Add(ref Total, n); })) using (Tuner tune = Speed.Tune(delegate() { return Interlocked.Read(ref Done); }))
+            Table own = Into == null ? new Table(file, fmt, Heads()) : null, tab = own ?? Into; using (saved = known ? null : SavedTags.Open(Saved, files)) using (own) using (Walk walk = files != null ? null : new Walk(source, delegate() { return Stop; }, delegate(int n) { Interlocked.Add(ref Total, n); })) using (Tuner tune = Speed.Tune(delegate() { return Interlocked.Read(ref Done); }))
             {
                 All(max, delegate(int i)
                 {
@@ -671,7 +595,7 @@ namespace Dm
                         if (rows.Count >= 500) { tab.Add(rows); rows.Clear(); }
                     }
                     tab.Add(rows);
-                }); string x; if (walk != null) while (walk.Errors.TryDequeue(out x)) Fail(x, "The folder cannot be read"); if (Stop) return; tab.Finish();
+                }); string x; if (walk != null) while (walk.Errors.TryDequeue(out x)) Fail(x, "The folder cannot be read"); if (Stop) return; if (own != null) tab.Finish();
             }
         }
         // False = this study or patient already has its row
@@ -680,6 +604,7 @@ namespace Dm
         {
             Meta m = r == null ? null : r.M; if (m != null && !New(m.Study, m.PatientId, m.Patient)) return; if (p == null) p = r.Path; string[] v = new string[tags.Length + 1]; v[0] = p;
             if (m != null && known) for (int j = 0; j < at.Length; j++) v[j + 1] = m.V[at[j]];
+            else if (r != null && saved != null && saved.Load(r, h, tags)) { for (int j = 0; j < tags.Length; j++) v[j + 1] = h.Str(tags[j]); }
             else
             {
                 Interlocked.Increment(ref Read); Kind k; string why; try { k = h.Load(p); why = h.Why; } catch (Exception e) { k = Kind.Damaged; h.Count = 0; why = e.Message; }
@@ -696,10 +621,12 @@ namespace Dm
         public uint Tag; public string Number { get { return Tags.Show(Tag); } } public string Name { get; set; } public string Vr { get; set; } public string Old = ""; string v = ""; public bool Mixed { get; set; } public bool Locked { get; set; }
         public string Value { get { return v; } set { v = value ?? ""; Touched = true; P("Value"); P("Was"); P("Edited"); } } public bool Touched; public bool Edited { get { return Touched && (Mixed || v != Old); } } public string Was { get { return !Edited ? (Mixed ? "Different values" : "") : "Was " + (Mixed ? "different values" : (Old.Length == 0 ? "empty" : Old)); } } public void Start(string x) { Old = x; v = x; } public void Undo() { v = Mixed ? "" : Old; Touched = false; P("Value"); P("Was"); P("Edited"); }
         // The tags of some files in one list. Files with different values are marked
-        public static List<TagRow> Read(IList<string> files, out string error)
+        public static List<TagRow> Read(IList<string> files, out string error) { Head h = new Head(); return Read(files.Count, delegate(int i) { h.Load(files[i]); return h; }, out error); }
+        // read: gives the tags of a file, or null when it is left out
+        public static List<TagRow> Read(int count, Func<int, Head> read, out string error)
         {
-            error = ""; SortedDictionary<uint, TagRow> d = new SortedDictionary<uint, TagRow>(); Dictionary<uint, int> hits = new Dictionary<uint, int>(); Head h = new Head(); int n = 0;
-            foreach (string f in files) { try { h.Load(f); } catch (Exception e) { error = e.Message; continue; } if (h.Count == 0) { error = h.Why; continue; } n++; for (int i = 0; i < h.Count; i++) { El e = h.E[i]; if ((e.Tag & 0xFFFF) == 0) continue; string vr = h.VrOf(i), s = e.Tag >> 16 == 0x7FE0 ? "(image)" : (vr == "SQ" ? "(list of tags)" : h.At(i)); TagRow r; if (!d.TryGetValue(e.Tag, out r)) { r = new TagRow(); r.Tag = e.Tag; r.Vr = vr; r.Name = Tags.Name(e.Tag); r.Locked = Tags.Locked(e.Tag, vr); r.Start(s); if (n > 1) r.Mixed = true; d[e.Tag] = r; } else if (r.Old != s) r.Mixed = true; int k; hits.TryGetValue(e.Tag, out k); hits[e.Tag] = k + 1; } }
+            error = ""; SortedDictionary<uint, TagRow> d = new SortedDictionary<uint, TagRow>(); Dictionary<uint, int> hits = new Dictionary<uint, int>(); Head h; int n = 0;
+            for (int at = 0; at < count; at++) { try { h = read(at); if (h == null) continue; } catch (Exception e) { error = e.Message; continue; } if (h.Count == 0) { error = h.Why; continue; } n++; for (int i = 0; i < h.Count; i++) { El e = h.E[i]; if ((e.Tag & 0xFFFF) == 0) continue; string vr = h.VrOf(i), s = e.Tag >> 16 == 0x7FE0 ? "(image)" : (vr == "SQ" ? "(list of tags)" : h.At(i)); TagRow r; if (!d.TryGetValue(e.Tag, out r)) { r = new TagRow(); r.Tag = e.Tag; r.Vr = vr; r.Name = Tags.Name(e.Tag); r.Locked = Tags.Locked(e.Tag, vr); r.Start(s); if (n > 1) r.Mixed = true; d[e.Tag] = r; } else if (r.Old != s) r.Mixed = true; int k; hits.TryGetValue(e.Tag, out k); hits[e.Tag] = k + 1; } }
             foreach (KeyValuePair<uint, int> k in hits) if (k.Value < n) d[k.Key].Mixed = true; foreach (TagRow r in d.Values) if (r.Mixed) { r.v = ""; } return d.Values.ToList();
         }
     }

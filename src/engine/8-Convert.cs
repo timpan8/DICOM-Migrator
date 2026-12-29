@@ -389,20 +389,28 @@ namespace Dm
 
     public sealed class ConvertJob : FileJob
     {
-        readonly Catalog cat; readonly State st; readonly string root, target, memo, dicom; readonly ConvertOptions o; List<Rec> files; Room room; Memory mem; Made made; bool films; string stamp, from; public string Only = ""; readonly ThreadLocal<Bench> bench = new ThreadLocal<Bench>(delegate() { return new Bench(); }, true);
-        public long Pictures, Films, Kept, Held, Other, NoPicture, Lists; public string Mp4Missing = ""; public readonly ConcurrentDictionary<string, int> Reasons = new ConcurrentDictionary<string, int>();   // Kept: were made before. Held: wait for a correction. Other: not DICOM. NoPicture: DICOM without an image. Only: a folder inside the scanned one, when not all of it is wanted
+        readonly Catalog cat; readonly State st; readonly string root, target, memo, dicom; readonly ConvertOptions o; List<Rec> files; Room room; Memory mem; Made made; bool films, ids; string stamp, from; public string Only = ""; public List<string> Pick; readonly ThreadLocal<Bench> bench = new ThreadLocal<Bench>(delegate() { return new Bench(); }, true);
+        public long Pictures, Films, Kept, Held, Other, NoPicture, Lists; public string Mp4Missing = ""; public readonly ConcurrentDictionary<string, int> Reasons = new ConcurrentDictionary<string, int>();   // Kept: were made before. Held: wait for a correction. Other: not DICOM. NoPicture: DICOM without an image. Only: a folder inside the scanned one, when not all of it is wanted. Pick: only these files, in root
         // cat: the scanned folder, or null when root is another folder. dicom: the DICOM folder that is never written in. memo: the folder where it is remembered what is done, or ""
         public ConvertJob(Catalog cat, State st, string root, string target, string dicom, string memo, ConvertOptions o) { this.cat = cat; this.st = st; this.root = root.Length > 3 ? root.TrimEnd('\\') : root; this.target = target; this.dicom = dicom ?? ""; this.memo = memo ?? ""; this.o = o; Title = "Making pictures"; Now = "Finding the files"; }
         // The files. The same for the preview and for the work
-        internal static List<Rec> Find(Catalog cat, string root, string only, ref long held, Func<bool> stop)
+        internal static List<Rec> Find(Catalog cat, State st, string root, string only, List<string> pick, ref long held, Func<bool> stop)
         {
-            List<Rec> l = new List<Rec>(); if (cat != null) { foreach (string s in new string[] { "", "clash" }) foreach (Rec r in cat.Where(s)) if (r.Dup || only.Length > 0 && !Win.Join(r.Dir, "").StartsWith(Win.Join(only, ""), StringComparison.OrdinalIgnoreCase)) continue; else if (r.Need) held++; else l.Add(r); return l; }
+            if (pick != null) return Picked(cat, st, pick, ref held);
+            List<Rec> l = new List<Rec>(); if (cat != null) { foreach (string s in new string[] { "", "clash" }) foreach (Rec r in cat.Where(s)) if (r.Dup || only.Length > 0 && !Win.Join(r.Dir, "").StartsWith(Win.Join(only, ""), StringComparison.OrdinalIgnoreCase)) continue; else if (r.Need || st != null && st.Exposed(r)) held++; else l.Add(r); return l; }
             Rec last = null; foreach (string p in Files.Tree(root, stop)) { string d = Win.Parent(p); Rec r = new Rec(); r.Dir = last != null && last.Dir == d ? last.Dir : d; r.Name = p.Substring(p.LastIndexOf('\\') + 1); r.Size = -1; l.Add(r); last = r; } return l;
+        }
+        // Single files. What the scan knows about them is used, so a corrected copy is found
+        static List<Rec> Picked(Catalog cat, State st, List<string> pick, ref long held)
+        {
+            List<Rec> l = new List<Rec>(); HashSet<string> left = new HashSet<string>(pick, StringComparer.OrdinalIgnoreCase), dirs = new HashSet<string>(pick.Select(Win.Parent), StringComparer.OrdinalIgnoreCase); string last = null; bool yes = false;
+            if (cat != null) foreach (Rec r in cat.Files) { string d = r.Dir; if (d != last) { last = d; yes = dirs.Contains(d); } if (!yes || !left.Contains(r.Path)) continue; if (r.Need || st != null && st.Exposed(r)) { left.Remove(r.Path); held++; } else if (r.Image) { left.Remove(r.Path); l.Add(r); } }
+            foreach (string p in pick) if (left.Remove(p)) { if (st != null && st.Hiding != 0) { held++; continue; } Rec r = new Rec(); r.Dir = Win.Parent(p); r.Name = p.Substring(p.LastIndexOf('\\') + 1); r.Size = -1; l.Add(r); } return l;
         }
         protected override void Run()
         {
             if (o.Image != "jpg" && o.Image != "png") throw new DmException("Choose JPG or PNG"); MayOverwrite = false; Outside(root, target); Outside(dicom, target); if (Files.In(root, target)) throw new DmException("Choose a folder that does not contain the originals"); Win.ForgetFolders(); Win.MakeDir(target); Watch(root, target); room = new Room(this, target); mem = new Memory();
-            films = o.Film == "mp4"; if (films) { Mp4Missing = Mp4.Missing(); if (Mp4Missing.Length > 0) { films = false; Log.Enqueue("warn|" + Mp4Missing); } } stamp = o.Stamp(films); from = Only.Length > 0 ? Only : root; files = Find(cat, root, Only, ref Held, delegate() { return Stop; }); if (Stop) return; Total = files.Count; if (Held > 0) Log.Enqueue("warn|" + Held + " images wait for a correction and are skipped");
+            films = o.Film == "mp4"; if (films) { Mp4Missing = Mp4.Missing(); if (Mp4Missing.Length > 0) { films = false; Log.Enqueue("warn|" + Mp4Missing); } } ids = ByIds(st); stamp = o.Stamp(films) + (ids ? "|ids" : ""); from = Only.Length > 0 ? Only : root; files = Find(cat, st, root, Only, Pick, ref Held, delegate() { return Stop; }); if (Stop) return; Total = files.Count; if (Held > 0) Log.Enqueue("warn|" + Held + " images wait for a correction and are skipped");
             string mark = "pictures-" + Id(target) + ".dat"; made = memo.Length > 0 ? new Made(Win.Join(memo, mark), false) : new Made(Win.Join(target, ".dm-" + Guid.NewGuid().ToString("N") + ".dmtmp"), true);
             try
             {
@@ -414,12 +422,15 @@ namespace Dm
         internal static string Id(string p) { Key k = Key.New(); k.Add(Win.Unc(p).TrimEnd('\\').ToUpperInvariant()); return k.ToString().Substring(0, 16); }
         internal static string Rel(string root, string path) { string r = Win.Join(root, ""); return path.StartsWith(r, StringComparison.OrdinalIgnoreCase) ? path.Substring(r.Length) : path.Substring(path.LastIndexOf('\\') + 1); }
         static string Bare(string n) { foreach (string e in new string[] { ".dcm", ".dicom", ".ima" }) if (n.Length > e.Length && n.EndsWith(e, StringComparison.OrdinalIgnoreCase)) return n.Substring(0, n.Length - e.Length); return n; }
-        // The path of the new picture in the target folder, without its ending
-        internal static string Place(Head h, string rel, string layout)
+        // The path of the new picture in the target folder, without its ending. ids: the images are anonymised, so no name of a file or folder is used, only the IDs of the study and the image
+        internal static string Place(Head h, string rel, string layout, bool ids)
         {
+            if (ids) rel = (layout == "tree" ? SortJob.Safe(Uid(h, 0x0020000D, "Study")) + "\\" : "") + SortJob.Safe(Uid(h, 0x00080018, "Image"));
             int i = rel.LastIndexOf('\\'); string dir = i < 0 ? "" : rel.Substring(0, i), name = Bare(rel.Substring(i + 1)); if (layout == "tree") { string n = SortJob.Safe(name, 200); return dir.Length == 0 ? n : dir + "\\" + n; }
             string flat = SortJob.Safe((dir.Length == 0 ? "" : dir.Replace("\\", " - ") + " - ") + name, 180); if (layout == "one") return flat; string who = SortJob.Safe((PicText.Of(h, 0x00100010) + " " + PicText.Of(h, 0x00100020)).Trim()); return (who.Length == 0 ? "Unknown patient" : who) + "\\" + flat;
         }
+        internal static string Uid(Head h, uint t, string none) { string s = h.Str(t); return s.Length > 0 ? s : none; }
+        internal static bool ByIds(State st) { return st != null && st.Hiding != 0; }
         static bool Zeros(byte[] b, int n) { for (int i = 0; i < n; i++) if (b[i] != 0) return false; return true; }
         // Is a picture from before still there? careful: it was written just before the last stop, so a power failure may have left it empty
         static bool There(string path, long size, bool careful)
@@ -441,13 +452,13 @@ namespace Dm
                 if (f.IsInvalid) throw new DmException(Win.Text(e)); Head h = b.H; Kind kind = h.Load(f); if (cat == null && (kind == Kind.NotDicom || kind == Kind.Empty || kind == Kind.Zip)) { Interlocked.Increment(ref Other); return; } if (kind != Kind.Ok) throw new Unreadable(h.Why, false); if (!Pixels.Has(h)) { Interlocked.Increment(ref NoPicture); return; } if (h.CheckEnd(f) != Kind.Ok) throw new Unreadable(h.Why, false);
                 long held = 0; try
                 {
-                    long est = 10L * Big(h, 0x00280010) * Big(h, 0x00280011) * Math.Max(1, Big(h, 0x00280002)); if (est > 32 << 20) held = mem.Take(est, delegate() { return Stop; }); Pixels p; try { p = new Pixels(h, h.Deflated ? null : f, b.F); } catch (IndexOutOfRangeException) { throw Unreadable.Bad("it cannot be understood"); } p.Raw = b.Raw; string place = Place(h, rel, o.Layout); string[] text = o.Burn ? PicText.Lines(h, o.Tags) : null; Label.Mark mark = null; int nw, nh; double tall = p.Tall(); string first; long size;
+                    long est = 10L * Big(h, 0x00280010) * Big(h, 0x00280011) * Math.Max(1, Big(h, 0x00280002)); if (est > 32 << 20) held = mem.Take(est, delegate() { return Stop; }); Pixels p; try { p = new Pixels(h, h.Deflated ? null : f, b.F); } catch (IndexOutOfRangeException) { throw Unreadable.Bad("it cannot be understood"); } p.Raw = b.Raw; string place = Place(h, rel, o.Layout, ids); string[] text = o.Burn ? PicText.Lines(h, o.Tags) : null; Label.Mark mark = null; int nw, nh; double tall = p.Tall(); string first; long size;
                     if (p.Frames > 1 && films) first = Film(p, b, w, k, place, text, tall, out size);
                     else
                     {
                         first = ""; size = 0; Scale.Size(p.W, p.H, tall, o.Max, out nw, out nh); int digits = Math.Max(4, p.Frames.ToString().Length); for (int i = 0; i < p.Frames; i++) { if (i > 0 && !Hold()) throw new Halt(); Pic x = b.Make(p, i, nw, nh, ref mark, text); b.C.Write(x, o.Image == "png", o.Quality); Interlocked.Add(ref Bytes, (long)p.W * p.H * p.N * p.Alloc / 8); string n = Save(b.C.Out, place + (p.Frames > 1 ? " frame " + (i + 1).ToString("D" + digits) : "") + "." + o.Image, k, w); if (i == 0) { first = n; size = b.C.Out.Len; } Interlocked.Increment(ref Pictures); }
                     }
-                    b.Raw = p.Raw; string row = ""; if (o.Csv) { List<string> v = new List<string>(); v.Add(first.Substring(first.LastIndexOf('\\') + 1)); v.Add(rel); v.Add(p.Frames.ToString()); foreach (uint t in o.Tags) v.Add(PicText.Of(h, t)); row = PicText.Row(v); } made.Add(k, size, first, row);
+                    b.Raw = p.Raw; string row = ""; if (o.Csv) { List<string> v = new List<string>(); v.Add(first.Substring(first.LastIndexOf('\\') + 1)); v.Add(ids ? Uid(h, 0x00080018, "") : rel); v.Add(p.Frames.ToString()); foreach (uint t in o.Tags) v.Add(PicText.Of(h, t)); row = PicText.Row(v); } made.Add(k, size, first, row);
                 }
                 finally { if (held > 0) mem.Give(held); }
             }
@@ -492,29 +503,52 @@ namespace Dm
         static ulong Sum(string p, byte[] buf) { int e; using (SafeFileHandle h = Win.OpenRead(p, out e)) { if (h.IsInvalid) return 0; ulong s = 14695981039346656037UL; int n; while ((n = Win.Read(h, buf, 0, buf.Length)) > 0) for (int i = 0; i < n; i++) s = (s ^ buf[i]) * 1099511628211UL; return s; } }
     }
 
-    // An example for the page, and how much room the pictures need. Writes nothing
+    // An example for the page, and how much room the pictures need. Writes nothing. Turn: 0 = the first example, 1 and up = another one
     public sealed class ConvertLook : Job
     {
-        readonly Catalog cat; readonly State st; readonly string root; readonly ConvertOptions o; public Pic Example; public string From = "", Why = ""; public int Frames = 1; public long Count, Held; public string Only = ""; public double Need = -1; public string Mp4Missing = "";
+        readonly Catalog cat; readonly State st; readonly string root; readonly ConvertOptions o; public Pic Example; public string From = "", Why = ""; public int Frames = 1; public long Count, Held; public string Only = ""; public List<string> Pick; public int Turn; public double Need = -1; public string Result = "", Mp4Missing = "";
         public ConvertLook(Catalog cat, State st, string root, ConvertOptions o) { this.cat = cat; this.st = st; this.root = root; this.o = o; Title = "Making an example"; }
         protected override void Run()
         {
-            if (o.Film == "mp4") Mp4Missing = Mp4.Missing(); List<Rec> l = ConvertJob.Find(cat, root, Only, ref Held, delegate() { return Stop; }); Count = l.Count; if (l.Count == 0 || Stop) return; double sum = 0; int good = 0, tried = 0; System.Diagnostics.Stopwatch t = System.Diagnostics.Stopwatch.StartNew();
+            if (o.Film == "mp4") Mp4Missing = Mp4.Missing(); List<Rec> l = ConvertJob.Find(cat, st, root, Only, Pick, ref Held, delegate() { return Stop; }); Count = l.Count; if (l.Count == 0 || Stop) return; double sum = 0; int good = 0, tried = 0; System.Diagnostics.Stopwatch t = System.Diagnostics.Stopwatch.StartNew();
             using (Bench b = new Bench()) for (int i = 0; i < 12 + 40 && good < 12 && t.ElapsedMilliseconds < 6000 && !Stop; i++)
             {
-                int at = i < 12 ? (int)((long)(l.Count - 1) * i / 11) : i - 11; if (at >= l.Count || i < 12 && i > 0 && at == (int)((long)(l.Count - 1) * (i - 1) / 11)) continue; if (i >= 12 && good > 0) break; Rec r = l[at]; tried++;
+                int at = i < 12 ? (int)((long)(l.Count - 1) * i / 11) : i - 11; if (at >= l.Count || i < 12 && i > 0 && at == (int)((long)(l.Count - 1) * (i - 1) / 11)) continue; if (i >= 12 && good > 0) break; if (Turn > 0) at = (int)((at + Turn * 7919L) % l.Count); Rec r = l[at]; tried++;
                 try
                 {
                     string path = st == null ? r.Path : st.PathOf(r, root); int e; using (SafeFileHandle f = Win.OpenRead(path, out e))
                     {
                         if (f.IsInvalid) { Why = Win.Text(e); continue; } Head h = b.H; Kind k = h.Load(f); if (k != Kind.Ok || !Pixels.Has(h) || h.CheckEnd(f) != Kind.Ok) { if (k != Kind.Ok && k != Kind.NotDicom && Why.Length == 0) Why = h.Why; if (k == Kind.NotDicom || k == Kind.Ok) { good += cat == null ? 0 : 1; } continue; } Pixels p = new Pixels(h, h.Deflated ? null : f, b.F); int nw, nh; Scale.Size(p.W, p.H, p.Tall(), o.Max, out nw, out nh); Label.Mark mark = null; Pic x = b.Make(p, p.Frames / 2, nw, nh, ref mark, o.Burn ? PicText.Lines(h, o.Tags) : null); b.C.Write(x, o.Image == "png", o.Quality); good++;
                         sum += p.Frames > 1 && o.Film == "mp4" && Mp4Missing.Length == 0 ? Math.Max(2e6, Math.Min(4e7, nw * (double)nh * p.Rate() * 0.2)) / 8 * p.Frames / p.Rate() : (double)b.C.Out.Len * p.Frames;
-                        if (Example == null) { Pic c = new Pic(); c.W = x.W; c.H = x.H; c.Rgb = x.Rgb; c.D = new byte[x.Stride * x.H]; Buffer.BlockCopy(x.D, 0, c.D, 0, c.D.Length); Example = c; From = ConvertJob.Rel(Only.Length > 0 ? Only : root, r.Path); Frames = p.Frames; }
+                        if (Example == null) { Pic c = new Pic(); c.W = x.W; c.H = x.H; c.Rgb = x.Rgb; c.D = new byte[x.Stride * x.H]; Buffer.BlockCopy(x.D, 0, c.D, 0, c.D.Length); Example = c; From = ConvertJob.Rel(Only.Length > 0 ? Only : root, r.Path); Result = ConvertJob.Place(h, From, o.Layout, ConvertJob.ByIds(st)) + (p.Frames > 1 && o.Film == "mp4" && Mp4Missing.Length == 0 ? ".mp4" : (p.Frames > 1 ? " frame 0001." : ".") + o.Image); Frames = p.Frames; }
                     }
                 }
                 catch (Unreadable u) { if (Why.Length == 0) Why = u.Message; } catch (DmException u) { if (Why.Length == 0) Why = u.Message; } finally { b.Tidy(); }
             }
             if (good > 0) Need = sum / good * l.Count;
+        }
+    }
+
+    // How many pictures and films there will be. The scan does not know how many frames a file has, so the beginning of the files is read
+    public sealed class ConvertCount : Job
+    {
+        readonly Catalog cat; readonly State st; readonly string root; public string Only = ""; public List<string> Pick; public long Files, Stills, Films, Frames, None, Held; public bool About;   // Frames: in all films. None: no image. About: not all files were read
+        public ConvertCount(Catalog cat, State st, string root) { this.cat = cat; this.st = st; this.root = root; Title = "Counting pictures"; }
+        static readonly HashSet<string> one = new HashSet<string>(new string[] { "1", "1.1", "1.1.1", "1.2", "1.2.1", "1.3", "1.3.1", "2", "4", "6", "6.1", "7", "128" }); const string Images = "1.2.840.10008.5.1.4.1.1.";
+        protected override void Run()
+        {
+            List<Rec> l = ConvertJob.Find(cat, st, root, Only, Pick, ref Held, delegate() { return Stop; }), read = l; Files = l.Count; if (Stop || l.Count == 0) return;
+            if (l.Count > 20000) { read = new List<Rec>(); foreach (Rec r in l) if (r.M != null && r.M.Sop.StartsWith(Images, StringComparison.Ordinal) && one.Contains(r.M.Sop.Substring(Images.Length))) Stills++; else read.Add(r); }   // kinds of images that never are films
+            int n = read.Count, next = -1; if (n == 0) return; long step = 1000003; while (n % step == 0) step += 2; long stills = 0, films = 0, frames = 0, none = 0, seen = 0; System.Diagnostics.Stopwatch t = System.Diagnostics.Stopwatch.StartNew();
+            All(Math.Min(Math.Min(16, Speed.Max), n), delegate(int x)
+            {
+                Head h = new Head(); int q; while (!Stop && t.ElapsedMilliseconds < 5000 && (q = Interlocked.Increment(ref next)) < n)
+                {
+                    Rec r = read[(int)(q * step % n)]; int f = 0; try { string p = st == null ? r.Path : st.PathOf(r, root); if (h.Load(p) == Kind.Ok && Pixels.Has(h) && (!int.TryParse(h.Str(0x00280008).Split('\\')[0].Trim(), out f) || f < 1)) f = 1; } catch (DmException) { }
+                    if (f == 0) Interlocked.Increment(ref none); else if (f == 1) Interlocked.Increment(ref stills); else { Interlocked.Increment(ref films); Interlocked.Add(ref frames, f); } Interlocked.Increment(ref seen);
+                }
+            });
+            if (seen == 0) { About = true; Stills += n; return; } double k = (double)n / seen; About = seen < n; Stills += (long)(stills * k); Films = (long)(films * k); Frames = (long)(frames * k); None = (long)(none * k);
         }
     }
 }

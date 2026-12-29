@@ -113,7 +113,8 @@ namespace Dm
     public sealed class CloneBatch
     {
         public int Nr; public long First, Last; internal long[] Some; public Phase Phase; public long Files, Bytes;   // Files, Bytes: what is planned. Some: only these, when files are fetched again
-        public long Got, GotBytes, Up, UpBytes, Left, LeftBytes, Failed, Changed, Held; public bool Approved; public string Note = "";   // Got: fetched and checked. Up: confirmed in the new place. Left: still on this computer
+        public long Got, GotBytes, Up, UpBytes, Left, LeftBytes, Failed, Changed, Held; public bool Approved; public string Note = "", Waits = "";   // Waits: why the last upload left the whole batch here
+          // Got: fetched and checked. Up: confirmed in the new place. Left: still on this computer
         internal List<CFile> L; internal Ledger Log; internal HashSet<string> Taken; internal HashSet<long> Ready; internal bool Own;   // Own: the status file says that it is of this batch in this clone
           // Ready: things in the list that are done with
         public string Folder { get { return "Batch " + Nr; } }
@@ -325,7 +326,8 @@ namespace Dm
         public CloneBatch[] Batches { get { lock (gate) return All.ToArray(); } }
         public long Sum(string what) { long n = 0; foreach (CloneBatch b in Batches) switch (what) { case "Got": n += b.Got; break; case "GotBytes": n += b.GotBytes; break; case "Up": n += b.Up; break; case "UpBytes": n += b.UpBytes; break; case "Left": n += b.Left; break; case "LeftBytes": n += b.LeftBytes; break; } return n; }
         public CloneBatch Open2 { get { foreach (CloneBatch b in Batches) if (b.Phase == Phase.Fetching) return b; return null; } }
-        public CloneBatch Waiting { get { foreach (CloneBatch b in Batches) if (b.Phase == Phase.Ready || b.Phase == Phase.Uploading) return b; return null; } }
+        public CloneBatch Waiting { get { CloneBatch held = null; foreach (CloneBatch b in Batches) if (b.Phase == Phase.Ready || b.Phase == Phase.Uploading) { if (b.Waits.Length == 0) return b; if (held == null) held = b; } return held; } }
+        public CloneBatch HeldBack { get { foreach (CloneBatch b in Batches) if (b.Waits.Length > 0 && b.Phase != Phase.Done) return b; return null; } }
         public CloneBatch Resting { get { foreach (CloneBatch b in Batches) if (b.Phase == Phase.Rest) return b; return null; } }
         // How large a batch becomes with this share of the disk. When two batches overlap each gets half
         public long BatchSize(long free) { return (long)((free + Sum("LeftBytes")) * (Plan.Share / 100.0) / (Plan.Auto && Plan.To != "none" ? 2 : 1)); }
@@ -420,7 +422,7 @@ namespace Dm
     {
         readonly Clone c; readonly ClonePlan plan; readonly SourceFolder origin; Ground ground; readonly string space; string floorOf; long floor;
         // Fetch: the next batch. Again: files that could not be fetched before. Release: a batch whose files the user wants to remove without an upload
-        public bool Fetch, Again; public int Release; public Target Pacs; public Dictionary<string, string> Ae = new Dictionary<string, string>(), Clinic = new Dictionary<string, string>(); public string DefaultAe = "", Homes = "", StateName = ""; public State Shared; public string SharedRoot = ""; public FetchPace Pace = new FetchPace();   // Shared: the status that the window has open, for the folder SharedRoot
+        public bool Fetch, Again; public int Release; public Target Pacs; public Dictionary<string, string> Ae = new Dictionary<string, string>(), Clinic = new Dictionary<string, string>(), Aes = new Dictionary<string, string>(); public string DefaultAe = "", Homes = "", StateName = ""; public State Shared; public string SharedRoot = ""; public SqlFollow Sql; public FetchPace Pace = new FetchPace();   // Shared: the status that the window has open, for the folder SharedRoot
         public volatile string FetchSay = "", UpSay = "", FetchWait = "", UpWait = ""; public long InFiles, InBytes, OutFiles, OutBytes; public readonly Meter In = new Meter(), Out = new Meter(); public CloneBatch FetchAt, UpAt; volatile bool fetching; public long TotalBytes; public int Part;   // Part: a new number when the job begins to count something else
         public CloneJob(Clone c) { this.c = c; plan = c.Plan; origin = new SourceFolder(plan.Folder); space = plan.Space; Title = "Cloning"; }
         bool Off() { return Stop; }
@@ -460,8 +462,8 @@ namespace Dm
                 try
                 {
                     if (Release > 0) { CloneBatch b = c.Batches.First(delegate(CloneBatch x) { return x.Nr == Release; }); Drop(b); return; }
-                    if (plan.Auto && plan.To != "none" && !Again) { Exception bad = null; Thread t = new Thread(delegate() { try { UpLane(); } catch (Exception e) { bad = e; Stop = true; } }); t.IsBackground = true; fetching = true; t.Start(); try { FetchLane(); } finally { fetching = false; t.Join(); } if (bad != null) throw bad is DmException ? bad : new DmException(bad.GetType().Name + ": " + bad.Message + " " + bad.StackTrace); return; }
-                    foreach (CloneBatch b in c.Batches) if (b.Approved && b.Phase != Phase.Done && b.Phase != Phase.Fetching && Go()) Upload(b); if (Fetch || Again) FetchLane();
+                    if (plan.Auto && plan.To != "none" && !Again) { Exception bad = null; Thread t = new Thread(delegate() { try { UpLane(); } catch (Exception e) { bad = e; Stop = true; } }); t.IsBackground = true; fetching = true; t.Start(); try { FetchLane(); } finally { fetching = false; t.Join(); } if (bad != null) throw bad is DmException ? bad : new DmException(bad.GetType().Name + ": " + bad.Message + " " + bad.StackTrace); Tell(); return; }
+                    foreach (CloneBatch b in c.Batches) if (b.Approved && b.Phase != Phase.Done && b.Phase != Phase.Fetching && Go()) Upload(b); if (Fetch || Again) FetchLane(); Tell();
                 }
                 finally { Until2(); Tick(null); Interlocked.Exchange(ref ticking, 1); }
             }
@@ -564,8 +566,22 @@ namespace Dm
                 }
             }
         }
-        string Sorted(Head h, string rel) { string n = rel.Substring(rel.LastIndexOf('\\') + 1); string d = SortJob.Folder(MetaOf(h), plan.Levels.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries), Clinic); return d.Length == 0 ? n : d + "\\" + n; }
-        static Meta MetaOf(Head h) { Meta m = new Meta(); string[] v = new string[Meta.T.Length]; for (int i = 0; i < v.Length; i++) v[i] = i == 0 ? h.Ts : h.Str(Meta.T[i]); m.V = v; return m; }
+        string Sorted(Head h, string rel) { string n = rel.Substring(rel.LastIndexOf('\\') + 1); string d = FolderOf(h, rel); return d.Length == 0 ? n : d + "\\" + n; }
+        // Names that are split under Clinics, in this archive or another one. The link that the whole name had before is not used: it would put images in the wrong clinic
+        HashSet<string> split; Splits parts; Dictionary<string, string> whole; readonly Dictionary<string, Func<Head, string>> folders = new Dictionary<string, Func<Head, string>>(StringComparer.Ordinal); readonly HashSet<string> told = new HashSet<string>(StringComparer.Ordinal);
+        void Know()
+        {
+            lock (folders)
+            {
+                if (split != null) return; HashSet<string> s = Splits.Everywhere(Homes.Length == 0 ? Win.Join(c.Home, "state") : Homes); s.UnionWith(Apart); if (!plan.Dicom) parts = Splits.Load(HomeOf(plan.Folder)); whole = new Dictionary<string, string>(StringComparer.Ordinal); foreach (KeyValuePair<string, string> k in Clinic) if (!s.Contains(k.Key)) whole[k.Key] = k.Value; if (!OneAe) Apart.UnionWith(s); split = s;
+            }
+        }
+        // rel: where the file is on the server, null when it comes from a PACS
+        string FolderOf(Head h, string rel)
+        {
+            Know(); string name = (h.Str(0x00080080) ?? "").Trim(), to = ""; if (split.Count > 0 && split.Contains(name.Replace(Splits.Sep, ' '))) { string k = name.Replace(Splits.Sep, ' '); if (rel != null) to = parts.ClinicOf(h, k, rel) ?? ""; if (to.Length == 0 && ((plan.Levels ?? "").Contains("Clinic") || (plan.Levels ?? "").Contains("AE title"))) lock (told) if (told.Add(k)) Log.Enqueue("warn|The clinic name " + (k.Length == 0 ? "(empty)" : k) + " is split under Clinics, and it is not known which clinic all its images belong to. They get the folder of the name in the file, not of a clinic"); }
+            Func<Head, string> f; lock (folders) if (!folders.TryGetValue(to.Length == 0 ? "" : name + "\n" + to, out f)) { Dictionary<string, string> d = whole; if (to.Length > 0) { d = new Dictionary<string, string>(whole, StringComparer.Ordinal); d[name] = to; } folders[to.Length == 0 ? "" : name + "\n" + to] = f = SortJob.Folders2(plan.Levels, d, Aes, DefaultAe); } return f(h);
+        }
         // Many files at once: first all of them are on the disk itself, then they get their names, then it is written down
         void Settle(CloneBatch b, string root, List<Pend> g, ref int nr, Tray w)
         {
@@ -596,7 +612,7 @@ namespace Dm
             string root = Win.Join(space, b.Folder); int nr = c.Top(b) - 1; Dictionary<string, long> item = new Dictionary<string, long>(StringComparer.Ordinal); Adopt(b, root, ref nr); int top = nr;
             using (Fetcher f = new Fetcher(plan.Server, Off))
             {
-                f.Pace = Pace; string[] lv = plan.Levels.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries); f.Place = delegate(Head h) { string d = SortJob.Folder(MetaOf(h), lv, Clinic); return (d.Length == 0 ? "" : d + "\\") + SortJob.Safe(h.Str(0x00080018)) + ".dcm"; };
+                f.Pace = Pace; Know(); f.Place = delegate(Head h) { string d = FolderOf(h, null); return (d.Length == 0 ? "" : d + "\\") + SortJob.Safe(h.Str(0x00080018)) + ".dcm"; };
                 f.Known = delegate(string sop) { long v; lock (c.Sops) return c.Sops.Get(Fetcher.KeyOf(sop), out v); }; f.Room = delegate(long n) { int r = 1; while (true) { lock (room) { Refresh(); r = free - n < floor ? 2 : 0; } if (r == 0) return Go(); if (!Until(true, Full, delegate() { lock (room) { Refresh(); return free - n >= floor; } })) return false; } };
                 f.Saved = delegate(Order o, Got g) { CFile x = new CFile(); x.N = Interlocked.Increment(ref top); lock (item) x.Item = item[g.Study]; x.Size = g.Size; x.Time = g.Time; x.Sum = g.Sum; x.Sop = g.Sop; x.Rel = g.Path; lock (room) { used += g.Size; free -= g.Size; } Clone.Fetched(b, x); lock (c.Sops) c.Sops.Set(Fetcher.KeyOf(g.Sop), (long)g.Sum.A); Interlocked.Increment(ref InFiles); Interlocked.Add(ref InBytes, g.Size); CloneHooks.Hit("fetched"); };
                 f.Folder = ground.Folder; f.Begin(root); if (!plan.Server.Get) Log.Enqueue("info|Listens on port " + plan.Server.Listen + " while images are fetched"); IEnumerator<CloneItem> it = c.Read(b).GetEnumerator(); bool end = false; double learn = Learned(); long begun = 0, planned = 0, imgs = 0; bool cut = false;
@@ -632,17 +648,38 @@ namespace Dm
         }
 
         // ---- uploading
-        void UpLane() { while (!Stop) { bool more = fetching; CloneBatch b = null; foreach (CloneBatch x in c.Batches) if ((x.Phase == Phase.Ready || x.Phase == Phase.Uploading) && x.Approved) { b = x; break; } if (b != null) { if (!Go()) return; Upload(b); continue; } if (!more) return; Thread.Sleep(100); } }
-        void Upload(CloneBatch b)
+        void UpLane() { while (!Stop) { bool more = fetching; CloneBatch b = null; foreach (CloneBatch x in c.Batches) if ((x.Phase == Phase.Ready || x.Phase == Phase.Uploading) && x.Approved && !skip.Contains(x)) { b = x; break; } if (b != null) { if (!Go()) return; Upload(b); continue; } if (!more) return; Thread.Sleep(100); } }
+        // Can images be sent to a PACS by this job?
+        public bool Sends { get { return Release == 0 && plan.To == "pacs" && (plan.Auto && !Again || c.Batches.Any(delegate(CloneBatch b) { return b.Approved && b.Phase != Phase.Done && b.Phase != Phase.Fetching; })); } }
+        // Nothing is sent while something that another computer has sent, held or changed is not known here, for the batch itself or for the archive that is open: its clinic links and AE titles are used too
+        void Known(CloneBatch b, string home)
         {
-            if (plan.To == "none") return; b.Phase = Phase.Uploading; c.Save(b); c.Sure(b); CloneHooks.Hit("phase"); UpAt = b; string root = Win.Join(space, b.Folder); State own = null; try
+            if (plan.To != "pacs") return; string root = Win.Join(space, b.Folder); bool follows = Sql != null && Same(SharedRoot, root) && Same(Sql.Root, root);   // only the archive that is open hears what other computers do
+            if (!follows && SqlFollow.Shares(home)) { SqlFollow.Keep(home); throw new BatchWaits(b.Folder + WaitText); } if (SqlHolds.IsFresh(home) || SqlFollow.Waits(home)) throw new BatchWaits(b.Folder + WaitText);
+            if (SharedRoot.Length > 0) { string open = HomeOf(SharedRoot); if (SqlHolds.IsFresh(open) || SqlFollow.Waits(open)) throw new DmException("Nothing is uploaded: what other computers have sent or hold in the open archive has not been read from the database. See Settings, Storage"); }
+            SqlFollow f = Sql; if (f == null) return; if (f.Harm.Length > 0) throw new DmException("Nothing is uploaded: " + f.Harm); bool held; string who = f.MaySend(out held); if (who.Length > 0) throw new DmException(held ? "Nothing is uploaded: " + who + " works with the open archive now" : "Nothing is uploaded: the program is reading from the database what other computers have sent. Try again in a moment");
+        }
+        const string WaitText = " is not uploaded: what other computers have sent or hold in it has not been read from the database. Open it with Work with this batch, and look at Send"; static bool Same(string a, string b) { return string.Equals(a.TrimEnd('\\'), b, StringComparison.OrdinalIgnoreCase); }
+        // Only this batch has to wait. The others go on, and the job tells about it when it is done
+        sealed class BatchWaits : Exception { public BatchWaits(string s) : base(s) { } } readonly HashSet<CloneBatch> skip = new HashSet<CloneBatch>();
+        void Upload(CloneBatch b) { try { Upload2(b); } catch (BatchWaits e) { skip.Add(b); b.Waits = e.Message; if (!plan.Auto) { b.Approved = false; c.Save(b); } Log.Enqueue("warn|" + e.Message); } }
+        public string WaitSay = ""; void Tell() { if (skip.Count == 0) return; List<CloneBatch> l = skip.OrderBy(delegate(CloneBatch b) { return b.Nr; }).ToList(); WaitSay = l[0].Waits + (l.Count > 1 ? ". The same for " + string.Join(", ", l.Skip(1).Select(delegate(CloneBatch b) { return b.Folder; }).ToArray()) : ""); }
+        void Upload2(CloneBatch b)
+        {
+            if (plan.To == "none") return; Known(b, HomeOf(Win.Join(space, b.Folder))); b.Waits = ""; b.Phase = Phase.Uploading; c.Save(b); c.Sure(b); CloneHooks.Hit("phase"); UpAt = b; string root = Win.Join(space, b.Folder); State own = null; try
             {
-                UpSay = "Looking for changes"; State st = null; string home = HomeOf(root); if (Shared != null && string.Equals(SharedRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase)) st = Shared; else if (plan.To == "pacs" || Directory.Exists(home) && (System.IO.File.Exists(Win.Join(home, "edited.dat")) || Directory.GetFiles(home, "status-*.dat").Length > 0)) st = own = new State(home, StateName.Length > 0 ? StateName : "clone"); if (st != null && st.Problem.Length > 0) throw new DmException(st.Problem);
+                UpSay = "Looking for changes"; State st = null; string home = HomeOf(root); if (Shared != null && string.Equals(SharedRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase)) st = Shared; else if (plan.To == "pacs" || Directory.Exists(home) && (System.IO.File.Exists(Win.Join(home, "edited.dat")) || System.IO.File.Exists(Win.Join(home, State.HideName)) || Directory.GetFiles(home, "status-*.dat").Length > 0)) st = own = new State(home, StateName.Length > 0 ? StateName : "clone"); if (st != null && st.Problem.Length > 0) throw new DmException(st.Problem);
                 List<CFile> l; lock (b) l = b.L.Where(delegate(CFile f) { return f.Here; }).ToList(); Catalog cat = null; Dictionary<string, Rec> recs = new Dictionary<string, Rec>(StringComparer.OrdinalIgnoreCase);
-                if (st != null && l.Count > 0) { Scanner s = new Scanner(root, home, false, null); s.St = st; Sub(s, false); if (Stop) return; cat = s.Result; foreach (Rec r in cat.Files) recs[r.Path.Substring(root.Length + 1)] = r; }
+                if (st != null && l.Count > 0) { Scanner s = new Scanner(root, home, false, null); s.St = st; Sub(s, false); if (Stop) return; cat = s.Result; foreach (Rec r in cat.Files) if (Win.Inside(r.Path, root)) recs[r.Path.Substring(root.Length + 1)] = r; }
                 UpSay = ""; List<CFile> go = new List<CFile>(), sure = new List<CFile>(), same = new List<CFile>(); Dictionary<Key, CFile> fixd = new Dictionary<Key, CFile>(); b.Held = 0; HashSet<Key> over = new HashSet<Key>(); foreach (CFile f in l) { Rec r; if (recs.TryGetValue(f.Rel, out r) && (r.Size != f.Size || r.Time != f.Time)) over.Add(r.Sop); }
+                string hide = Hidden(root, st); if (hide.Length > 0) Log.Enqueue("warn|" + b.Folder + ": " + hide);
                 foreach (CFile f in l)
                 {
+                    if (hide.Length > 0)
+                    {
+                        Rec x; string no = hide; if (st != null && recs.TryGetValue(f.Rel, out x)) { if (x.Ok && x.Dup && x.Changed && !st.Holds(x)) no = ""; else if (x.Ok && !x.Dup && x.Changed && !x.Need && st.Hiding == 2) { try { if (!Bare(st.PathOf(x, root), st)) no = ""; else { no = State.BareWhy; st.Need(x, no); } } catch (DmException e) { no = e.Message; } } else if (x.Need && st.Reason(x).Length > 0) no = EditJob.Plain(st.Reason(x)); else if (x.Kind != Kind.Clash && !x.Ok) no = "Anonymise is on, and this is not an image that can be anonymised"; }
+                        if (no.Length > 0) { b.Held++; Clone.Mark(b, f, 'W', no, new Key()); continue; }
+                    }
                     Rec r; if (recs.TryGetValue(f.Rel, out r))
                     {
                         if (r.Need) { b.Held++; Clone.Mark(b, f, 'W', "It needs a correction first: " + st.WhyNeed(r), new Key()); continue; }
@@ -659,6 +696,22 @@ namespace Dm
             }
             finally { if (own != null) own.Dispose(); UpAt = null; UpSay = ""; }
         }
+        // Is anonymising on for the batch, for another batch of this clone, or in the window? Then a file goes on only as a copy that is anonymised with the choices of its own batch
+        string Hidden(string root, State st)
+        {
+            if (st != null && st.Hiding > 0) return State.HideWhy; if (Shared != null && Shared.Hiding > 0) return "Anonymise is on under Change tags. Open the batch there and save anonymised copies, or switch Anonymise off";
+            int nr = Plain ? 0 : Sibling(); return nr > 0 ? Other1(nr) : "";
+        }
+        // Plain: the user has said yes to upload this as it is, although another batch is anonymised
+        public bool Plain; static string Other1(int nr) { return "Anonymise is on for batch " + nr + ". Open this batch too under Change tags and save anonymised copies"; }
+        int Sibling() { string m; foreach (CloneBatch x in c.Batches) if (State.HidingAt(HomeOf(Win.Join(space, x.Folder)), out m) > 0) return x.Nr; return 0; }
+        // For the question before the upload: "" or why the files of the batch will be held. ask: only because of another batch, so Plain is possible
+        public string HideText(int nr, out bool ask)
+        {
+            ask = false; string root = ""; foreach (CloneBatch x in c.Batches) if (x.Nr == nr) root = Win.Join(plan.Space, x.Folder); bool open = root.Length > 0 && Shared != null && string.Equals(SharedRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase); string m; int h = root.Length == 0 ? 0 : open ? Shared.Hiding : State.HidingAt(HomeOf(root), out m);
+            if (h == 1) return "Anonymise is on for this batch, but the anonymised copies are not saved. Nothing is uploaded before that"; if (h == 2) return ""; if (Shared != null && Shared.Hiding > 0) return "Anonymise is on under Change tags, so these files are not uploaded as they are. Open the batch there and save anonymised copies, or switch Anonymise off"; int s = Sibling(); ask = s > 0; return ask ? Other1(s) : "";
+        }
+        static bool Bare(string p, State st) { Head h = new Head(); return st.Hiding != 2 || st.Veil.Length == 0 || h.Load(p) != Kind.Ok || h.Str(0x00120063) != st.Veil; }
         string HomeOf(string root) { if (Homes.Length == 0) return Win.Join(Win.Join(c.Home, "state"), root.Substring(root.LastIndexOf('\\') + 1)); using (System.Security.Cryptography.SHA256 h = System.Security.Cryptography.SHA256.Create()) return Win.Join(Homes, BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(root.ToLowerInvariant()))).Replace("-", "").Substring(0, 12)); }
         void Sub(Job j, bool count) { j.Start(); long f = 0, by = 0; string t; while (true) { bool on = j.Running; j.Paused = Paused || count && Pace.Shut; if (Stop) j.Stop = true; UpWait = count && Pace.Shut ? Closed : j.Wait; while (j.Log.TryDequeue(out t)) Log.Enqueue(t); if (count) { long d = j.Done, x = j.Bytes; Interlocked.Add(ref OutFiles, d - f); Interlocked.Add(ref OutBytes, x - by); f = d; by = x; UpSay = "Sent " + d.ToString("N0", CultureInfo.InvariantCulture) + " of " + j.Total.ToString("N0", CultureInfo.InvariantCulture); } if (!on) break; Thread.Sleep(50); } UpWait = ""; if (!string.IsNullOrEmpty(j.Error)) throw new DmException(j.Error); }
         void Stay(CloneBatch b, CFile f, string why) { Clone.Mark(b, f, 'W', why, new Key()); Interlocked.Increment(ref Failed); if (Failed <= 1000) Log.Enqueue("error|" + Win.Join(b.Folder, f.Rel) + " is not uploaded: " + why); }
@@ -732,25 +785,32 @@ namespace Dm
             List<CFile> gone = new List<CFile>(); foreach (Lift x in g) { x.N.Dispose(); if (!x.Ok) continue; Clone.Mark(b, x.F, 'U', x.To.Substring(Win.Join(plan.ToFolder, "").Length), new Key()); Clone.Mark(b, x.F, 'K', "", CFile.Version(x.From, x.Was.Size, x.Was.Written)); Clone.Mark(b, x.F, 'V', "", new Key()); Interlocked.Increment(ref OutFiles); Interlocked.Add(ref OutBytes, x.Was.Size); Info i; if (Fs.Stat(x.From, out i) == 0 && !Changing(i, x.Was)) gone.Add(x.F); else Clone.Mark(b, x.F, 'W', "It was changed here after it was uploaded", new Key()); } if (gone.Count > 0) Remove(b, root, gone);
         }
 
+        // Clinic names that are split. Their images wait until it is known which clinic they belong to: the batch has a list of its own when it has been opened and split
+        public readonly HashSet<string> Apart = new HashSet<string>(StringComparer.Ordinal); public bool OneAe;
+        Dictionary<string, string> Parts(string home, Catalog cat)
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>(Ae, StringComparer.Ordinal); if (OneAe || cat == null) return d; Know(); foreach (string k in Apart) d.Remove(k); Splits s = Splits.Load(home); if (s.By.Count == 0) return d; s.Read(cat, new NameJob(cat, null)); s.Apply(cat); foreach (string k in s.By.Keys) { Apart.Add(k); d.Remove(k); }
+            foreach (KeyValuePair<string, string> k in s.Links) { string a; if (k.Value.Length > 0) d[k.Key] = Aes.TryGetValue(k.Value, out a) && a.Length > 0 ? a : DefaultAe; } return d;
+        }
         // Accepted by the PACS, and found there afterwards
         void ToPacs(CloneBatch b, string root, List<CFile> l, Dictionary<string, Rec> recs, Catalog cat, State st)
         {
-            if (Pacs == null) throw new DmException("Choose the PACS under Send first"); List<Rec> send = new List<Rec>(); Dictionary<Rec, Key> src = new Dictionary<Rec, Key>(); Dictionary<Rec, CFile> of = new Dictionary<Rec, CFile>(); Dictionary<Key, CFile> first = new Dictionary<Key, CFile>(); List<CFile> twins = new List<CFile>();
+            if (Pacs == null) throw new DmException("Choose the PACS under Send first"); List<Rec> send = new List<Rec>(); Dictionary<Rec, Key> src = new Dictionary<Rec, Key>(); Dictionary<Rec, CFile> of = new Dictionary<Rec, CFile>(); Dictionary<Key, CFile> first = new Dictionary<Key, CFile>(); List<CFile> twins = new List<CFile>(); Dictionary<string, string> aes = Parts(HomeOf(root), cat);
             foreach (CFile f in l)
             {
-                string p; Rec r; if (!Same(b, root, f, out p)) continue; Key ver = CFile.Version(p); if (!recs.TryGetValue(f.Rel, out r)) { Stay(b, f, "The file cannot be read"); continue; } if (r.Kind == Kind.Clash) { Stay(b, f, "Another image has the same ID but other content. Only one of them can be in a PACS"); continue; } if (!r.Ok) { Stay(b, f, r.Kind == Kind.NotDicom || r.Kind == Kind.Empty || r.Kind == Kind.Zip ? "This is not an image, so it cannot be sent to a PACS" : "The image is damaged: " + r.Why); continue; }
-                long v; if (r.Dup) { twins.Add(f); continue; } if (c.Sops.Get(r.Sop, out v) && v != (long)f.Sum.A && !(plan.Dicom)) { Stay(b, f, "Another image with the same ID but other content is already cloned"); continue; } of[r] = f; src[r] = ver; first[r.Sop] = f; send.Add(r);
+                string p; Rec r; if (!Same(b, root, f, out p)) continue; Key ver = CFile.Version(p); if (!recs.TryGetValue(f.Rel, out r)) { Stay(b, f, "The file cannot be read"); continue; } if (r.Kind == Kind.Clash) { Stay(b, f, r.HasCopy ? "It has a copy with a new image ID, and Clone does not upload that copy. Send it from the Send page" : r.Decided ? r.Why : "Another image has the same ID but other content. Only one of them can be in a PACS"); continue; } if (!r.Ok) { Stay(b, f, r.Kind == Kind.NotDicom || r.Kind == Kind.Empty || r.Kind == Kind.Zip ? "This is not an image, so it cannot be sent to a PACS" : "The image is damaged: " + r.Why); continue; }
+                long v; if (r.Dup) { twins.Add(f); continue; } if (Apart.Contains(r.M.Named) && !aes.ContainsKey(r.M.Place)) { Stay(b, f, "The clinic name " + Splits.Text(r.M.Place) + " is split under Clinics, and it is not known which AE title this image needs. Open the batch, split the name there too and link the parts to clinics. Or put the name together again where it is split"); continue; } if (c.Sops.Get(r.Sop, out v) && v != (long)f.Sum.A && !(plan.Dicom)) { Stay(b, f, "Another image with the same ID but other content is already cloned"); continue; } of[r] = f; src[r] = ver; first[r.Sop] = f; send.Add(r);
             }
             // The files on this computer are compared with what was fetched before they are sent
             UpSay = "Checking the files"; int next = -1; HashSet<Rec> no = new HashSet<Rec>(); All(Math.Min(8, Speed.Max), delegate(int t) { using (Tray w = new Tray()) { int k; while (Go() && (k = Interlocked.Increment(ref next)) < send.Count) { CFile f = of[send[k]]; if (f.Is(CFile.Changed)) continue; if (!SumOf(Win.Join(root, f.Rel), w).Equals(f.Sum)) { Refetch(b, f, "The file has been damaged on this computer. It is left where it is"); lock (no) no.Add(send[k]); } } } }); if (Stop) return; send.RemoveAll(delegate(Rec r) { return no.Contains(r); });
             // A search only proves that there is an image with this ID, not that it is ours. So the PACS is asked before anything is sent, and the answer is on the disk first
-            Func<Rec, string> aeOf = delegate(Rec r) { string a; return Ae.TryGetValue(r.M.Institution, out a) && a.Length > 0 ? a : DefaultAe; }; List<Rec> ask = send.FindAll(delegate(Rec r) { long v; CFile f = of[r]; return !(f.Is(CFile.Asked) && f.AskKey.Equals(src[r])) && (plan.Dicom || f.Is(CFile.Changed) || !c.Sops.Get(r.Sop, out v)); });
+            Func<Rec, string> aeOf = delegate(Rec r) { string a; return aes.TryGetValue(r.M.Place, out a) && a.Length > 0 ? a : DefaultAe; }; List<Rec> ask = send.FindAll(delegate(Rec r) { long v; CFile f = of[r]; return !(f.Is(CFile.Asked) && f.AskKey.Equals(src[r])) && (plan.Dicom || f.Is(CFile.Changed) || !c.Sops.Get(r.Sop, out v)); });
             if (ask.Count > 0)
             {
                 UpSay = "Asking what the PACS has already"; foreach (IGrouping<string, Rec> ae in ask.GroupBy(aeOf).ToList()) AskPacs(ae.Key, Groups(ae), of, true, delegate(List<Rec> l2, HashSet<Key> have) { foreach (Rec r in l2) if (have.Contains(r.Sop)) { Stay(b, of[r], r.Sent || of[r].Is(CFile.Asked) ? "An image with this ID has been sent before, and it is not known whether the PACS has this version. Compare them in the PACS" : "The PACS already has an image with this ID. It is not known whether it is the same image, so this one is not sent"); no.Add(r); } else { c.Meet('T', To()); Clone.Mark(b, of[r], 'A', "", src[r]); } },
                     delegate(List<Rec> l2, string why) { foreach (Rec r in l2) { Stay(b, of[r], "The PACS cannot be asked which images it has, so this one is not sent. " + why); no.Add(r); } }); if (Stop) return; send.RemoveAll(delegate(Rec r) { return no.Contains(r); }); while (!c.Sure(null) || !c.Sure(b)) if (!Until(false, c.Problem, delegate() { return c.Sure(null) && c.Sure(b); })) return;
             }
-            if (!Hours(false)) return; CloneHooks.Hit("upload"); Sender s = new Sender(Pacs, send, Ae, DefaultAe, root, st); if (send.Exists(delegate(Rec r) { return !r.Sent; })) Sub(s, true); st.Safe(); if (Stop) return; CloneHooks.Hit("uploaded"); foreach (Rec r in send) if (r.Sent) Clone.Mark(b, of[r], 'U', r.Kept ? "The PACS had it already" : "Accepted by the PACS", new Key()); else { string why = st.WhyBad(r); Stay(b, of[r], why.Length > 0 ? why : (r.Kept ? State.KeptWhy : "The PACS did not take it")); }
+            if (!Hours(false)) return; CloneHooks.Hit("upload"); Known(b, HomeOf(root)); Sender s = new Sender(Pacs, send, aes, DefaultAe, root, st); if (send.Exists(delegate(Rec r) { return !r.Sent; })) Sub(s, true); st.Safe(); if (Stop) return; CloneHooks.Hit("uploaded"); foreach (Rec r in send) if (r.Sent) Clone.Mark(b, of[r], 'U', r.Kept ? "The PACS had it already" : "Accepted by the PACS", new Key()); else { string why = st.WhyBad(r); Stay(b, of[r], why.Length > 0 ? why : (r.Kept ? State.KeptWhy : "The PACS did not take it")); }
             UpSay = "Checking that the PACS has the images"; List<CFile> gone = new List<CFile>(); foreach (IGrouping<string, Rec> ae in send.Where(delegate(Rec r) { return r.Sent; }).GroupBy(aeOf).ToList())
             {
                 // All studies are asked about once. Some PACS need a moment before a new image can be found, so what is missing is asked for again a little later

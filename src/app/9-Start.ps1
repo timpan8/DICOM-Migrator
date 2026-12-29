@@ -20,6 +20,7 @@ $win.Dispatcher.add_UnhandledException({ $m = $_.Exception.Message; $_.Handled =
 $tickErr = ''; $timer = New-Object Windows.Threading.DispatcherTimer; $timer.Interval = [TimeSpan]::FromMilliseconds(200)
 $timer.Add_Tick({ try { Invoke-Tick; if ($win.Topmost -and (($win.IsActive -and $script:tickN - $script:topAt -gt 5) -or $script:tickN - $script:topAt -gt 75)) { $win.Topmost = $false } } catch { $m = "$($_.Exception.Message) $($_.ScriptStackTrace)"; if ($m -ne $script:tickErr) { $script:tickErr = $m; Write-AppLog 'error' $m } } })
 Write-AppLog 'info' "DICOM Migrator $AppVersion started. PowerShell $($PSVersionTable.PSVersion)$(if ($IsAdmin) { ', administrator' })"
-Show-Page 'Scan'; if (-not $cfg.mode -or -not $cfg.dicom) { Show-Guide 1 } else { Open-Data }; if ($logNote) { Write-AppLog 'warn' $logNote }; if ($cfgNote) { Write-AppLog 'warn' $cfgNote; Show-Ask 'The settings were damaged' @($cfgNote) 'OK' $null }
+Show-Page $(if ($cfg.mode -and $cfg.dicom) { 'Overview' } else { 'Scan' }); if (-not $cfg.mode -or -not $cfg.dicom) { Show-Guide 1 } else { Open-Data }; if ($logNote) { Write-AppLog 'warn' $logNote }; if ($cfgNote) { Write-AppLog 'warn' $cfgNote; Show-Ask 'The settings were damaged' @($cfgNote) 'OK' $null }
+Start-Shared
 if ($Test) { return }   # the tests drive the window themselves
-$timer.Start(); [void]$win.ShowDialog(); $timer.Stop(); Close-Team; if ($state) { $state.Dispose() }; if ($clone) { $clone.Dispose() }; Save-Config -Now; Write-AppLog 'info' 'Closed'; $book.Wait(3000); Unlock-Data; exit
+$timer.Start(); [void]$win.ShowDialog(); $timer.Stop(); Close-Team; if ($sql) { $sql.Dispose(); $sql = $null }; if ($state) { $state.Dispose() }; if ($clone) { $clone.Dispose() }; Save-Config -Now; Write-AppLog 'info' 'Closed'; $book.Wait(3000); Unlock-Data; exit

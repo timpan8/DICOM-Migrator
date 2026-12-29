@@ -181,7 +181,7 @@ namespace Dm
     sealed class Loaded
     {
         public const int Front = 1024; const int Whole = 8 << 20, Part = 2 << 20;
-        public Work W; public byte[] B; public int Start, N; public string Error = "", Cls = "", Ts = "", Sop = "", Pair = ""; public SafeFileHandle Rest; public long RestLen; public bool Retry, Disk, Cutoff, Need, Spoiled; public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false);
+        public Work W; public byte[] B; public int Start, N; public string Error = "", Cls = "", Ts = "", Sop = "", Pair = ""; public SafeFileHandle Rest; public long RestLen; public bool Retry, Disk, Cutoff, Need, Spoiled, Bare; public string Veil = ""; public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false);
         readonly Head H = new Head(); static readonly byte[] none = new byte[0]; bool pad; long pixels; uint pixelLen; Ahead a1, a2;
         sealed class Ahead { public byte[] B; public int N; public string Error; public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false); }
                 // CHECKSUM OF A CORRECTED COPY. Known: State has a checksum of the file, Should: what it is. It covers the bytes of the file from the first to the last, before anything is changed or converted.
@@ -191,7 +191,7 @@ namespace Dm
         void Spoil() { Spoiled = true; Error = SpoiledWhy; }
         public void Read(string path, Key want)
         {
-            Error = ""; back = again = 0; Spoiled = false; Cutoff = frag = Retry = Disk = pad = Pressed = false; Start = N = 0; RestLen = 0; int err; SafeFileHandle f = null;
+            Error = ""; back = again = 0; Spoiled = Bare = false; Cutoff = frag = Retry = Disk = pad = Pressed = false; Start = N = 0; RestLen = 0; int err; SafeFileHandle f = null;
             try
             {
                 f = Win.OpenRead(path, out err); if (f.IsInvalid) { Error = Win.Text(err); Disk = true; Retry = err != 2 && err != 3 && err != 5; return; } if (!Stamp(f, out size0, out time0)) { Error = "The file cannot be read"; Disk = Retry = true; return; }
@@ -204,7 +204,7 @@ namespace Dm
                 Ts = H.Ts; Start = H.DataStart; if (H.Deflated) { Ts = Assoc.Deflated; int p = 132; while (p + 12 < N && B[p] == 2 && B[p + 1] == 0) { bool lg = B[p + 4] == 79 || B[p + 4] == 85 && B[p + 5] == 78; p += lg ? 12 + BitConverter.ToInt32(B, p + 8) : 8 + (B[p + 6] | B[p + 7] << 8); if (p < 0) break; } Start = p; }
                 if (Start < 0 || Start >= N) { Error = "The file header is too large"; return; }
                 Cls = H.Str(0x00080016); Sop = H.Str(0x00080018); pixels = H.Deflated ? -1 : H.PixelPos; pixelLen = H.PixelLen; if (Cls.Length == 0 || Sop.Length == 0) { Error = "The image has no type or ID"; return; }
-                if (!Scanner.SopOf(H).Equals(want)) { Error = "The file has changed since the scan"; return; }
+                if (!Scanner.SopOf(H).Equals(want)) { Error = "The file has changed since the scan"; return; } if (Veil.Length > 0 && H.Str(0x00120063) != Veil) { Bare = true; Error = State.BareWhy; return; }
                 RestLen = len - N; if (big && (N - Start & 1) == 1) { N--; RestLen++; } if (big) { Win.Seek(f, N); Rest = f; f = null; }
                 if (!H.Deflated && pixelLen == 0xFFFFFFFF && pixels > 0) { frag = true; ended = false; have = 0; skip = Math.Max(0, pixels - N); if (pixels < N && !Walk(B, (int)pixels, N - (int)pixels) || !big && !ended) { Cutoff = true; Error = "The image is cut off or damaged: its end is missing"; if (Known) Spoil(); return; } }
                 if (Known && big) { sum.Reset(); sum.Add(B, 0, N); }
@@ -367,12 +367,12 @@ namespace Dm
             List<Rec[]> parts = new List<Rec[]>(); Rec[] part = null; int at = 0; long total = 0, looked = 0; List<string> aes = new List<string>(); List<int> count = new List<int>(); Dictionary<string, Dictionary<string, int>> by = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal); Dictionary<Meta, int> unit = new Dictionary<Meta, int>(); Meta last = null; int u = -1; List<Rec> dup = new List<Rec>();
             foreach (Rec r in files)
             {
-                if ((++looked & 0xFFFF) == 0) { if (stop()) return; seen(looked); } if (r.Kind == Kind.Clash) { Differ.Add(r); continue; } if (r.Dup) { if (r.Ok) dup.Add(r); continue; } if (!use(r)) continue;
+                if ((++looked & 0xFFFF) == 0) { if (stop()) return; seen(looked); } if (r.Kind == Kind.Clash) { if (!r.HasCopy) Differ.Add(r); continue; } if (r.Dup) { if (r.Ok) dup.Add(r); continue; } if (!use(r)) continue;
                 if (r.M != last)
                 {
                     last = r.M; if (!unit.TryGetValue(last, out u))
                     {
-                        string a; if (!ae.TryGetValue(last.Institution, out a) || a.Length == 0) a = defaultAe; if (a.Length == 0 && needAe) u = -1;
+                        string a; if (!ae.TryGetValue(last.Place, out a) || a.Length == 0) a = defaultAe; if (a.Length == 0 && needAe) u = -1;
                         else { Dictionary<string, int> d; if (!by.TryGetValue(a, out d)) by[a] = d = new Dictionary<string, int>(StringComparer.Ordinal); if (!d.TryGetValue(last.Study, out u)) { u = count.Count; d[last.Study] = u; count.Add(0); aes.Add(a); } string p = last.Sop + "|" + last.Ts; int c; Pairs.TryGetValue(p, out c); Pairs[p] = c + 1; }
                         unit[last] = u;
                     }
@@ -404,7 +404,7 @@ namespace Dm
         public double Rate, MbRate; public readonly List<double> History = new List<double>(); public Target Target { get { return t; } }
         // Prepared: the list is ready and Total is right. NoAe: images that are left out because no AE title is chosen for their clinic name
         public volatile bool Prepared; public long NoAe, Retried;
-        public int Clinics { get { HashSet<string> h = new HashSet<string>(StringComparer.Ordinal); lock (gate) foreach (Lane l in lanes) { Unit u = l.Cur; if (l.A == null || u == null) continue; Rec r = recs[Math.Max(0, Math.Min(u.Next, u.End) - 1)]; if (r != null && r.M != null) h.Add(r.M.Institution); } return h.Count; } }
+        public int Clinics { get { HashSet<string> h = new HashSet<string>(StringComparer.Ordinal); lock (gate) foreach (Lane l in lanes) { Unit u = l.Cur; if (l.A == null || u == null) continue; Rec r = recs[Math.Max(0, Math.Min(u.Next, u.End) - 1)]; if (r != null && r.M != null) h.Add(r.M.Place); } return h.Count; } }
         // Left: images that are still unsent when the job is done, because the PACS had no room for them. They are not errors
         public long Left;
         // Held: images that need a correction that is not done yet, or whose corrected copy is missing. They are never sent and are not in Total. Kept: corrected images that the PACS did not take because it already had an older version
@@ -437,7 +437,9 @@ namespace Dm
             if (Lone > 0) Log.Enqueue("warn|" + Lone + " files are not sent: they are duplicates of images that are not among the chosen ones"); if (Twins > 0) Log.Enqueue("info|" + Twins + " duplicates are left out (same ID, size and details)");
             Now = Total == 0 ? "There is nothing to send" : ""; Prepared = true;
         }
-        static bool Needs(Rec r) { return r.Need; }
+        bool Needs(Rec r) { return r.Need || state.Holds(r); }
+        // The copy was made before anonymising was chosen, or with other choices. The next correction makes it again
+        void Bare(Work w, Node n) { if (w.R.Changed != w.Was) { Back(w, n); return; } Keep(w, n, State.BareWhy); state.Need(w.R, State.BareWhy); }
         // The corrected copy is not there. The original has the old values, so it is never sent instead. The image is marked in the lists, so the next correction makes the copy again, also after a restart.
         // When the whole drive or share is away the copies are most likely fine: nothing is marked. Wait for it for CopyWait seconds, then go on with the other images and hold these, with the reason
         void Miss(Work w, Node n, string why)
@@ -456,7 +458,7 @@ namespace Dm
         void Off(string folder) { lock (gate) if (!sourceGone) { gone = folder; goneAt = Mono.Now; sourceGone = true; } Say("source", "warn", "The folder cannot be read: " + folder + ". Continues when it is back", 5); }
         // It turned out during the job that the image needs a correction
         void Keep(Work w, Node n, string why) { lock (gate) { n.Taken -= w.Size; Landed(w, n); Held++; Interlocked.Decrement(ref Total); } if (why.Length > 0) lock (reasons) { string key = why.StartsWith(NoCopy, StringComparison.Ordinal) ? NoCopy : why; long k; reasons.TryGetValue(key, out k); reasons[key] = k + 1; } Say(why.Length > 0 ? "nocopy" : "held", "warn", w.R.Path + " is not sent: " + (why.Length > 0 ? why : state.WhyNeed(w.R)), 5); }
-        const string NoCopy = "The corrected copy is missing";
+        internal const string NoCopy = "The corrected copy is missing";
 
         // ---- messages. The same thing is only told now and then, with how many times it has happened
         sealed class Note { public int N, Held; public DateTime Next; public string Last, Level; }
@@ -545,10 +547,10 @@ namespace Dm
         void Confirm(Work w, Node n, int st, string note)
         {
             // It is saved in the PACS whatever happens here, so it is never sent again
-            bool old = st == 0x0111, newer = false, doubt = false; try { if (w.R.Changed != w.Was || Needs(w.R)) newer = true; else if (old) { state.Kept(w.R, w.Maybe || before); doubt = !w.R.Sent && state.WhyBad(w.R) == State.DoubtWhy; } else state.Sent(w.R, note); } catch (Exception e) { w.R.Set(8, true); w.R.Set(16, false); Say("state", "error", "What has been sent could not be written down: " + e.Message + ". Those images may be sent once more after a restart", 1); } Answered(w);
+            bool old = st == 0x0111, newer = false, doubt = false; try { if (w.R.Changed != w.Was || Needs(w.R)) newer = true; else if (old) { state.Kept(w.R, w.Maybe || before); doubt = !w.R.Sent && State.IsDoubt(state.WhyBad(w.R)); } else state.Sent(w.R, note); } catch (Exception e) { w.R.Set(8, true); w.R.Set(16, false); Say("state", "error", "What has been sent could not be written down: " + e.Message + ". Those images may be sent once more after a restart", 1); } Answered(w);
             // It was corrected while it was on its way, so the PACS has the old version. The new one is sent
             if (newer) { if (Needs(w.R)) Keep(w, n, ""); else Back(w, n); return; }
-            bool missed = old && !w.R.Sent; if (missed) { string why = doubt ? State.DoubtWhy : State.KeptWhy; Interlocked.Increment(ref Kept); if (doubt) Interlocked.Increment(ref Unsure); lock (reasons) { long k; reasons.TryGetValue(why, out k); reasons[why] = k + 1; } Say("kept", "error", w.R.Path + ": " + why + (doubt ? " (0111): it may have been sent before without an answer. Look at it in the PACS. If it is the old one, remove it there and send again" : " of a corrected image (0111). Remove it in the PACS and send again"), 20); }
+            bool missed = old && !w.R.Sent; if (missed) { string why = doubt ? state.WhyBad(w.R) : State.KeptWhy; Interlocked.Increment(ref Kept); if (doubt) Interlocked.Increment(ref Unsure); lock (reasons) { long k; reasons.TryGetValue(why, out k); reasons[why] = k + 1; } Say("kept", "error", w.R.Path + ": " + why + (doubt ? " (0111): it may have been sent before without an answer. Look at it in the PACS. If it is the old one, remove it there and send again" : " of a corrected image (0111). Remove it in the PACS and send again"), 20); }
             bool back = false; lock (gate)
             {
                 Landed(w, n); long size = w.Size; if (!missed) n.Sent++; n.Bytes += size; if (n.Day == DateTime.Today) n.DayBytes += size; Interlocked.Add(ref Bytes, size); Interlocked.Increment(ref Done); confirmed++; lastOk = n.LastOk = Mono.Now; n.Fails = n.Streak = 0; n.Backoff = 0; n.BadSince = DateTime.MinValue;
@@ -680,7 +682,7 @@ namespace Dm
             catch (NoDicom e) { if (w == 1 || n.WindowOk || TimedOut(e.InnerException)) throw; a = new Assoc(n.Host, n.Port, t.Tls, t.Thumb, t.Calling, ae, p, ms, 1); n.NoWindow = true; }
             a.Limit(t.Timeout * 1000); if (t.PressTs.Length > 0) lock (n.Takes) foreach (string x in p) if (a.Asked(x)) n.Takes[x] = a.Accepts(x); lock (gate) { n.GoodAe.Add(ae); n.AeNo.Remove(ae); n.AnyAe = ae; } return a;
         }
-        void Begin(Loaded l, Work w, Node n) { l.W = w; l.Ready.Reset(); ThreadPool.UnsafeQueueUserWorkItem(delegate(object o) { try { string p; l.Need = false; if (Needs(w.R)) { l.Need = true; l.Error = "Needs a correction"; return; } w.Was = w.R.Changed; try { p = state.PathOf(w.R, root); } catch (DmException e) { l.Need = true; l.Error = e.Message; return; } l.Should = state.SumOf(w.R); l.Known = l.Should != 0; l.Read(p, w.R.Sop); if (l.Error.Length == 0 && t.Press != null) { l.Takes = delegate(string ts) { bool yes; lock (n.Takes) return n.Takes.TryGetValue(l.Cls + "|" + ts, out yes) && yes; }; t.Press(l); } } catch (Exception e) { l.Error = e.Message; l.Retry = l.Disk = false; } finally { l.Ready.Set(); } }, null); }
+        void Begin(Loaded l, Work w, Node n) { l.W = w; l.Ready.Reset(); ThreadPool.UnsafeQueueUserWorkItem(delegate(object o) { try { string p; l.Need = false; if (Needs(w.R)) { l.Need = true; l.Error = "Needs a correction"; return; } w.Was = w.R.Changed; try { p = state.PathOf(w.R, root); } catch (DmException e) { l.Need = true; l.Error = e.Message; return; } l.Should = state.SumOf(w.R); l.Known = l.Should != 0; l.Veil = state.Veil; l.Read(p, w.R.Sop); if (l.Error.Length == 0 && t.Press != null) { l.Takes = delegate(string ts) { bool yes; lock (n.Takes) return n.Takes.TryGetValue(l.Cls + "|" + ts, out yes) && yes; }; t.Press(l); } } catch (Exception e) { l.Error = e.Message; l.Retry = l.Disk = false; } finally { l.Ready.Set(); } }, null); }
         static bool Network(Exception e) { return e is SocketException || e is IOException || e is ObjectDisposedException || e is System.Security.Authentication.AuthenticationException; }
 
         void Worker(Node n, int idx, Lane lane)
@@ -710,7 +712,7 @@ namespace Dm
                     }
                     empty = 0; Loaded cur = line.Peek(); Work me = cur.W;
                     try { while (outs.Count > 0 && !cur.Ready.IsSet) if (a.Ready) answer(); else cur.Ready.Wait(1); } catch (Exception e) { broken(e); continue; }
-                    cur.Ready.Wait(); if (cur.Error.Length > 0) { line.Dequeue(); if (cur.Need) { if (me.R.Need) Keep(me, n, ""); else Miss(me, n, cur.Error); } else BadFile(me, n, cur, cur.Error, cur.Retry); cur.W = null; spare.Push(cur); continue; }
+                    cur.Ready.Wait(); if (cur.Error.Length > 0) { line.Dequeue(); if (cur.Bare) Bare(me, n); else if (cur.Need) { if (Needs(me.R)) Keep(me, n, ""); else Miss(me, n, cur.Error); } else BadFile(me, n, cur, cur.Error, cur.Retry); cur.W = null; spare.Push(cur); continue; }
                     bool sending = false; try
                     {
                         string simple = cur.Ts == Assoc.ExplicitVr ? cur.Cls + "|" + Assoc.ImplicitVr : null; bool plain = false; if (simple != null) lock (n.Plain) plain = n.Plain.Contains(simple); string pair = plain ? simple : cur.Pair;
@@ -810,6 +812,8 @@ namespace Dm
 
     // Files is a part of one list that all rows share
     public sealed class StudyRow { public string Study; public string Patient { get; set; } public string PatientId { get; set; } public string Date { get; set; } public string Clinic { get; set; } public int Here { get; set; } public int There { get; set; } public string Status { get; set; } public ArraySegment<Rec> Files; public string Ae; public List<Rec> Gone;   // Gone: images that the PACS does not have, null when it is not known which
+        // Values: what the comparison of the tags said, "" = not compared
+        public string Values { get; set; } public string Shown { get { return string.IsNullOrEmpty(Values) || Status != "Complete" && Status != VerifyJob.OtherValues ? Status : Status == "Complete" ? (Values == "The same" ? "Complete, the same values" : "Complete. " + Values) : Values; } } internal int OtherN; internal bool Other;   /* the PACS has another patient ID, name, birth date or study date */ internal Dictionary<uint, byte[]> Told;
         // Differ: files here with the same image ID as another file but other content. Only one of them can be in the PACS
         public int Differ { get; set; } }
 
@@ -818,6 +822,8 @@ namespace Dm
     {
         const int Batch = 32; readonly Target t; IEnumerable<Rec> files; readonly Dictionary<string, string> ae, clinic; readonly string defaultAe; readonly bool onlySent; public readonly List<StudyRow> Rows = new List<StudyRow>(); public int Complete, Missing, Absent; public volatile bool Prepared; public Action<StudyRow> Found;   // Found: gets every study when the PACS has answered
         // Unsure: the number of images matches, but the PACS does not tell which images it has. Do not delete anything because of that
+        // Tags: also compares patient ID, name, birth date and study date with what the PACS answers. Others: it has all images, but other values. Silent: it did not tell all of the values. St: finds the corrected copies, Root: the scanned folder
+        public bool Tags; public State St; public string Root = ""; public int Others, Silent; volatile bool noTags; public const string OtherValues = "All images, but other values";
         public int Unsure; public const string NotCompared = "The number matches, the images are not compared";
         // Can the PACS answer about several studies at a time? 0 = not known yet. noCount: it never says how many images a study has
         volatile int lists, lies; volatile bool noCount; volatile string fatal; DateTime lastOk;
@@ -830,7 +836,7 @@ namespace Dm
             {
                 // Of what is sent: images that wait or are held are missing in a study that the PACS has something of. Studies that nothing has been sent of are left out
                 if (onlySent) { bool any = false; for (int i = u.Next; i < u.End && !any; i++) any = g.Recs[i].Sent || g.Recs[i].Kept; if (!any) continue; }
-                Meta m = g.Recs[u.Next].M; StudyRow s = new StudyRow(); s.Study = m.Study; s.Patient = m.Patient; s.PatientId = m.PatientId; s.Date = m.Date; string c; s.Clinic = clinic.TryGetValue(m.Institution, out c) ? c : m.Institution; s.Ae = u.Ae; s.Files = new ArraySegment<Rec>(g.Recs, u.Next, u.End - u.Next); s.Here = s.Files.Count; s.Status = "Error: Not checked"; Rows.Add(s);
+                Meta m = g.Recs[u.Next].M; StudyRow s = new StudyRow(); s.Study = m.Study; s.Patient = m.Patient; s.PatientId = m.PatientId; s.Date = m.Date; string c; s.Clinic = clinic.TryGetValue(m.Place, out c) ? c : m.Institution; s.Ae = u.Ae; s.Files = new ArraySegment<Rec>(g.Recs, u.Next, u.End - u.Next); s.Here = s.Files.Count; s.Status = "Error: Not checked"; Rows.Add(s);
             }
             if (g.Differ.Count > 0) { Dictionary<string, StudyRow> by = new Dictionary<string, StudyRow>(StringComparer.Ordinal); foreach (StudyRow s in Rows) by[s.Study] = s; foreach (Rec r in g.Differ) { StudyRow s; if (r.M != null && by.TryGetValue(r.M.Study, out s)) s.Differ++; } Log.Enqueue("error|" + g.Differ.Count + " files have the same image ID as another file, but are not the same image. Only one of them can be in the PACS"); }
             Total = Rows.Count; Now = Total == 0 ? "There is nothing to compare" : ""; Prepared = true;
@@ -838,15 +844,49 @@ namespace Dm
         static string Txt(Dictionary<uint, byte[]> r, uint tag) { byte[] v; return r.TryGetValue(tag, out v) ? Encoding.ASCII.GetString(v).Trim('\0', ' ') : ""; }
         static int Num(Dictionary<uint, byte[]> r, uint tag) { int n; return int.TryParse(Txt(r, tag), out n) ? n : -1; }
         static SortedDictionary<uint, string> Ask(string level, string study) { SortedDictionary<uint, string> q = new SortedDictionary<uint, string>(); q[0x00080052] = level; q[0x0020000D] = study; return q; }
+        // ---- the values of the tags. They come with the answer about the number of images, so it costs no more questions
+        static readonly uint[] asked = { 0x00100020, 0x00100010, 0x00100030, 0x00080020 }; static readonly string[] called = { "patient ID", "patient name", "birth date", "study date" };
+        void More(SortedDictionary<uint, string> q) { if (!Tags || noTags) return; q[0x00080005] = ""; foreach (uint t in asked) q[t] = ""; }
+        // A PACS that does not like the longer question gets the short one
+        List<Dictionary<uint, byte[]>> Studies(Assoc a, SortedDictionary<uint, string> q, int max) { if (!Tags || noTags) return a.Find(q, max); More(q); try { return a.Find(q, max); } catch (NoSearch) { noTags = true; q.Remove(0x00080005); foreach (uint t in asked) q.Remove(t); return a.Find(q, max); } }
+        // The same form for both sides: a name without empty parts at the end and without difference between capital and small letters, a date without dots
+        static string Even(int i, string v)
+        {
+            v = (v ?? "").Trim(' ', '\0'); if (i >= 2) return v.Replace(".", "").Replace("-", ""); if (i == 0) return v; string[] g = v.Split('='); for (int k = 0; k < g.Length; k++) g[k] = string.Join("^", g[k].Split('^').Select(delegate(string x) { return System.Text.RegularExpressions.Regex.Replace(x, @"\s+", " ").Trim(); })).TrimEnd('^'); return string.Join("=", g).TrimEnd('=').ToUpperInvariant();
+        }
+        // The values that were sent. Corrected copies are read, one for every series and those with typed values
+        List<string[]> Mine(StudyRow s, out bool gap)
+        {
+            List<string[]> l = new List<string[]>(); gap = false; HashSet<Meta> plain = new HashSet<Meta>(), copy = new HashSet<Meta>(); int typed = 0; Head h = null; foreach (Rec r in s.Files)
+            {
+                if (Late(r) || r.M == null) continue; if (!r.Changed) { if (plain.Add(r.M)) l.Add(asked.Select(delegate(uint t) { return r.M.Get(t) ?? ""; }).ToArray()); continue; }
+                if (St == null) { gap = true; continue; } if (!copy.Add(r.M) && !(St.Typed.Has(r.Sop) && ++typed <= 20)) continue; try { if (h == null) h = new Head(); if (h.Load(St.PathOf(r, Root)) != Kind.Ok) { gap = true; continue; } l.Add(asked.Select(delegate(uint t) { return h.Str(t); }).ToArray()); } catch (DmException) { gap = true; }
+            }
+            return l;
+        }
+        // Gives true when the PACS has another value
+        bool OtherTags(Assoc a, StudyRow s)
+        {
+            Dictionary<uint, byte[]> told = s.Told; s.Told = null; if (told == null && !noTags) try { foreach (Dictionary<uint, byte[]> x in Studies(a, Ask("STUDY", s.Study), int.MaxValue)) if (Txt(x, 0x0020000D) == s.Study) told = x; } catch (NoSearch) { }
+            if (told == null || noTags) { s.Values = "The PACS does not tell the values"; Interlocked.Increment(ref Silent); return false; } bool gap; List<string[]> mine = Mine(s, out gap); if (mine.Count == 0) { s.Values = "The copies could not be read"; Interlocked.Increment(ref Silent); return false; }
+            List<string> other = new List<string>(), quiet = new List<string>(); string cs = Txt(told, 0x00080005);
+            for (int i = 0; i < asked.Length; i++)
+            {
+                byte[] b; told.TryGetValue(asked[i], out b); if (b == null || Encoding.ASCII.GetString(b).Trim('\0', ' ').Length == 0) { if (mine.Any(delegate(string[] m) { return Even(i, m[i]).Length > 0; })) quiet.Add(called[i]); continue; }
+                List<string> say = new List<string>(); if (cs.Length > 0) say.Add(Dm.Tags.Enc(cs).GetString(b)); else { try { say.Add(new UTF8Encoding(false, true).GetString(b)); } catch (ArgumentException) { } say.Add(Dm.Tags.Latin.GetString(b)); }   // without a character set the PACS may have used any of them
+                if (!say.Any(delegate(string v) { return mine.Any(delegate(string[] m) { return Even(i, m[i]) == Even(i, v); }); })) { string v = say[0].Trim('\0', ' '); other.Add(called[i] + " " + (v.Length > 40 ? v.Substring(0, 40) + "..." : v)); }
+            }
+            if (other.Count > 0) s.Values = "The PACS has " + string.Join(", ", other); else if (quiet.Count > 0) s.Values = "The PACS does not tell the " + string.Join(", ", quiet); else s.Values = gap ? "The same, but not all copies could be read" : "The same"; if (other.Count == 0 && (quiet.Count > 0 || gap)) Interlocked.Increment(ref Silent); return other.Count > 0;
+        }
         // How many images the PACS says that it has
         int Count(Assoc a, StudyRow s)
         {
-            SortedDictionary<uint, string> q; if (!noCount) { q = Ask("STUDY", s.Study); q[0x00201208] = ""; List<Dictionary<uint, byte[]>> r = a.Find(q); if (r.Count == 0) return 0; int most = 0; foreach (Dictionary<uint, byte[]> x in r) { string id = Txt(x, 0x0020000D); if (id.Length == 0 || id == s.Study) most = Math.Max(most, Num(x, 0x00201208)); } if (most > 0) return most; }
+            SortedDictionary<uint, string> q; if (!noCount) { q = Ask("STUDY", s.Study); q[0x00201208] = ""; List<Dictionary<uint, byte[]>> r = Studies(a, q, int.MaxValue); if (r.Count == 0) return 0; int most = 0; foreach (Dictionary<uint, byte[]> x in r) { string id = Txt(x, 0x0020000D); if (id == s.Study && Tags) s.Told = x; if (id.Length == 0 || id == s.Study) most = Math.Max(most, Num(x, 0x00201208)); } if (most > 0) return most; }
             // Some PACS do not count images per study. -1: it has the study, but does not say how many images
             q = Ask("SERIES", s.Study); q[0x0020000E] = ""; q[0x00201209] = ""; int sum = 0; List<Dictionary<uint, byte[]>> all = a.Find(q); if (all.Count > 0) noCount = true; foreach (Dictionary<uint, byte[]> x in all) { int k = Num(x, 0x00201209); if (k < 0) return -1; sum += k; } return sum;
         }
         // What the PACS has with this ID may be an old version: it needs a correction, or its corrected values have not been sent
-        static bool Late(Rec r) { return r.Need || (State.Corrected(r) || r.Kept) && !r.Sent; }
+        static bool Late(Rec r) { return r.Need || (State.Corrected(r) || r.Kept || r.HasTwins) && !r.Sent; }
         // Compares the ID of every image. has: images here that the PACS has. listed: images that the PACS told about
         static void Compare(Assoc a, StudyRow s, out int has, out int listed)
         {
@@ -867,15 +907,15 @@ namespace Dm
         {
             int has = 0, listed = 0, late = 0; if (there != 0) Compare(a, s, out has, out listed); foreach (Rec r in s.Files) if (Late(r)) late++;
             string status; if (there == 0) status = "Not in the PACS"; else if (listed == 0) status = there >= s.Here ? (late > 0 ? late + " missing" : NotCompared) : (there > 0 ? (s.Here - there) + " missing" : "Error: The PACS does not tell which images it has"); else if (has == s.Here) status = "Complete"; else if (has == 0 && late == 0) { status = "Not in the PACS"; there = 0; } else { status = (s.Here - has) + " missing"; there = has; }
-            if (status == "Complete" && s.Differ > 0) status = s.Differ + " not sent: same ID as another image"; s.There = Math.Max(0, there); s.Status = status;
-            if (status == "Complete") Interlocked.Increment(ref Complete); else if (status == "Not in the PACS") Interlocked.Increment(ref Absent); else if (status == NotCompared) Interlocked.Increment(ref Unsure); else if (status.StartsWith("Error", StringComparison.Ordinal)) Interlocked.Increment(ref Failed); else Interlocked.Increment(ref Missing); if (Found != null) Found(s); Interlocked.Increment(ref Done);
+            if (status == "Complete" && s.Differ > 0) status = s.Differ + " not sent: same ID as another image"; if (Tags && there != 0 && !status.StartsWith("Error", StringComparison.Ordinal) && (s.Other = OtherTags(a, s)) && status == "Complete") status = OtherValues; s.There = Math.Max(0, there); s.Status = status;
+            if (status == "Complete") Interlocked.Increment(ref Complete); else if (status == OtherValues) Interlocked.Increment(ref Others); else if (status == "Not in the PACS") Interlocked.Increment(ref Absent); else if (status == NotCompared) Interlocked.Increment(ref Unsure); else if (status.StartsWith("Error", StringComparison.Ordinal)) Interlocked.Increment(ref Failed); else Interlocked.Increment(ref Missing); if (Found != null) Found(s); Interlocked.Increment(ref Done);
         }
         void Bad(StudyRow s, string why) { s.Status = "Error: " + why; if (Found != null) Found(s); Interlocked.Increment(ref Failed); Interlocked.Increment(ref Done); }
         // Asks about many studies at once. Studies that are not in the answer are asked about one at a time until the PACS has shown that it understands lists
         void Many(Assoc a, List<StudyRow> todo)
         {
             SortedDictionary<uint, string> q = Ask("STUDY", string.Join("\\", todo.Select(delegate(StudyRow s) { return s.Study; }))); q[0x00201208] = ""; Dictionary<string, int> got = new Dictionary<string, int>(StringComparer.Ordinal); bool odd = false;
-            foreach (Dictionary<uint, byte[]> r in a.Find(q, Batch * 4)) { string id = Txt(r, 0x0020000D); int n, o = Num(r, 0x00201208); got.TryGetValue(id, out n); got[id] = Math.Max(n, o); }
+            foreach (Dictionary<uint, byte[]> r in Studies(a, q, Batch * 4)) { string id = Txt(r, 0x0020000D); if (Tags) foreach (StudyRow s in todo) if (s.Study == id) s.Told = r; int n, o = Num(r, 0x00201208); got.TryGetValue(id, out n); got[id] = Math.Max(n, o); }
             foreach (string k in got.Keys) if (!todo.Any(delegate(StudyRow s) { return s.Study == k; })) odd = true; if (odd) { lists = -1; return; } if (got.Count > 1 && lists == 0) lists = 1;
             for (int i = todo.Count - 1; i >= 0 && !Stop; i--)
             {

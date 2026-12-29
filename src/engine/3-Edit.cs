@@ -3,9 +3,35 @@ namespace Dm
     // One change of one tag
     public sealed class Rule
     {
-        public uint Tag; public string How = "set"; public string Value = "", Find = ""; public Dictionary<string, string> Map;   // set, empty, replace, prefix, suffix, trim, map
+        public uint Tag; public string How = "set"; public string Value = "", Find = ""; public Dictionary<string, string> Map;   // set, empty, replace, prefix, suffix, trim, map, copy, and those of Anon: code, year, strip
+        // From: the tag that is copied. If...: only in files where another tag (or the same) has this value. Set: rules that belong together. "anon" is always done last
+        internal bool Named;   // the clinic name from the page Clinics. Conditions still see the name that the file has
+        public uint From, IfTag; public string IfHow = "", IfText = "", Set = "";
+        public static readonly string[] Ifs = { "", "has", "is", "starts", "not", "empty", "filled" };
         public static Rule Make(uint tag, string how, string find, string value) { Rule r = new Rule(); r.Tag = tag; r.How = how; r.Find = find; r.Value = value; return r; }
         public static Rule MakeMap(uint tag, System.Collections.IDictionary d) { Rule r = new Rule(); r.Tag = tag; r.How = "map"; r.Map = new Dictionary<string, string>(StringComparer.Ordinal); foreach (System.Collections.DictionaryEntry e in d) r.Map[(string)e.Key] = (string)e.Value; return r; }
+        // Is the value the same whatever was there before?
+        public bool Whole { get { return IfTag == 0 && (How == "set" || How == "empty"); } }
+        // Everything that the rule does, as text
+        public string Id
+        {
+            get
+            {
+                StringBuilder s = new StringBuilder(); s.Append(Tag).Append('|').Append(How).Append('|').Append(Find).Append('|').Append(Value).Append('\n'); if (IfTag != 0 || From != 0) s.Append("if ").Append(IfTag).Append('|').Append(IfHow).Append('|').Append(IfText).Append("|from ").Append(From).Append('\n');
+                if (Map != null) foreach (string k in Map.Keys.OrderBy(delegate(string x) { return x; }, StringComparer.Ordinal)) s.Append(k).Append('>').Append(Map[k]).Append('\n'); return s.ToString();
+            }
+        }
+        // at gives the value of a tag as it is now, after the rules before this one. Capital letters make no difference in the condition
+        public bool Hits(Func<uint, string> at)
+        {
+            if (IfTag == 0) return true; string v = at(IfTag) ?? ""; switch (IfHow) { case "has": return v.IndexOf(IfText, StringComparison.OrdinalIgnoreCase) >= 0; case "is": return v.Equals(IfText, StringComparison.OrdinalIgnoreCase); case "starts": return v.StartsWith(IfText, StringComparison.OrdinalIgnoreCase); case "not": return v.IndexOf(IfText, StringComparison.OrdinalIgnoreCase) < 0; case "empty": return v.Length == 0; case "filled": return v.Length > 0; }
+            throw new DmException("The condition is not known: " + IfHow);
+        }
+        public string Apply(string v, Func<uint, string> at, Func<uint, string> when = null)
+        {
+            if (!Hits(when ?? at)) return v; if (How == "copy") { string x = at(From) ?? ""; return x.Length == 0 ? v : x; }   // nothing to copy: the old value is kept
+            if (How == "code" || How == "year") return Anon.Apply(this, v, at); return Apply(v);
+        }
         public string Apply(string v)
         {
             switch (How)
@@ -16,7 +42,7 @@ namespace Dm
             return v;
         }
     }
-    public sealed class Change { public uint Tag; public string Old, New; public string TagText { get { return Tags.Show(Tag); } } public string Name { get { return Tags.Name(Tag); } } public string File { get; set; } public string OldText { get { return Old; } } public string NewText { get { return New; } } }
+    public sealed class Change { public uint Tag; public string Old, New; internal string In; internal Rule By; internal byte[] Raw; public RuleSum Sum; public bool Gone; public string TagText { get { return Tags.Show(Tag); } } public string Name { get { string n = Tags.Name(Tag); return n.Length > 0 ? n : Tags.Show(Tag); } } public string File { get; set; } public string OldText { get { return Old; } } public string NewText { get { return New; } } }   // Gone: the whole tag is taken away. Raw: the whole tag as it is written, for a sequence that has been cleaned. By: the last rule that changed it, In: the value that rule got
 
     public static class Editor
     {
@@ -26,10 +52,12 @@ namespace Dm
         static bool NoCs(string cs) { return cs.Length == 0 || cs == "ISO_IR 6" || cs == "ISO 2022 IR 6"; }
         public static List<Change> Plan(Head h, List<Rule> rules, out string error)
         {
-            error = ""; List<Change> o = new List<Change>();
+            error = ""; List<Change> o = new List<Change>(); Func<uint, string> at = delegate(uint t) { foreach (Change x in o) if (x.Tag == t) return x.New; return h.Str(t); };
+            bool named = false; Func<uint, string> when = delegate(uint t) { return named && t == 0x00080080 ? h.Str(t) : at(t); };
             foreach (Rule r in rules)
             {
-                int i = h.Find(r.Tag); string vr = i >= 0 ? h.VrOf(i) : Tags.Vr(r.Tag); Change c = o.Find(delegate(Change x) { return x.Tag == r.Tag; }); string old = i >= 0 ? h.At(i) : "", now = c == null ? old : c.New, v = r.Apply(now) ?? "";
+                if (r.How == "strip") { error = Anon.Strip(h, r, o); if (error.Length > 0) return o; continue; }
+                int i = h.Find(r.Tag); string vr = i >= 0 ? h.VrOf(i) : Tags.Vr(r.Tag); Change c = o.Find(delegate(Change x) { return x.Tag == r.Tag; }); string old = i >= 0 ? h.At(i) : "", now = c == null ? old : c.New, v = r.Apply(now, at, when) ?? ""; if (r.Tag == 0x00080080) named = r.Named;
                 if (i < 0 && v.Length == 0) continue; if (v == now) continue; if (Tags.Locked(r.Tag, vr)) { error = Tags.Show(r.Tag) + " cannot be changed"; return o; }
                 string bad = Tags.Check(r.Tag, vr, v); if (bad.Length > 0) { error = bad; return o; }
                 if (v.IndexOf('\uFFFD') >= 0) { error = "The characters in " + Tags.Show(r.Tag) + " cannot be read with the character set of the file"; return o; }
@@ -39,9 +67,9 @@ namespace Dm
                     byte[] b = h.Charset().GetBytes(old); El e = h.E[i]; int p = e.Val, q = e.End; while (q > p && (h.B[q - 1] == 0 || h.B[q - 1] == 32)) q--; while (p < q && (h.B[p] == 0 || h.B[p] == 32)) p++; bool same = b.Length == q - p; for (int k = 0; same && k < b.Length; k++) same = b[k] == h.B[p + k];
                     if (!same) { error = "The characters in " + Tags.Show(r.Tag) + " cannot be read with the character set of the file"; return o; }
                 }
-                if (c == null) { c = new Change(); c.Tag = r.Tag; c.Old = old; o.Add(c); } c.New = v;
+                if (c == null) { c = new Change(); c.Tag = r.Tag; c.Old = old; o.Add(c); } c.In = now; c.By = r; c.New = v; if (v.Length > 0) { c.Gone = false; c.Raw = null; }
             }
-            o.RemoveAll(delegate(Change x) { return x.Old == x.New; }); return o;
+            o.RemoveAll(delegate(Change x) { return x.Old == x.New && !x.Gone; }); return o;
         }
         static void W16(Stream s, int v, bool big) { if (big) { s.WriteByte((byte)(v >> 8)); s.WriteByte((byte)v); } else { s.WriteByte((byte)v); s.WriteByte((byte)(v >> 8)); } }
         static void W32(Stream s, uint v, bool big) { if (big) { W16(s, (int)(v >> 16), true); W16(s, (int)(v & 0xFFFF), true); } else { W16(s, (int)(v & 0xFFFF), false); W16(s, (int)(v >> 16), false); } }
@@ -72,20 +100,31 @@ namespace Dm
                     byte[] b = enc.GetBytes(c.New); if (enc.GetString(b) != c.New || c.New.IndexOf('\uFFFD') >= 0 || (cs.EndsWith("IR 13", StringComparison.Ordinal) && b.Length != c.New.Length)) throw new DmException("The " + c.New.Length + " characters for " + Tags.Show(c.Tag) + " " + Tags.Name(c.Tag) + (none ? " do not fit ISO 8859-1" : " do not fit the character set of the file"));
                 }
             }
-            SortedDictionary<uint, string> add = new SortedDictionary<uint, string>(); Dictionary<uint, string> put = new Dictionary<uint, string>(); foreach (Change c in ch) put[c.Tag] = c.New; if (setCs != null) put[0x00080005] = setCs;
-            HashSet<uint> groups = new HashSet<uint>(); foreach (KeyValuePair<uint, string> k in put) { groups.Add(k.Key >> 16); if (h.Find(k.Key) < 0) add[k.Key] = k.Value; } int end = BodyStart(h); HashSet<uint> done = new HashSet<uint>();
+            Dictionary<uint, byte[]> raw = null; List<Change> all = ch; if (ch.Exists(delegate(Change c) { return c.Raw != null; })) { raw = new Dictionary<uint, byte[]>(); foreach (Change c in ch) if (c.Raw != null) raw[c.Tag] = c.Raw; ch = ch.FindAll(delegate(Change c) { return c.Raw == null; }); }
+            SortedDictionary<uint, string> add = new SortedDictionary<uint, string>(); Dictionary<uint, string> put = new Dictionary<uint, string>(); HashSet<uint> gone = new HashSet<uint>(); foreach (Change c in ch) if (c.Gone) gone.Add(c.Tag); else put[c.Tag] = c.New; if (setCs != null) put[0x00080005] = setCs;
+            HashSet<uint> groups = new HashSet<uint>(); foreach (KeyValuePair<uint, string> k in put) { groups.Add(k.Key >> 16); if (h.Find(k.Key) < 0) add[k.Key] = k.Value; } foreach (uint t in gone) groups.Add(t >> 16); if (raw != null) foreach (uint t in raw.Keys) groups.Add(t >> 16); int end = BodyStart(h); HashSet<uint> done = new HashSet<uint>();
             using (MemoryStream s = new MemoryStream(end + 512))
             {
-                int from = 0;
+                int from = 0; if (h.HasMeta && !h.Deflated && h.DataStart >= 132 && IsAnon(all)) { byte[] m = Meta2(h.B, h.DataStart); s.Write(m, 0, m.Length); from = h.DataStart; }
                 for (int i = 0; i < h.Count; i++)
                 {
                     El e = h.E[i]; if (e.Tag >> 16 < 8 && e.Pos < h.DataStart) continue; if (e.Pos >= end) break;
                     while (add.Count > 0) { uint t = add.Keys.First(); if (t >= e.Tag) break; s.Write(h.B, from, e.Pos - from); from = e.Pos; New(s, h, t, add[t], enc); add.Remove(t); }
                     string v; if (((e.Tag & 0xFFFF) == 0 && groups.Contains(e.Tag >> 16)) || e.Tag == 0x00080001) { s.Write(h.B, from, e.Pos - from); from = e.End; }   // the old length of the group is no longer right and is optional
+                    else if (gone.Contains(e.Tag)) { s.Write(h.B, from, e.Pos - from); from = e.End; }
+                    else if (raw != null && raw.ContainsKey(e.Tag)) { s.Write(h.B, from, e.Pos - from); from = e.End; if (done.Add(e.Tag)) s.Write(raw[e.Tag], 0, raw[e.Tag].Length); }
                     else if (put.TryGetValue(e.Tag, out v)) { s.Write(h.B, from, e.Pos - from); from = e.End; if (done.Add(e.Tag)) { string vr = h.VrOf(i); if (vr == "UN") vr = "LO"; WriteEl(s, e.Tag, vr, Bytes(v, vr, enc), h.Explicit, h.Big); } }   // a tag that is there twice is written once
                 }
                 s.Write(h.B, from, end - from); foreach (KeyValuePair<uint, string> k in add) New(s, h, k.Key, k.Value, enc); return s.ToArray();
             }
+        }
+        // An anonymised file gets an empty beginning, and a file header without what programs may have written there themselves. Gives how much of the old file is done
+        static bool IsAnon(List<Change> ch) { return ch != null && ch.Exists(delegate(Change c) { return c.By != null && c.By.Set == "anon"; }); }
+        static byte[] Meta2(byte[] b, int end)
+        {
+            MemoryStream m = new MemoryStream(); int len = -1, p = 132;
+            while (p + 8 <= end) { int e = b[p + 2] | b[p + 3] << 8; string vr = Encoding.ASCII.GetString(b, p + 4, 2); bool wide = vr == "OB" || vr == "UN" || vr == "OW" || vr == "SQ" || vr == "UT"; long n = wide ? 12L + BitConverter.ToUInt32(b, p + 8) : 8L + BitConverter.ToUInt16(b, p + 6); if (p + n > end) throw new DmException("The file header is damaged"); if (e == 0 && n == 12) len = (int)m.Length + 8; if (e < 0x13) m.Write(b, p, (int)n); p += (int)n; }
+            byte[] o = m.ToArray(); if (len >= 0) { uint n = (uint)(o.Length - len - 4); for (int i = 0; i < 4; i++) o[len + i] = (byte)(n >> 8 * i); } byte[] all = new byte[132 + o.Length]; Buffer.BlockCopy(b, 128, all, 128, 4); Buffer.BlockCopy(o, 0, all, 132, o.Length); return all;
         }
         static void New(Stream s, Head h, uint t, string v, Encoding enc) { string vr = Tags.Vr(t); if (vr == "UN") vr = "LO"; WriteEl(s, t, vr, Bytes(v, vr, enc), h.Explicit, h.Big); }
         public static int BodyStart(Head h) { return h.Count > 0 && h.E[h.Count - 1].Tag >> 16 == 0x7FE0 ? h.E[h.Count - 1].Pos : (h.Count > 0 ? h.E[h.Count - 1].End : h.DataStart); }
@@ -96,19 +135,19 @@ namespace Dm
             byte[] b = m.ToArray(); MemoryStream o = new MemoryStream(); o.Write(new byte[128], 0, 128); o.Write(Encoding.ASCII.GetBytes("DICM"), 0, 4); WriteEl(o, 0x00020000, "UL", BitConverter.GetBytes((uint)b.Length), true, false); o.Write(b, 0, b.Length); return o.ToArray();
         }
         // Deflated files: the whole data is unpacked, changed and packed again. want = the data that must come out when it is read back
-        internal static byte[] Pack(SafeFileHandle src, Head h, byte[] head, long body, out byte[] want)
+        internal static byte[] Pack(SafeFileHandle src, Head h, byte[] head, long body, bool anon, out byte[] want)
         {
             long len = Win.Size(src); if (len > 256 << 20) throw new DmException("The compressed file is too large to change"); byte[] raw = new byte[len]; Win.Seek(src, 0); if (Win.Read(src, raw, 0, raw.Length) != raw.Length) throw new DmException("The file is cut off");
             int p = raw.Length > 132 && raw[128] == 0x44 && raw[129] == 0x49 && raw[130] == 0x43 && raw[131] == 0x4D ? 132 : 0;
             while (p + 12 <= raw.Length && raw[p] == 2 && raw[p + 1] == 0) { string vr = Encoding.ASCII.GetString(raw, p + 4, 2); long n = vr == "OB" || vr == "UN" || vr == "OW" || vr == "SQ" || vr == "UT" ? 12L + BitConverter.ToUInt32(raw, p + 8) : 8L + BitConverter.ToUInt16(raw, p + 6); if (p + n > raw.Length) throw new DmException("The file header is damaged"); p += (int)n; }
             MemoryStream all = new MemoryStream(); all.Write(head, 0, head.Length); byte[] b = new byte[1 << 16]; long at = 0; int g;
             using (DeflateStream d = new DeflateStream(new MemoryStream(raw, p, raw.Length - p), CompressionMode.Decompress)) while ((g = d.Read(b, 0, b.Length)) > 0) { for (int i = 0; i < g && at + i < h.N && at + i < body; i++) if (b[i] != h.B[at + i]) throw new DmException("The compressed file cannot be changed"); int skip = (int)Math.Max(0, Math.Min(g, body - at)); all.Write(b, skip, g - skip); at += g; if (all.Length > 1 << 30) throw new DmException("The compressed file is too large to change"); }
-            want = all.ToArray(); MemoryStream o = new MemoryStream(); o.Write(raw, 0, p); using (DeflateStream d = new DeflateStream(o, CompressionMode.Compress, true)) d.Write(want, 0, want.Length); if ((o.Length & 1) == 1) o.WriteByte(0); return o.ToArray();
+            want = all.ToArray(); MemoryStream o = new MemoryStream(); if (anon && p > 132) { byte[] m = Meta2(raw, p); o.Write(m, 0, m.Length); } else o.Write(raw, 0, p); using (DeflateStream d = new DeflateStream(o, CompressionMode.Compress, true)) d.Write(want, 0, want.Length); if ((o.Length & 1) == 1) o.WriteByte(0); return o.ToArray();
         }
         // Head + the rest of the source from body, to a new file that has no name yet. Then it is read back and checked
         internal static void Fill(NewFile n, SafeFileHandle src, Head h, byte[] head, long body, List<Change> check, Tray w)
         {
-            byte[] buf = w.Buf; int k = 0; byte[] want = null, all = head; long end = Win.Size(src); bool packed = h.Deflated; if (packed) { all = Pack(src, h, head, body, out want); body = end; }
+            byte[] buf = w.Buf; int k = 0; byte[] want = null, all = head; long end = Win.Size(src); bool packed = h.Deflated; if (packed) { all = Pack(src, h, head, body, IsAnon(check), out want); body = end; }
             if (all.Length < buf.Length) { Buffer.BlockCopy(all, 0, buf, 0, all.Length); k = all.Length; } else n.Write(all, all.Length);
             if (!packed && body < h.N) { int c = (int)Math.Min(h.N - body, buf.Length - k); Buffer.BlockCopy(h.B, (int)body, buf, k, c); k += c; body += c; }   // already read together with the tags
             if (body < end) { Win.Seek(src, body); while (body < end) { int c = Win.Read(src, buf, k, (int)Math.Min(buf.Length - k, end - body)); if (c == 0) throw new DmException("The file was changed by another program"); k += c; body += c; if (k == buf.Length) { n.Write(buf, k); k = 0; } } }
@@ -116,7 +155,7 @@ namespace Dm
             Head x = w.Chk; Win.Seek(n.H, 0); if (x.Load(n.H) != Kind.Ok) throw new DmException("The check of the new file failed: " + x.Why); byte[] got = packed ? want : head;
             if (packed ? x.N > want.Length || !x.Deflated : x.N < head.Length) throw new DmException("The check of the new file failed"); for (int i = 0, m = Math.Min(x.N, got.Length); i < m; i++) if (x.B[i] != got[i]) throw new DmException("The check of the new file failed");
             if (x.PixelPos >= 0 != h.PixelPos >= 0 || x.PixelLen != h.PixelLen || !Scanner.SopOf(x).Equals(Scanner.SopOf(h))) throw new DmException("The check of the new file failed");
-            if (check != null) foreach (Change c in check) { int hits = 0; for (int i = 0; i < x.Count; i++) if (x.E[i].Tag == c.Tag) hits++; if (hits != 1 || x.Str(c.Tag) != c.New.Trim(' ')) throw new DmException("The check of the new file failed: " + Tags.Show(c.Tag)); }
+            if (check != null) foreach (Change c in check) { int hits = 0; for (int i = 0; i < x.Count; i++) if (x.E[i].Tag == c.Tag) hits++; if (c.Gone ? hits != 0 : hits != 1 || c.Raw == null && x.Str(c.Tag) != c.New.Trim(' ')) throw new DmException("The check of the new file failed: " + Tags.Show(c.Tag)); }
         }
         // Writes head + the rest of the source from bodyAt to a new file, then checks it. The target appears first when it is complete
         public static void WriteFile(string src, string dst, byte[] head, long bodyAt, byte[] buf, List<Change> check)
@@ -135,7 +174,7 @@ namespace Dm
             return h.FileLen - p == x.FileLen - q && Fs.Equal(a, p, b, q, h.FileLen - p, w.Buf);
         }
         // The original has another name for sure: a link or a copy that was made here, or a file with a number of its own
-        static void Backup(string p, SafeFileHandle src, Info was, Head h, string saved, Tray w, Room room)
+        internal static void Backup(string p, SafeFileHandle src, Info was, Head h, string saved, Tray w, Room room)
         {
             Win.MakeDir(Win.Parent(saved));
             for (int nr = 1; nr < 1000; nr++)
@@ -181,7 +220,7 @@ namespace Dm
         }
         internal static void Set(string saved, string root, Job job)
         {
-            string from; int k = Check(saved, root, out from); if (k == 1) return; bool any = false; int e = Win.List(saved, delegate(FindData x) { if (x.Name != Name && x.Name != "." && x.Name != "..") any = true; }); if (e != 0) throw new DmException(Win.Text(e) + ": " + saved);
+            string from; int k = Check(saved, root, out from); if (k == 1) return; bool any = false; int e = Win.List(saved, delegate(FindData x) { if (x.Name != Name && x.Name != Name + ".dmtmp" && x.Name != "." && x.Name != "..") any = true; }); if (e != 0) throw new DmException(Win.Text(e) + ": " + saved);
             if (any && k == 2) throw new DmException("Originals from another folder are saved here: " + from + ". Put them back first, or choose another folder");
             if (any) { job.Log.Enqueue("warn|It is not known which folder the older originals came from. They are only put back on files with the same ID: " + saved); return; }
             byte[] b = Encoding.UTF8.GetBytes("1\n" + root + "\n" + Win.Unc(root) + "\n" + Win.Real(root) + "\n"); string f = Win.Join(saved, Name); using (NewFile n = new NewFile(f + ".dmtmp", 0)) { n.Write(b, b.Length); Win.Flush(n.H); n.Name(f, true); }
@@ -251,12 +290,20 @@ namespace Dm
         public bool CheckAll;
         const int Had = 1 << 23;   // mark in Rec during the job: a correction was not finished before it began
         public const string NeedText = "A correction is not finished";
+        // What a test run found out about every rule. null for the clinic names, which are counted together
+        public readonly Dictionary<Rule, RuleSum> Sums = new Dictionary<Rule, RuleSum>(); public readonly RuleSum Names = new RuleSum(null);
+        // Rules that are done after the typed values: an anonymised image stays anonymised when something is typed in it
+        public List<Rule> Last;
+        // From Prep. All images are marked when it is used, so from then on only finished copies can be sent
+        public string Hide;
+        // Every change is written here with the old and the new value
+        public ChangeBook Book; internal string Root { get { return root; } }
         // target: where copies go, or where originals are saved when over = true
         public EditJob(List<Rec> files, List<Rule> common, Dictionary<string, string> clinic, string root, string target, bool over, bool dry, State state)
         {
             this.files = files; this.common = common; this.root = root; this.target = target; this.over = over; this.dry = dry; this.state = state; Total = files.Count; Title = dry ? "Test run" : (over ? "Overwriting files" : "Saving copies"); StringBuilder s = new StringBuilder();
-            foreach (Rule r in common) { s.Append(r.Tag).Append('|').Append(r.How).Append('|').Append(r.Find).Append('|').Append(r.Value).Append('\n'); if (r.Map != null) foreach (string k in r.Map.Keys.OrderBy(delegate(string x) { return x; }, StringComparer.Ordinal)) s.Append(k).Append('>').Append(r.Map[k]).Append('\n'); }
-            if (clinic != null) foreach (string k in clinic.Keys.OrderBy(delegate(string x) { return x; }, StringComparer.Ordinal)) { List<Rule> l = new List<Rule>(); l.Add(Rule.Make(0x00080080, "set", "", clinic[k])); l.AddRange(common); by[k] = l; s.Append(k).Append('=').Append(clinic[k]).Append('\n'); }
+            foreach (Rule r in common) { s.Append(r.Id); if (dry) Sums[r] = new RuleSum(r); }
+            if (clinic != null) foreach (string k in clinic.Keys.OrderBy(delegate(string x) { return x; }, StringComparer.Ordinal)) { List<Rule> l = new List<Rule>(); Rule c = Rule.Make(0x00080080, "set", "", clinic[k]); c.Named = true; l.Add(c); if (dry) Sums[c] = Names; l.AddRange(common); by[k] = l; s.Append(k).Append('=').Append(clinic[k]).Append('\n'); }
             byte[] b = Encoding.UTF8.GetBytes(s.ToString()); Key id = Key.New(); id.Add(b, 0, b.Length); hash = (id.B & 0xFFFFFFFF).ToString("x8");
         }
         // After a scan: marks the images that match the rules and are neither changed nor already right, so they are not sent before they are corrected.
@@ -272,14 +319,14 @@ namespace Dm
             if (c == null) return files; HashSet<string> dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase); foreach (Rec r in files) dirs.Add(r.Dir); Dictionary<string, Rec> by = new Dictionary<string, Rec>(StringComparer.OrdinalIgnoreCase); foreach (Rec r in c.Files) if (r.Ok && dirs.Contains(r.Dir)) by[r.Path] = r;
             return files.ConvertAll(delegate(Rec r) { Rec x; return by.TryGetValue(r.Path, out x) ? x : r; });
         }
-        List<Rule> Rules(Rec r) { List<Rule> l; return by.Count > 0 && r.M != null && by.TryGetValue(r.M.Institution, out l) ? l : common; }
+        List<Rule> Rules(Rec r) { List<Rule> l; return by.Count > 0 && r.M != null && by.TryGetValue(r.M.Place, out l) ? l : common; }
         // Files that were not scanned are never sent. A duplicate never changes what is known about the image with the same ID
         bool Known(Rec r) { return state != null && r.Ok && r.Sop.A != 0 && !r.Dup; }
         // True when the values from the scan already show that no rule changes the image, so it does not have to be marked first
         bool Right(Rec r, List<Rule> l)
         {
-            if (r.Changed || r.M == null) return false; bool ok; if (right.TryGetValue(r.M, out ok)) return ok; string[] v = r.M.V; ok = true;
-            foreach (Rule x in l) { int i = Array.IndexOf(Meta.T, x.Tag); if (i < 0 || x.How == "trim" || x.Apply(v[i] ?? "") != (v[i] ?? "")) { ok = false; break; } } right[r.M] = ok; return ok;
+            if (r.Changed || r.M == null) return false; bool ok; if (right.TryGetValue(r.M, out ok)) return ok; string[] v = r.M.V; bool miss = false; Func<uint, string> at = delegate(uint t) { int k = Array.IndexOf(Meta.T, t); if (k < 0) { miss = true; return ""; } return v[k] ?? ""; }; ok = true;
+            foreach (Rule x in l) { int i = Array.IndexOf(Meta.T, x.Tag); if (i < 0 || x.How == "trim" || x.How == "strip" || x.Apply(v[i] ?? "", at) != (v[i] ?? "") || miss) { ok = false; break; } } right[r.M] = ok; return ok;
         }
         // The rules are values that were typed for these images. They are saved for each image before it is touched, and win over the rules from then on
         public bool Typed;
@@ -296,7 +343,11 @@ namespace Dm
         static bool Lone(State state, Rec r, Values t) { return r.Changed && (t == null || t.Part) && state.ByHand(r); }
         // What was typed for the image, null = nothing is known
         Values Of(Rec r) { if (DropTyped) return null; Values t = state.Typed.Get(r.Sop); if (dry && Typed && !over) { if (t == null) t = new Values(); t.Add(common, sign.Substring(2)); } return t; }
-        List<Rule> All(Rec r, Values t) { List<Rule> l = Rules(r); if (t == null || t.Rules.Count == 0) return l; if (Typed) return t.Rules; l = new List<Rule>(l); l.AddRange(t.Rules); return l; }
+        List<Rule> All(Rec r, Values t)
+        {
+            List<Rule> l = Rules(r); if (t == null || t.Rules.Count == 0) return l; if (Typed) { if (Last == null || Last.Count == 0) return t.Rules; l = new List<Rule>(t.Rules); l.AddRange(Last); return l; }
+            List<Rule> o = l.FindAll(delegate(Rule x) { return x.Set != "anon"; }); o.AddRange(t.Rules); o.AddRange(l.FindAll(delegate(Rule x) { return x.Set == "anon"; })); return o;
+        }
         // Saves the typed values, or that there are none. before: what to go back to when a value does not fit in the image
         readonly Dictionary<Key, string> before = new Dictionary<Key, string>();
         void SaveTyped()
@@ -322,14 +373,17 @@ namespace Dm
             if (state != null && (!dry || ask))
             {
                 foreach (Rec r in files) { if (Stop) break; if (!Known(r) || (ask && r.Changed)) continue; Values t = Of(r); bool more = Typed || (t != null && t.Rules.Count > 0); List<Rule> l = Rules(r); if (more || (l.Count > 0 ? !Right(r, l) : r.Changed && (AllRules || !Keeps) && !Empty(t))) Begin(r); } string no = "Nothing was changed, because the list of corrections cannot be saved. "; if (!state.Safe()) throw new DmException(no + state.Problem);
-                if (!ask) { SaveTyped(); if (!state.Safe()) throw new DmException(no + state.Problem); }
+                if (!ask) { SaveTyped(); if (!state.Safe()) throw new DmException(no + state.Problem); if (Hide != null && AllRules && !over && !Stop) { state.Hide(Hide.Length > 0 ? 2 : 0, Hide); state.Cover(files); } }
             }
-            Each(files, dry ? Speed.Max : Math.Min(Speed.Max, 32), delegate() { return Interlocked.Read(ref Done); }, One, Settle); if (broken.Length > 0) throw new DmException(broken); if (state != null && (!dry || ask) && !state.Safe()) throw new DmException("The list of corrections cannot be saved. " + state.Problem);
+            try { using (saved = dry && !ask && Book == null && !common.Exists(Deep) ? SavedTags.Open(Saved, files) : null) Each(files, dry ? Speed.Max : Math.Min(Speed.Max, 32), delegate() { return Interlocked.Read(ref Done); }, One, Settle); } finally { if (Book != null) Book.End(this); } if (broken.Length > 0) throw new DmException(broken); if (state != null && (!dry || ask) && !state.Safe()) throw new DmException("The list of corrections cannot be saved. " + state.Problem);
         }
         // No rules at all, although the image has a copy: more likely that the list of rules could not be read than that nothing is wanted, so the copy is left as it is
         bool Empty(Values t) { return Keeps && common.Count == 0 && by.Count == 0 && (t == null || t.Rules.Count == 0); }
         // No rule changes the image. drop: nothing is wanted any more, so the original is sent and not the copy
-        void Same(Rec r, bool none, bool drop) { if (dry && !ask) return; if (drop && !ask && Known(r) && r.Changed) state.Unedited(r); if (!none || AllRules || Typed) Finish(r); }
+        // Back: images that no rule changes any more, so the original is sent again and not the copy
+        public long Back; void Same(Rec r, bool none, bool drop) { if (drop && !ask && Known(r) && r.Changed) Interlocked.Increment(ref Back); if (dry && !ask) return; if (drop && !ask && Known(r) && r.Changed) state.Unedited(r); if (!none || AllRules || Typed) Finish(r); }
+        // A test run may use the tags that were saved by the scan. Then the files are not read. Not when images are anonymised: that looks at all of the file
+        public TagAsk Saved; SavedTags saved; static bool Deep(Rule x) { return x.Set == "anon" || x.How == "strip"; }
         // Compares all of an open file with its checksum. A place that the disk cannot read is damage, but a server that is away is not
         static bool Whole(SafeFileHandle h, ulong sum, byte[] buf) { try { return Fs.Hash(h, buf) == sum; } catch (DmException e) { if (e.Code == 23 || e.Code == 27 || e.Code == 1117 || e.Code == 1392 || e.Code == 1393) return false; throw; } }
         static DmException Refuse(string why, bool lone) { return new DmException(why + (lone ? ". It has, or may have, changes by hand that are not among the saved corrections, so it is not made again without them. Find the copy, or start over from the originals" : ". Finish corrections makes it again from the original")); }
@@ -338,16 +392,17 @@ namespace Dm
             bool known = Known(r); if (ask && (!known || r.Changed)) return; Values t = known ? Of(r) : null; List<Rule> l = All(r, t); bool lone = known && Keeps && Lone(state, r, t), fresh = known && !over && !lone && (!r.Changed || AllRules || !Keeps);   // fresh: made from the original with everything that is saved
             if (known && AllRules && Keeps && !dry) foreach (System.Text.RegularExpressions.Match m in hands.Matches(state.WhyNeed(r) ?? "")) if (t == null || !t.Signs.Contains(m.Groups[1].Value)) throw new DmException("A change from the tag editor was stopped before it was saved. Make it once more in the tag editor");
             if (l.Count == 0 && fresh && !dry && r.Changed && Empty(t) && state.WhyNeed(r).Length > 0) throw new DmException("The corrected copy waits to be made again, but there are no saved corrections. Start over from the originals");
-            if (l.Count == 0) { Same(r, true, fresh && !Empty(t)); return; } if (ask && (t == null || t.Rules.Count == 0) && Right(r, l)) return; string p = r.Path, dst = ask ? "" : Win.Join(target, Rel(root, p)), from = p; Head h = w.H; int err; if (over && known && r.Changed) throw new DmException("The image has a changed copy, and that one is sent. Save a copy instead of overwriting");
+            if (l.Count == 0) { Same(r, true, fresh && !Empty(t)); return; } if ((ask || dry && Sums.Count > 0) && (t == null || t.Rules.Count == 0) && Right(r, l)) return; string p = r.Path, dst = ask ? "" : Win.Join(target, Rel(root, p)), from = p; Head h = w.H; int err; if (over && known && r.Changed) throw new DmException("The image has a changed copy, and that one is sent. Save a copy instead of overwriting");
             bool hand = Typed || (t != null && t.Rules.Count > 0) || lone; ulong sum = known && !ask ? state.SumOf(r) : 0; string at = "";   // at: where the registered copy is
             if (known && r.Changed && !ask) { try { at = state.PathOf(r, root); } catch (DmException e) { if (!fresh) throw Refuse(e.Message, lone); } if (!fresh) from = at; } else if (!known && KeepEarlier && !over && !ask && (r.Changed || r.Sop.A == 0) && Win.Exists(dst)) from = dst;
+            if (saved != null && from == p && !l.Exists(Deep) && saved.Load(r, h, l.SelectMany(delegate(Rule x) { return new uint[] { x.Tag, x.From, x.IfTag }; }))) { string no; List<Change> c = Editor.Plan(h, l, out no); if (no.Length > 0) throw new DmException(no); if (c.Count == 0) { Same(r, false, fresh); return; } if (w.Again == 0) Note(r, c); Interlocked.Increment(ref Changed); Interlocked.Add(ref Need, r.Size); return; }
             SafeFileHandle src = null, copy = null; long counted = -1;
             try
             {
                 src = Win.OpenRead(from, out err); if (src.IsInvalid) throw new DmException(Win.Text(err)); Kind kind = h.Load(src); if (kind != Kind.Ok) throw from != p ? known ? Refuse("The corrected copy is damaged", lone) : new DmException("The changed copy is damaged. Start over from the originals: " + h.Why) : new DmException(h.Why);
                 if (from == p && known && !r.Changed && sum != 0 && !dry) { if (!Whole(src, sum, w.Buf)) throw new DmException("The file was damaged after it was overwritten. Put the original back"); }
                 Key sop = Scanner.SopOf(h); if (r.Sop.A != 0 && !sop.Equals(r.Sop)) { if (from != p && sum != 0 && !Whole(src, sum, w.Buf)) throw Refuse("The corrected copy is damaged", lone); throw new DmException(from != p ? "Another image has the same name in " + Win.Parent(from) : "The file has changed since the scan"); }
-                string bad; List<Change> ch = Editor.Plan(h, l, out bad); if (bad.Length > 0) { if (Typed) Undo(r); throw new DmException(bad); } if (ch.Count == 0 && (from == p || dry)) { Same(r, false, fresh); return; }
+                string bad; List<Change> ch = Editor.Plan(h, l, out bad); if (bad.Length == 0 && !ask && l.Exists(delegate(Rule x) { return x.How == "strip"; })) bad = Wash.Tail(src, h); if (bad.Length > 0) { if (Typed) Undo(r); throw new DmException(bad); } if (ch.Count == 0 && (from == p || dry)) { Same(r, false, fresh); return; }
                 byte[] head; try { head = Editor.Build(h, ch); } catch (DmException) { if (Typed) Undo(r); throw; } long len = Win.Size(src), body = Editor.BodyStart(h); bool all = CheckAll || !known || r.Is(Had), same = r.Changed && known && sum != 0 && string.Equals(at, dst, StringComparison.OrdinalIgnoreCase) && hand == state.ByHand(r);   // same: the registered copy is where the new one goes
                 if (from != p && !dry)
                 {
@@ -361,14 +416,15 @@ namespace Dm
                     }
                     copy.Dispose(); copy = null;
                 }
+                if (dry && !ask && w.Again == 0) Note(r, ch);
                 // The copy that is there already. A quick look is enough when nothing says that something is wrong: the sender compares all of it before the PACS may keep it
                 if (fresh && same && !all && !h.Deflated && Quick(src, h, head, body, dst, w)) { Interlocked.Increment(ref Already); Same(r, false, false); return; }
-                Interlocked.Increment(ref Changed); Interlocked.Add(ref Need, len); counted = len; if (w.Again == 0) { if (Sample.Count < 300) foreach (Change c in ch) { c.File = r.Name; Sample.Enqueue(c); } } if (dry) return; bool there1; ulong old;
-                if (over) { sum = Editor.Overwrite(p, src, h, head, body, ch, dst, w, here, there); Edited.Enqueue(r); Info now; if (state != null && r.Sop.A != 0 && Fs.Stat(p, out now) == 0) { string x = known ? Left(state.WhyNeed(r) ?? "") : ""; state.Overwritten(r, now.Size, now.Written, sum); if (x.Length > 0) state.Need(r, x); } }
+                Interlocked.Increment(ref Changed); Interlocked.Add(ref Need, len); counted = len; if (w.Again == 0 && !dry) { if (Sample.Count < 300) foreach (Change c in ch) { c.File = Rel(root, r.Path); Sample.Enqueue(c); } } if (dry) return; bool there1; ulong old;
+                if (over) { sum = Editor.Overwrite(p, src, h, head, body, ch, dst, w, here, there); if (Book != null) Book.Add(r, ch); Edited.Enqueue(r); Info now; if (state != null && r.Sop.A != 0 && Fs.Stat(p, out now) == 0) { string x = known ? Left(state.WhyNeed(r) ?? "") : ""; state.Overwritten(r, now.Size, now.Written, sum); if (x.Length > 0) state.Need(r, x); } }
                 else if (Old(r, src, h, head, body, dst, w, r.Changed && known && string.Equals(at, dst, StringComparison.OrdinalIgnoreCase) ? sum : 0, out there1, out old)) { Interlocked.Increment(ref Already); Uncount(ref counted); if (same && old == sum) Same(r, false, false); else Mark(r, dst, old, hand); }
                 else
                 {
-                    there.Take(len + head.Length); NewFile n = new NewFile(Fs.Tmp(dst, ".dmtmp"), h.Deflated ? 0 : head.Length + len - body); bool keep = false; n.Hash = new Hash64(); n.ByHand = hand;
+                    there.Take(len + head.Length); NewFile n = new NewFile(Fs.Tmp(dst, ".dmtmp"), h.Deflated ? 0 : head.Length + len - body); bool keep = false; n.Hash = new Hash64(); n.ByHand = hand; n.Ch = Book == null ? null : ch;
                     try
                     {
                         Editor.Fill(n, src, h, head, body, ch, w); src.Dispose(); if (h.Deflated && same && n.Hash.Value == sum && Right(dst, sum, w)) { Interlocked.Increment(ref Already); Uncount(ref counted); Same(r, false, false); return; }
@@ -382,6 +438,25 @@ namespace Dm
             catch (Exception) { Uncount(ref counted); throw; }
             finally { if (src != null) src.Dispose(); if (copy != null) copy.Dispose(); }
         }
+        // The patient IDs that a test run found, for rules that look at tags that the scan has not read. Images that keep their ID, or cannot be read, count with the one they have
+        Dictionary<Meta, Dictionary<string, int>> ids; internal void Ask() { ids = new Dictionary<Meta, Dictionary<string, int>>(); }
+        internal Dictionary<Meta, HashSet<string>> NewIds()
+        {
+            Dictionary<Meta, int> left = new Dictionary<Meta, int>(); foreach (Rec r in files) if (r.M != null && ids.ContainsKey(r.M)) { int n; left.TryGetValue(r.M, out n); left[r.M] = n + 1; }
+            Dictionary<Meta, HashSet<string>> o = new Dictionary<Meta, HashSet<string>>(); foreach (KeyValuePair<Meta, Dictionary<string, int>> k in ids) { HashSet<string> s = new HashSet<string>(k.Value.Keys, StringComparer.Ordinal); if (k.Value.Values.Sum() < left[k.Key]) s.Add(k.Key.PatientId); o[k.Key] = s; } return o;
+        }
+        // Counts for every rule, and keeps examples of all of them, each value once
+        void Note(Rec r, List<Change> ch)
+        {
+            if (ids != null && r.M != null) foreach (Change c in ch) if (c.Tag == 0x00100020 && c.By != null && Sums.ContainsKey(c.By)) { string v = c.Gone ? "" : (c.New ?? "").Trim(); lock (ids) { Dictionary<string, int> d; if (!ids.TryGetValue(r.M, out d)) ids[r.M] = d = new Dictionary<string, int>(StringComparer.Ordinal); int n; d.TryGetValue(v, out n); d[v] = n + 1; } }
+            HashSet<RuleSum> did = new HashSet<RuleSum>(); foreach (Change c in ch)
+            {
+                RuleSum s; if (c.By == null || !Sums.TryGetValue(c.By, out s)) s = Hand; if (did.Add(s)) Interlocked.Increment(ref s.Files); if (c.By != null && c.By.Map != null && s.Used.Count < 1000000) s.Used.TryAdd(c.In ?? "", true);
+                if (s.Seen.Count >= s.Most || !s.Seen.TryAdd(c.Tag + "|" + c.Old + "|" + c.New, true)) continue; c.File = Rel(root, r.Path); c.Sum = s; Sample.Enqueue(c);
+            }
+        }
+        // Values that were typed in the tag editor
+        public readonly RuleSum Hand = new RuleSum(null);
         // Changed and Need only count what really is changed
         void Uncount(ref long len) { if (len < 0) return; Interlocked.Decrement(ref Changed); Interlocked.Add(ref Need, -len); len = -1; }
         // The typed value cannot be saved in this image, so it is as if it had never been typed
@@ -395,7 +470,7 @@ namespace Dm
         // Copies count as changed first when they and the list of corrections are on the disk. Many files share one wait for the disk
         void Settle(Tray w)
         {
-            if (w.Held.Count == 0) return; bool[] ok = Fs.FlushAll(w.Held); for (int i = 0; i < w.Held.Count; i++) { Rec r = w.Held[i].Key; w.Held[i].Value.Dispose(); if (ok[i]) Mark(r, Win.Join(target, Rel(root, r.Path)), w.Held[i].Value.Hash.Value, w.Held[i].Value.ByHand); else { Interlocked.Decrement(ref Changed); Fail(r.Path, "The copy could not be written to the disk"); } }
+            if (w.Held.Count == 0) return; bool[] ok = Fs.FlushAll(w.Held); for (int i = 0; i < w.Held.Count; i++) { Rec r = w.Held[i].Key; w.Held[i].Value.Dispose(); if (ok[i]) { Mark(r, Win.Join(target, Rel(root, r.Path)), w.Held[i].Value.Hash.Value, w.Held[i].Value.ByHand); if (Book != null) Book.Add(r, w.Held[i].Value.Ch); } else { Interlocked.Decrement(ref Changed); Fail(r.Path, "The copy could not be written to the disk"); } }
             if (state != null && !state.Safe()) { broken = "Stopped, because the list of corrections cannot be saved. " + state.Problem; Stop = true; for (int i = 0; i < w.Held.Count; i++) { if (!ok[i]) continue; Rec r = w.Held[i].Key; if (Known(r)) state.Need(r, NeedText + sign); Interlocked.Decrement(ref Changed); Fail(r.Path, "The list of corrections cannot be saved"); } } w.Held.Clear(); w.HeldBytes = 0;
         }
         // True when the right copy is there from an earlier run. Another image is never replaced. there: a file has the name now

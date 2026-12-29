@@ -20,16 +20,6 @@ namespace Dm
             List<T> o = new List<T>(max + 1); for (int i = l.Count - 1; i >= 0 && o.Count < max; i--) o.Add(l[i]); foreach (T x in Items) { if (o.Count >= max) break; o.Add(x); } Fill(o);
         }
     }
-    // A clinic name that was found in the files
-    public sealed class NameRow : Row
-    {
-        string clinic = "", how = ""; int files;
-        // What is written in the box. A suggestion is only a grey hint until it is accepted
-        public string Edit { get { return how == "Suggestion" ? "" : clinic; } set { value = (value ?? "").Trim(); if (value.Length == 0 && how == "Suggestion") return; if (value == clinic && how == "Suggestion") { how = "Chosen"; P("How"); C("Clinic"); More(); return; } Clinic = value; More(); } } public string Hint { get { return how == "Suggestion" ? "Suggestion: " + clinic : ""; } } void More() { P("Edit"); P("Hint"); }
-        public string Name { get; set; } public string Shown { get { return Name.Length == 0 ? "(no name in the files)" : Name; } } public int Files { get { return files; } set { if (files != value) { files = value; P("Files"); } } }
-        public string Clinic { get { return clinic; } set { value = (value ?? "").Trim(); if (value == clinic) return; clinic = value; how = value.Length > 0 ? "Chosen" : ""; P("How"); C("Clinic"); } }
-        public string How { get { return how; } } public void Set(string c, string h) { if (c == clinic && h == how) return; clinic = c; how = h; P("Clinic"); P("How"); More(); }
-    }
     public sealed class ClinicRow : Row
     {
         string ae = ""; bool on = true; public string Name { get; set; } int files, sent, err; public string Ae { get { return ae; } set { value = (value ?? "").Trim().ToUpperInvariant(); if (value == ae) return; ae = value; C("Ae"); } } public bool On { get { return on; } set { if (on == value) return; on = value; C("On"); } }
@@ -45,126 +35,26 @@ namespace Dm
     }
     public sealed class RuleRow : Row
     {
-        string tag = "", how = "Set to", find = "", value = ""; public string Tag { get { return tag; } set { tag = value ?? ""; C("Tag"); } } public string How { get { return how; } set { how = value ?? ""; P("CanFind"); P("CanValue"); C("How"); } } public string Find { get { return find; } set { find = value ?? ""; C("Find"); } } public string Value { get { return this.value; } set { this.value = value ?? ""; C("Value"); } }
-        public bool CanFind { get { return how == "Replace text"; } } public bool CanValue { get { return how != "Empty" && how != "Remove extra spaces"; } }
+        string tag = "", how = "Set to", find = "", value = ""; public string Tag { get { return tag; } set { tag = value ?? ""; C("Tag"); } } public string How { get { return how; } set { how = value ?? ""; P("CanFind"); P("CanValue"); P("CanFrom"); C("How"); } } public string Find { get { return find; } set { find = value ?? ""; C("Find"); } } public string Value { get { return this.value; } set { this.value = value ?? ""; C("Value"); } }
+        // on: the rule is used. When...: only in files where a tag has a value. From: the tag to copy
+        bool on = true; string when = "In all files", ifTag = "", ifText = "", from = ""; public bool On { get { return on; } set { on = value; C("On"); } } public string When { get { return when; } set { when = value ?? ""; P("CanIf"); P("CanIfText"); C("When"); } } public string IfTag { get { return ifTag; } set { ifTag = value ?? ""; C("IfTag"); } } public string IfText { get { return ifText; } set { ifText = value ?? ""; C("IfText"); } } public string From { get { return from; } set { from = value ?? ""; C("From"); } }
+        public static readonly string[] Whens = { "In all files", "When a tag contains", "When a tag is", "When a tag starts with", "When a tag does not contain", "When a tag is empty", "When a tag is not empty" };
+        public bool CanIf { get { return when != Whens[0]; } } public bool CanIfText { get { int i = Array.IndexOf(Whens, when); return i > 0 && i < 5; } } public bool CanFrom { get { return how == "Copy from another tag"; } }
+        // The rule for the engine
+        public Rule ToRule(string kind)
+        {
+            uint t = TagOf(Tag); if (t == 0) throw new DmException("Choose a tag, or write its number, for example 0010,0020."); if (Tags.Locked(t, Tags.Vr(t)) && Tags.Vr(t) != "UN") throw new DmException(Tag + " cannot be changed."); if (kind == "replace" && find.Length == 0) throw new DmException("Write the text to replace.");
+            string bad = kind == "set" ? Tags.Check(t, Tags.Vr(t), Value) : ""; if (bad.Length > 0) throw new DmException(Tag + ": " + bad + "."); Rule r = Rule.Make(t, kind, CanFind ? find : "", CanValue ? Value : ""); if (CanFrom) { r.From = TagOf(from); if (r.From == 0 || !Reads(r.From)) throw new DmException("Choose the tag to copy from."); if (r.From == t) throw new DmException("A tag cannot be copied to itself."); }
+            if (CanIf) { r.IfTag = TagOf(ifTag); if (r.IfTag == 0 || !Reads(r.IfTag)) throw new DmException("Choose the tag for the condition."); r.IfHow = Rule.Ifs[Array.IndexOf(Whens, when)]; r.IfText = CanIfText ? ifText.Trim() : ""; if (CanIfText && r.IfText.Length == 0) throw new DmException("Write the text for the condition."); } return r;
+        }
+        static bool Reads(uint t) { string v = Tags.Vr(t); return v != "SQ" && v != "OB" && v != "OW" && v != "UN"; }
+        public bool CanFind { get { return how == "Replace text"; } } public bool CanValue { get { return how != "Empty" && how != "Remove extra spaces" && how != "Copy from another tag"; } }
         public static uint TagOf(string s) { s = (s ?? "").Trim(); if (s.Length >= 9) { uint t = Tags.Parse(s.Substring(0, 9)); if (t != 0) return t; } uint u = Tags.Parse(s); if (u != 0) return u; foreach (uint k in Tags.Known) if (string.Equals(Tags.Name(k), s, StringComparison.OrdinalIgnoreCase)) return k; return 0; }
     }
-    public sealed class Ctx { public string[] Tags { get; set; } public string[] Hows { get; set; } }
+    public sealed class Ctx { public string[] Tags { get; set; } public string[] Hows { get; set; } public string[] Whens { get { return RuleRow.Whens; } } }
     // Finds the files in a folder for the tag editor
     public sealed class TreeJob : Job { readonly string root; public readonly List<Rec> Recs = new List<Rec>(); public TreeJob(string root) { this.root = root; Title = "Listing files"; } protected override void Run() { foreach (string p in Files.Tree(root, delegate() { return Stop; })) Recs.Add(Of(p)); Done = Total = Recs.Count; } public static Rec Of(string p) { Rec r = new Rec(); r.Dir = Win.Parent(p); r.Name = p.Substring(p.LastIndexOf('\\') + 1); return r; } public static List<Rec> Many(IEnumerable<string> p) { return p.Select(delegate(string x) { return Of(x); }).ToList(); } }
     public sealed class Pick : Row { bool on; public uint Tag; public string Text { get; set; } public bool On { get { return on; } set { on = value; C("On"); } } }
-
-    public static class Names
-    {
-        static string Norm(string s) { StringBuilder b = new StringBuilder(); foreach (char c in s.ToLowerInvariant().Normalize(NormalizationForm.FormD)) if (char.IsLetterOrDigit(c)) b.Append(c); return b.ToString(); }
-        const double Near = 0.82; sealed class Main { public string N, V; public ulong Has; }
-        // Only upper and lower case and extra spaces may differ. Everything else, like "Klinik 12" and "Klinik 1.2" or a and a-ring, can be another clinic
-        static string Strict(string s) { StringBuilder b = new StringBuilder(); bool gap = false; foreach (char c in s.Normalize(NormalizationForm.FormC).ToLowerInvariant()) if (char.IsWhiteSpace(c)) gap = b.Length > 0; else { if (gap) b.Append(' '); gap = false; b.Append(c); } return b.ToString(); }
-        // The numbers in a name, in order and without leading zeros: "Klinik 01" gives 1, "Klinik 1.2" gives 1.2. Names with different numbers are different clinics, however alike they are
-        static string Numbers(string s)
-        {
-            StringBuilder b = null; bool on = false, zero = false; foreach (char c in s.Normalize(NormalizationForm.FormKD))
-            {
-                if (!char.IsDigit(c)) { if (zero) b.Append('0'); on = zero = false; continue; } int d = (int)char.GetNumericValue(c); if (!on) { if (b == null) b = new StringBuilder(); else b.Append('.'); on = true; zero = true; }
-                if (d == 0 && zero) continue; zero = false; b.Append((char)('0' + d));
-            }
-            if (zero) b.Append('0'); return b == null ? "" : b.ToString();
-        }
-        // The last word when it is a single letter, like b in "Klinik Nord B", otherwise "". It tells clinics apart in the same way as a number
-        static string Letter(string s)
-        {
-            s = s.Normalize(NormalizationForm.FormKC).ToLowerInvariant(); int i = s.Length - 1; while (i >= 0 && !char.IsLetterOrDigit(s[i])) i--;
-            return i > 0 && char.IsLetter(s[i]) && !char.IsLetterOrDigit(s[i - 1]) ? s.Substring(i, 1) : "";
-        }
-        // Two names can only be the same clinic when this is the same
-        static string Mark(string s) { return Numbers(s) + "/" + Letter(s); }
-        static ulong Has(string s) { ulong m = 0; foreach (char c in s) m |= 1UL << (c < 128 ? c & 63 : (c * 31) & 63); return m; }
-        static int Bits(ulong v) { int n = 0; while (v != 0) { v &= v - 1; n++; } return n; }
-        // How alike two names are, 0 when it is less than Near
-        static double Like(string a, string b, int[] p, int[] q)
-        {
-            int s = Math.Min(a.Length, b.Length), l = Math.Max(a.Length, b.Length); if (s == 0) return 0; if (s >= 7 && string.CompareOrdinal(a, 0, b, 0, s) == 0) return 0.9; int far = (int)((1 - Near) * l + 1e-9); if (l - s > far) return 0; for (int j = 0; j <= b.Length; j++) p[j] = j;
-            for (int i = 1; i <= a.Length; i++)
-            {
-                int from = Math.Max(1, i - far), to = Math.Min(b.Length, i + far), low = int.MaxValue; q[from - 1] = from == 1 ? i : 9999;
-                for (int j = from; j <= to; j++) { int v = Math.Min(Math.Min(q[j - 1], j == i + far ? 9999 : p[j]) + 1, p[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)); q[j] = v; if (v < low) low = v; } if (low > far) return 0; int[] t = p; p = q; q = t;
-            }
-            double r = 1 - (double)p[b.Length] / l; return r >= Near ? r : 0;
-        }
-        // Names that only differ in case and extra spaces are linked. Names that look alike and have the same numbers and the same lone last letter are only suggested.
-        public static void Suggest(IList<NameRow> rows, System.Collections.IDictionary known)
-        {
-            Dictionary<string, List<Main>> main = new Dictionary<string, List<Main>>(StringComparer.Ordinal); Dictionary<string, string> exact = new Dictionary<string, string>(StringComparer.Ordinal); int[] p = new int[1], q = new int[1];
-            Action<string, string> add = delegate(string name, string v) { string n = Norm(name), d = Mark(name), k = n + "\n" + d; if (n.Length == 0 || exact.ContainsKey(k)) return; exact[k] = v; Main m = new Main(); m.N = n; m.V = v; m.Has = Has(n); List<Main> l; if (!main.TryGetValue(d, out l)) main[d] = l = new List<Main>(); l.Add(m); if (p.Length <= n.Length) { p = new int[n.Length + 64]; q = new int[n.Length + 64]; } };
-            Dictionary<string, string> same = new Dictionary<string, string>(StringComparer.Ordinal); Action<string, string> put = delegate(string a, string v) { a = Strict(a); if (a.Length > 0 && !same.ContainsKey(a)) same[a] = v; };
-            foreach (System.Collections.DictionaryEntry e in known) { put((string)e.Key, (string)e.Value); put((string)e.Value, (string)e.Value); add((string)e.Key, (string)e.Value); add((string)e.Value, (string)e.Value); }
-            foreach (NameRow r in rows)
-            {
-                if (r.Name.Length == 0) { if (known.Contains("")) r.Set((string)known[""], "Linked"); continue; } if (known.Contains(r.Name)) { r.Set((string)known[r.Name], "Linked"); continue; } string n = Norm(r.Name), d = Mark(r.Name), best; if (same.TryGetValue(Strict(r.Name), out best)) { r.Set(best, "Linked"); continue; } if (exact.TryGetValue(n + "\n" + d, out best)) { r.Set(best, "Suggestion"); continue; }
-                double top = 0; ulong h = Has(n); List<Main> near; if (main.TryGetValue(d, out near)) foreach (Main m in near) { int l = Math.Max(n.Length, m.N.Length), s = Math.Min(n.Length, m.N.Length), far = (int)((1 - Near) * l + 1e-9); if (l - s > far && s < 7) continue; if (Bits(h ^ m.Has) > 2 * far && s < 7) continue; double v = Like(n, m.N, p, q); if (v > top) { top = v; best = m.V; } }
-                if (top > 0) r.Set(best, "Suggestion"); else { r.Set(r.Name.Trim(), "Linked"); add(r.Name, r.Name.Trim()); put(r.Name, r.Name.Trim()); }
-            }
-        }
-        public static List<NameRow> Of(Catalog c, System.Collections.IDictionary known) { List<NameRow> l = new List<NameRow>(); foreach (KeyValuePair<string, int> k in c.Names()) { NameRow r = new NameRow(); r.Name = k.Key; r.Files = k.Value; l.Add(r); } Suggest(l, known); return l; }
-    }
-
-    // What is sent: the names in the files, their AE titles and how many images it is
-    public sealed class SendList { public Dictionary<string, string> Ae = new Dictionary<string, string>(StringComparer.Ordinal); public List<string> Names = new List<string>(); public string[] Used; public int Missing; public long Images, Sent; }
-
-    // Names, clinics and AE titles. The window only shows it. All methods are called by the window.
-    public sealed class Board
-    {
-        public RowList<NameRow> Names { get; private set; } public RowList<ClinicRow> Clinics { get; private set; } public string Q = ""; public bool Only; public Predicate<object> Pass; public Action NameChanged, ClinicChanged; public int Version;
-        public Dictionary<string, string> Links = new Dictionary<string, string>(StringComparer.Ordinal), Aes = new Dictionary<string, string>(StringComparer.Ordinal); public HashSet<string> Off = new HashSet<string>(StringComparer.Ordinal);
-        Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal); Dictionary<string, ClinicRow> by = new Dictionary<string, ClinicRow>(StringComparer.Ordinal); bool still;
-        public Board()
-        {
-            Names = new RowList<NameRow>(); Clinics = new RowList<ClinicRow>();
-            Pass = delegate(object o) { NameRow r = (NameRow)o; if (Only && (r.How == "Linked" || r.How == "Chosen")) return false; return Q.Length == 0 || r.Shown.IndexOf(Q, StringComparison.OrdinalIgnoreCase) >= 0 || r.Clinic.IndexOf(Q, StringComparison.OrdinalIgnoreCase) >= 0; };
-        }
-        public void Clear() { Names.Fill(new NameRow[0]); Clinics.Fill(new ClinicRow[0]); by.Clear(); map = new Dictionary<string, string>(StringComparer.Ordinal); }
-        // Rows that are already shown stay the same objects, so what is selected stays selected
-        public bool SetNames(IList<NameRow> l)
-        {
-            Dictionary<string, NameRow> old = new Dictionary<string, NameRow>(StringComparer.Ordinal); foreach (NameRow r in Names) old[r.Name] = r; List<NameRow> o = new List<NameRow>(l.Count);
-            foreach (NameRow r in l) { NameRow x; if (old.TryGetValue(r.Name, out x)) { x.Files = r.Files; if (x.How != "Chosen" || x.Clinic != r.Clinic) x.Set(r.Clinic, r.How); o.Add(x); } else { r.Changed = One; o.Add(r); } } Remap(o); return Names.Fill(o);
-        }
-        void One() { if (still) return; Commit(); if (NameChanged != null) NameChanged(); }
-        void Commit() { Version++; foreach (NameRow r in Names) if (r.Clinic.Length > 0 && r.How == "Chosen") Links[r.Name] = r.Clinic; else if (r.Clinic.Length == 0) Links.Remove(r.Name); Remap(Names); }
-        void Remap(IEnumerable<NameRow> l) { Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal); foreach (NameRow r in l) d[r.Name] = r.Clinic.Length > 0 && r.How != "Suggestion" ? r.Clinic : (r.Name.Length > 0 ? r.Name : "(no clinic)"); map = d; }
-        public int Suggestions { get { int n = 0; foreach (NameRow r in Names) if (r.How == "Suggestion") n++; return n; } }
-        public void Accept() { still = true; try { foreach (NameRow r in Names) if (r.How == "Suggestion") r.Set(r.Clinic, "Chosen"); } finally { still = false; } One(); }
-        public void Join(System.Collections.IEnumerable rows, string clinic) { still = true; try { foreach (object o in rows) ((NameRow)o).Set(clinic, "Chosen"); } finally { still = false; } One(); }
-        // The clinic of every name. Suggestions count first when they are accepted. The dictionary is never changed afterwards, so a job may read it
-        public Dictionary<string, string> Map { get { return map; } }
-        public Dictionary<string, string> Changes(bool on, out long files) { Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal); files = 0; if (on) foreach (NameRow r in Names) { string c = map[r.Name]; if (c != r.Name && c != "(no clinic)") { d[r.Name] = c; files += r.Files; } } return d; }
-        public bool SetClinics(Dictionary<string, int[]> p)
-        {
-            Dictionary<string, ClinicRow> now = new Dictionary<string, ClinicRow>(StringComparer.Ordinal); Dictionary<ClinicRow, int[]> sum = new Dictionary<ClinicRow, int[]>(); List<ClinicRow> l = new List<ClinicRow>();
-            foreach (NameRow n in Names)
-            {
-                string c = map[n.Name]; ClinicRow r; if (!now.TryGetValue(c, out r)) { if (!by.TryGetValue(c, out r)) { r = new ClinicRow(); r.Name = c; } r.Changed = null; string a; r.Start(Aes.TryGetValue(c, out a) ? a : "", !Off.Contains(c)); ClinicRow me = r; r.Changed = delegate { Touch(me); }; now[c] = r; sum[r] = new int[3]; l.Add(r); }
-                int[] x, s = sum[r]; if (p.TryGetValue(n.Name, out x)) { s[0] += x[0]; s[1] += x[1]; s[2] += x[2]; }
-            }
-            foreach (KeyValuePair<ClinicRow, int[]> k in sum) { k.Key.Files = k.Value[0]; k.Key.Sent = k.Value[1]; k.Key.Errors = k.Value[2]; } by = now; return Clinics.Fill(l.OrderByDescending(delegate(ClinicRow r) { return r.Files; }).ToList());
-        }
-        void Touch(ClinicRow r) { if (r.Ae.Length > 0) Aes[r.Name] = r.Ae; else Aes.Remove(r.Name); if (r.On) Off.Remove(r.Name); else Off.Add(r.Name); if (ClinicChanged != null) ClinicChanged(); }
-        public void Progress(Dictionary<string, int[]> p) { Dictionary<string, int[]> a = new Dictionary<string, int[]>(StringComparer.Ordinal); foreach (KeyValuePair<string, int[]> k in p) { string c; if (!map.TryGetValue(k.Key, out c)) continue; int[] x; if (!a.TryGetValue(c, out x)) a[c] = x = new int[2]; x[0] += k.Value[1]; x[1] += k.Value[2]; } foreach (ClinicRow r in Clinics) { int[] x; if (a.TryGetValue(r.Name, out x)) { r.Sent = x[0]; r.Errors = x[1]; } } }
-        // images, sent and errors of the clinics that are chosen
-        public long[] Sum(bool all) { long[] s = new long[3]; foreach (ClinicRow r in Clinics) if (all || r.On) { s[0] += r.Files; s[1] += r.Sent; s[2] += r.Errors; } return s; }
-        public SendList ToSend(bool one, string def)
-        {
-            SendList s = new SendList(); SortedSet<string> used = new SortedSet<string>(StringComparer.Ordinal); HashSet<string> none = new HashSet<string>(StringComparer.Ordinal);
-            foreach (KeyValuePair<string, string> k in map) { ClinicRow c; by.TryGetValue(k.Value, out c); string a = one || c == null || c.Ae.Length == 0 ? def : c.Ae; s.Ae[k.Key] = a; if (!one && (c == null || !c.On)) continue; if (a.Length == 0) { none.Add(k.Value); continue; } s.Names.Add(k.Key); if (c != null && c.Files > 0) used.Add(a); }
-            foreach (ClinicRow c in Clinics) if ((one || c.On) && !none.Contains(c.Name)) { s.Images += c.Files; s.Sent += c.Sent; } s.Used = used.ToArray(); s.Missing = none.Count; return s;
-        }
-        // Names in the files of the clinics that are chosen
-        public List<string> Chosen(bool one) { List<string> l = new List<string>(); foreach (KeyValuePair<string, string> k in map) { ClinicRow c; if (one || (by.TryGetValue(k.Value, out c) && c.On)) l.Add(k.Key); } return l; }
-        static string J(string s) { StringBuilder b = new StringBuilder("\""); foreach (char c in s ?? "") if (c == '"' || c == '\\') b.Append('\\').Append(c); else if (c < 32) b.Append("\\u").Append(((int)c).ToString("x4")); else b.Append(c); return b.Append('"').ToString(); }
-        static void Pairs(StringBuilder b, string name, string value, Dictionary<string, string> d) { b.Append("[") ; bool f = true; foreach (KeyValuePair<string, string> k in d) { b.Append(f ? "\r\n    " : ",\r\n    ").Append("{\"" + name + "\": ").Append(J(k.Key)).Append(", \"" + value + "\": ").Append(J(k.Value)).Append('}'); f = false; } b.Append("]"); }
-        // The settings that can be long, as a part of the settings file
-        public string Json() { StringBuilder b = new StringBuilder("\"links\": "); Pairs(b, "n", "c", Links); b.Append(",\r\n    \"aes\": "); Pairs(b, "c", "a", Aes); b.Append(",\r\n    \"off\": [").Append(string.Join(", ", Off.Select(delegate(string x) { return J(x); }))).Append("]"); return b.ToString(); }
-    }
 
     // Writes a small file without making the window wait. Only the last text counts. A power failure leaves the old file.
     public sealed class Saver
@@ -179,13 +69,17 @@ namespace Dm
         }
     }
 
-    public sealed class LogRow { public string T { get; set; } public string L { get; set; } public string X { get; set; } public string Word { get { return L == "error" ? "Error" : (L == "warn" ? "Warning" : "Info"); } } }
+    public sealed class LogRow { public string T { get; set; } public string L { get; set; } public string X { get; set; } public string Word { get { return L == "error" ? "Error" : (L == "warn" ? "Warning" : "Info"); } }
+        // The part of the program that wrote it, from the first words
+        static readonly string[][] steps = { new string[] { "Scan", "Scan", "Reading the clinic", "Opening" }, new string[] { "Send", "Sending", "Send again", "Trial round", "Images that", "The PACS kept" }, new string[] { "Verify", "Compared", "Comparing with", "Report" }, new string[] { "Tags", "Saving copies", "Overwriting", "Test run", "Finishing corr", "Starting over", "Tags" }, new string[] { "PACS", "PACS", "New address", "Another PACS", "Changed after", "AE title" }, new string[] { "Export", "Export", "Reading tags", "Saving the list" }, new string[] { "Clone", "Clon", "Batch", "Fetch" }, new string[] { "Program", "DICOM Migrator", "Closed", "Access", "Settings", "The settings", "Several computers", "Update", "Log" } };
+        public static string[] Steps { get { string[] s = new string[steps.Length + 1]; for (int i = 0; i < steps.Length; i++) s[i] = steps[i][0]; s[steps.Length] = "Files"; return s; } }
+        public string Step { get { foreach (string[] s in steps) for (int i = 1; i < s.Length; i++) if (X.StartsWith(s[i], StringComparison.Ordinal)) return s[0]; return "Files"; } } }
     // The log: the last lines in the window and one file for every month
     public sealed class LogBook
     {
         public RowList<LogRow> Rows { get; private set; } volatile string dir; public string Dir { get { return dir; } set { Directory.CreateDirectory(value); dir = value; } } readonly object gate = new object(); readonly Queue<string> wait = new Queue<string>(); bool busy; const int Most = 2000; public static long PartSize = 20L << 20;
-        public string Q = ""; public bool Only; public Predicate<object> Pass;
-        public LogBook(string dir) { Pass = delegate(object o) { LogRow r = (LogRow)o; return !(Only && r.L == "info") && (Q.Length == 0 || r.X.IndexOf(Q, StringComparison.OrdinalIgnoreCase) >= 0 || r.T.IndexOf(Q, StringComparison.Ordinal) >= 0); }; this.dir = dir; Rows = new RowList<LogRow>(); Directory.CreateDirectory(dir); }
+        public string Q = "", Step = ""; public bool Only; public Predicate<object> Pass;
+        public LogBook(string dir) { Pass = delegate(object o) { LogRow r = (LogRow)o; return !(Only && r.L == "info") && (Step.Length == 0 || r.Step == Step) && (Q.Length == 0 || r.X.IndexOf(Q, StringComparison.OrdinalIgnoreCase) >= 0 || r.T.IndexOf(Q, StringComparison.Ordinal) >= 0); }; this.dir = dir; Rows = new RowList<LogRow>(); Directory.CreateDirectory(dir); }
         LogRow Row(string level, string text) { DateTime t = DateTime.Now; LogRow r = new LogRow(); r.T = t.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture); r.L = level; r.X = text; lock (gate) { if (wait.Count < 20000) wait.Enqueue(r.T + " " + level.PadRight(5) + " " + Environment.UserName + " " + text.Replace("\r\n", "\n").Replace("\n", "\r\n    ") + "\r\n"); if (!busy) { busy = true; ThreadPool.QueueUserWorkItem(Write); } } return r; }
         public void Add(string level, string text) { Rows.Top(new LogRow[] { Row(level, text) }, Most); }
         // Lines from a job. Many at a time, so a flood of errors does not slow down the window
@@ -278,9 +172,9 @@ namespace Dm
     // Opens a saved catalogue without freezing the window
     public sealed class LoadJob : Job
     {
-        readonly string home, target; readonly System.Collections.IDictionary links; public string Work = "", Dicom = "", Own = ""; public Fixes Active; public Catalog Cat; public State St; public List<NameRow> Names = new List<NameRow>(); public Dictionary<string, int[]> Now2;
-        public LoadJob(string home, string target, System.Collections.IDictionary links) { this.home = home; this.target = target; this.links = links; Title = "Opening the list of files"; }
-        protected override void Run() { if (Work.Length > 0) { Own = Places.Find(Work, Dicom); Active = Fixes.Load(Places.Rules(Work, Own)); } Directory.CreateDirectory(home); Cat = Catalog.Load(home); St = new State(home, target); try { if (Cat != null) { St.Apply(Cat); Names = Dm.Names.Of(Cat, links); Now2 = Cat.Progress(); } } catch (Exception) { St.Dispose(); St = null; throw; } }
+        readonly string home, target; readonly Dictionary<string, string> links; public Splits Splits; public string Work = "", Dicom = "", Own = ""; public Fixes Active; public MatchRule Rule = new MatchRule(); public Likeness Eye; public Catalog Cat; public State St; public List<NameRow> Names = new List<NameRow>(); public Dictionary<string, int[]> Now2;
+        public LoadJob(string home, string target, Dictionary<string, string> links) { this.home = home; this.target = target; this.links = links; Title = "Opening the list of files"; }
+        protected override void Run() { if (Work.Length > 0) { Own = Places.Find(Work, Dicom); Active = Fixes.Load(Places.Rules(Work, Own)); } Directory.CreateDirectory(home); SqlHolds took = SqlHolds.Take(home); Cat = Catalog.Load(home); St = new State(home, target); try { if (took != null && Cat != null) Cat = new SettleJob(Cat, St, took.Set).Go(); if (St.Hiding == 0 && Active != null && Active.Kinds.Length > 0) St.Hide(2, Active.Mark); Splits = Splits.Load(home); if (Cat != null) { if (Cat.Clashes > 0 || Cat.Picks.All.Count > 0) { List<Rec> more = Cat.Picks.Missing(Cat); if (more.Count > 0) Cat = Cat.With(null, more, St); else Cat.Count(St, null); } St.Apply(Cat); Splits.Apply(Cat); foreach (KeyValuePair<string, string> k in Splits.Links) links[k.Key] = k.Value; if (Active != null) foreach (string s in Active.Clinic.Values) Rule.Fixed.Add(s); Names = Dm.Names.Of(Cat, links, Rule, out Eye); Now2 = Cat.Progress(); } if (took != null) took.Done(St.Fixes); } catch (Exception) { St.Dispose(); St = null; throw; } }
     }
     // Every archive has its own folder in the work folder, so files with the same name from two archives never meet
     public static class Places
@@ -311,21 +205,39 @@ namespace Dm
         static string D(string s) { return Uri.UnescapeDataString(s); } static string E(string s) { StringBuilder b = new StringBuilder(); s = s ?? ""; for (int i = 0; i < s.Length; ) { int n = Math.Min(10000, s.Length - i); if (n > 1 && char.IsHighSurrogate(s[i + n - 1])) n--; b.Append(Uri.EscapeDataString(s.Substring(i, n))); i += n; } return b.ToString(); }
         public bool Any { get { return Rules.Count > 0 || Clinic.Count > 0; } }
         // The corrections of one more run on top of the earlier ones
-        public static Fixes Add(Fixes old, List<Rule> rules, Dictionary<string, string> clinic, string saved)
+        public static Fixes Add(Fixes old, List<Rule> rules, Dictionary<string, string> clinic, string saved) { return Add(old, rules, clinic, null, saved, null); }
+        // The secret that the codes of anonymised images are made from. Joined: patients with different IDs that the user has said yes to make one of
+        public string Secret = ""; public readonly HashSet<string> Joined = new HashSet<string>(StringComparer.Ordinal);
+        public List<Rule> Last { get { return Rules.FindAll(delegate(Rule r) { return r.Set == "anon"; }); } } public string[] Kinds { get { return Anon.Kinds(Rules); } } public string Mark { get { return Anon.Mark(Rules); } }
+        static bool Uses(List<Rule> l, uint tag) { return l.Exists(delegate(Rule x) { return x.IfTag == tag || x.From == tag; }); }
+        // drop: names of clinics that keep the name they have. anon: how to anonymise, empty = not at all, null = as before
+        public static Fixes Add(Fixes old, List<Rule> rules, Dictionary<string, string> clinic, IEnumerable<string> drop, string saved, string[] anon)
         {
-            Fixes f = new Fixes(); if (old != null) { f.Rules.AddRange(old.Rules); foreach (KeyValuePair<string, string> k in old.Clinic) f.Clinic[k.Key] = k.Value; f.Saved = old.Saved; } if (saved.Length > 0) f.Saved = saved;
-            foreach (Rule r in rules) { Rule n = r; if (n.How == "set" || n.How == "empty") f.Rules.RemoveAll(delegate(Rule x) { return x.Tag == n.Tag; }); else if (n.Map == null) f.Rules.RemoveAll(delegate(Rule x) { return x.Tag == n.Tag && x.How == n.How && x.Find == n.Find && x.Value == n.Value; }); f.Rules.Add(n); }
+            Fixes f = new Fixes(); List<Rule> last = new List<Rule>(); if (old != null) { foreach (Rule r in old.Rules) (r.Set == "anon" ? last : f.Rules).Add(r); foreach (KeyValuePair<string, string> k in old.Clinic) f.Clinic[k.Key] = k.Value; f.Saved = old.Saved; f.Secret = old.Secret; f.Joined.UnionWith(old.Joined); } if (saved.Length > 0) f.Saved = saved;
+            foreach (Rule r in rules)
+            {
+                Rule n = r; string id = n.Id; f.Rules.RemoveAll(delegate(Rule x) { return x.Id == id; }); if (n.Whole && !Uses(f.Rules, n.Tag)) f.Rules.RemoveAll(delegate(Rule x) { return x.Tag == n.Tag; });
+                // A value that is in a newer list for the same tag is taken out of the older one, so a list that swaps two values can be used twice
+                if (n.Map != null) for (int i = f.Rules.Count - 1; i >= 0; i--) { Rule x = f.Rules[i]; if (x.Map == null || x.Tag != n.Tag || x.IfTag != 0 || !x.Map.Keys.Any(delegate(string k) { return n.Map.ContainsKey(k); })) continue; Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal); foreach (KeyValuePair<string, string> k in x.Map) if (!n.Map.ContainsKey(k.Key)) d[k.Key] = k.Value; if (d.Count == 0) f.Rules.RemoveAt(i); else f.Rules[i] = Rule.MakeMap(x.Tag, d); }
+                f.Rules.Add(n);
+            }
+            if (anon != null) { last.Clear(); if (anon.Length > 0) { if (f.Secret.Length == 0) f.Secret = Anon.NewSecret(); last = Anon.Rules(anon, f.Secret); } } f.Rules.AddRange(last); if (drop != null) foreach (string s in drop) f.Clinic.Remove(s);
             if (clinic != null) foreach (KeyValuePair<string, string> k in clinic) f.Clinic[k.Key] = k.Value; return f;
+        }
+        // The corrections of another computer on top of the ones here. How it anonymises replaces how it is done here, with its secret, so the same animal gets the same code. When only this computer anonymises, it goes on doing so
+        public static Fixes Join(Fixes old, Fixes other)
+        {
+            Fixes f = Add(old, other.Rules.FindAll(delegate(Rule r) { return r.Set != "anon"; }), other.Clinic, other.Saved); List<Rule> l = other.Last; if (l.Count > 0) { f.Rules.RemoveAll(delegate(Rule r) { return r.Set == "anon"; }); f.Rules.AddRange(l); } if (other.Secret.Length > 0 && (l.Count > 0 || f.Last.Count == 0)) f.Secret = other.Secret; f.Joined.UnionWith(other.Joined); f.Seen = ""; return f;
         }
         public void Save(string file)
         {
-            StringBuilder b = new StringBuilder("seen\t" + E(Seen) + "\r\nsaved\t" + E(Saved) + "\r\n"); foreach (Rule r in Rules) { b.Append("rule\t" + r.Tag.ToString("x8") + "\t" + r.How + "\t" + E(r.Find) + "\t" + E(r.Value) + "\r\n"); if (r.Map != null) foreach (KeyValuePair<string, string> k in r.Map) b.Append("map\t" + E(k.Key) + "\t" + E(k.Value) + "\r\n"); }
+            StringBuilder b = new StringBuilder("seen\t" + E(Seen) + "\r\nsaved\t" + E(Saved) + "\r\n"); if (Secret.Length > 0) b.Append("secret\t" + Secret + "\r\n"); foreach (string s in Joined) b.Append("joined\t" + E(s) + "\r\n"); foreach (Rule r in Rules) { b.Append("rule\t" + r.Tag.ToString("x8") + "\t" + r.How + "\t" + E(r.Find) + "\t" + E(r.Value) + (r.IfTag != 0 || r.From != 0 || r.Set.Length > 0 ? "\t" + r.From.ToString("x8") + "\t" + r.IfTag.ToString("x8") + "\t" + r.IfHow + "\t" + E(r.IfText) + "\t" + r.Set : "") + "\r\n"); if (r.Map != null) foreach (KeyValuePair<string, string> k in r.Map) b.Append("map\t" + E(k.Key) + "\t" + E(k.Value) + "\r\n"); }
             foreach (KeyValuePair<string, string> k in Clinic) b.Append("clinic\t" + E(k.Key) + "\t" + E(k.Value) + "\r\n"); b.Append("end\r\n"); Saver.Write(file, b.ToString());
         }
         // null when there are none. A file that is damaged is an error: without it wrong values could be sent
         public static Fixes Load(string file)
         {
-            if (!File.Exists(file)) return null; Fixes f = new Fixes(); bool end = false; try { foreach (string s in File.ReadAllLines(file)) { string[] p = s.Split('\t'); if (p[0] == "seen") f.Seen = D(p[1]); else if (p[0] == "saved") f.Saved = D(p[1]); else if (p[0] == "rule") { Rule r = Rule.Make(Convert.ToUInt32(p[1], 16), p[2], D(p[3]), D(p[4])); if (r.How == "map") r.Map = new Dictionary<string, string>(StringComparer.Ordinal); f.Rules.Add(r); } else if (p[0] == "map") f.Rules[f.Rules.Count - 1].Map[D(p[1])] = D(p[2]); else if (p[0] == "clinic") f.Clinic[D(p[1])] = D(p[2]); else if (p[0] == "end") end = true; } } catch (Exception) { end = false; }
+            if (!File.Exists(file)) return null; Fixes f = new Fixes(); bool end = false; try { foreach (string s in File.ReadAllLines(file)) { string[] p = s.Split('\t'); if (p[0] == "seen") f.Seen = D(p[1]); else if (p[0] == "saved") f.Saved = D(p[1]); else if (p[0] == "secret") f.Secret = p[1]; else if (p[0] == "joined") f.Joined.Add(D(p[1])); else if (p[0] == "rule") { Rule r = Rule.Make(Convert.ToUInt32(p[1], 16), p[2], D(p[3]), D(p[4])); if (p.Length > 9) { r.From = Convert.ToUInt32(p[5], 16); r.IfTag = Convert.ToUInt32(p[6], 16); r.IfHow = p[7]; r.IfText = D(p[8]); r.Set = p[9]; } if (r.How == "map") r.Map = new Dictionary<string, string>(StringComparer.Ordinal); f.Rules.Add(r); } else if (p[0] == "map") f.Rules[f.Rules.Count - 1].Map[D(p[1])] = D(p[2]); else if (p[0] == "clinic") f.Clinic[D(p[1])] = D(p[2]); else if (p[0] == "end") end = true; } } catch (Exception) { end = false; }
             if (!end) throw new DmException("The list of corrections is damaged: " + file + ". Without it images could be sent with values that should be corrected. Delete the file and do the corrections under Change tags again"); return f;
         }
     }
@@ -353,10 +265,10 @@ namespace Dm
             // Only files that are new or changed since the scan that was checked. A file that only has another place now has been checked too
             List<Rec> l = EditJob.NewSince(all ? null : old, now.Files).FindAll(delegate(Rec r) { return r.Ok && !r.Dup && !r.Changed; });
             if (!all) { HashSet<Key> look = new HashSet<Key>(); foreach (Rec r in l) look.Add(r.Sop); Dictionary<Key, long> when = new Dictionary<Key, long>(); foreach (Rec r in old.Files) if (r.Ok && !r.Dup && look.Contains(r.Sop)) when[r.Sop] = r.Time ^ r.Size; l.RemoveAll(delegate(Rec r) { long t; return when.TryGetValue(r.Sop, out t) && (Known || t == (r.Time ^ r.Size)); }); }
-            HashSet<Rec> before = new HashSet<Rec>(); foreach (Rec r in l) if (r.Need) before.Add(r); Total = l.Count; if (l.Count > 0 && !Stop) Inner.Run(this, EditJob.FindNeed(l, f.Rules, f.Clinic, now.Root, st)); if (Stop) return;
+            HashSet<Rec> before = new HashSet<Rec>(); foreach (Rec r in l) if (st.Reason(r).Length > 0) before.Add(r); Total = l.Count; if (l.Count > 0 && !Stop) Inner.Run(this, EditJob.FindNeed(l, f.Rules, f.Clinic, now.Root, st)); if (Stop) return;
             // Files that were overwritten have their corrections already
-            if (f.Saved.Length > 0) { List<Rec> d = l.FindAll(delegate(Rec r) { return r.Need && !before.Contains(r); }); int next = -1; All(Math.Min(32, Speed.Max), delegate(int i) { while (Hold()) { int k = Interlocked.Increment(ref next); if (k >= d.Count) return; bool ok = false; try { ok = Done2(d[k]); } catch (Exception) { } if (ok) st.NeedDone(d[k]); } }); }
-            foreach (Rec r in l) if (r.Need && !before.Contains(r)) Found++;
+            if (f.Saved.Length > 0) { List<Rec> d = l.FindAll(delegate(Rec r) { return st.Reason(r).Length > 0 && !before.Contains(r); }); int next = -1; All(Math.Min(32, Speed.Max), delegate(int i) { while (Hold()) { int k = Interlocked.Increment(ref next); if (k >= d.Count) return; bool ok = false; try { ok = Done2(d[k]); } catch (Exception) { } if (ok) st.NeedDone(d[k]); } }); }
+            foreach (Rec r in l) if (!before.Contains(r) && st.Reason(r).Length > 0) Found++;
             st.Flush(); if (Stop) return; f.Seen = Stamp(now); f.Save(file);
         }
     }
@@ -364,9 +276,13 @@ namespace Dm
     public sealed class AgainJob : Job { readonly State st; readonly Rec[] l; public AgainJob(State st, Rec[] l) { this.st = st; this.l = l; Title = "Marking images to send again"; } protected override void Run() { foreach (Rec r in l) if (r.Sent) { st.Unsent(r); Done++; } st.Flush(); } }
     public sealed class ApplyJob : Job { readonly State st; readonly Catalog c; public ApplyJob(State st, Catalog c) { this.st = st; this.c = c; Title = "Reading the status"; } protected override void Run() { st.Apply(c); } }
     // Why images still wait, and those that can only start over: their copy was changed by hand and the values were never saved
-    public sealed class LeftJob : Job { readonly Catalog c; readonly State st; public List<Rec> Lost = new List<Rec>(); public readonly List<KeyValuePair<string, long>> Reasons = new List<KeyValuePair<string, long>>(); public LeftJob(Catalog c, State st) { this.c = c; this.st = st; Title = "Looking at what is left"; } protected override void Run() { List<Rec> l = c.Files.Where(delegate(Rec r) { return r.Ok && !r.Dup && r.Need; }).ToList(); Lost = EditJob.Unsaved(st, l); Dictionary<string, long> d = new Dictionary<string, long>(StringComparer.Ordinal); foreach (Rec r in l) { string w = Many.Reason(EditJob.Plain(st.WhyNeed(r))); int i = w.IndexOf(":\\", StringComparison.Ordinal); if (i > 1) { i = w.LastIndexOf(':', i - 1); if (i > 0) w = w.Substring(0, i); } if (d.Count >= 200 && !d.ContainsKey(w)) w = "Other reasons"; long n; d.TryGetValue(w, out n); d[w] = n + 1; } Reasons.AddRange(d.OrderByDescending(delegate(KeyValuePair<string, long> k) { return k.Value; })); } }
-    // Clears the mark, because the user wants to send the images as they are
-    public sealed class AsTheyAre : Job { readonly Catalog c; readonly State st; public AsTheyAre(Catalog c, State st) { this.c = c; this.st = st; Title = "Allowing images as they are"; } protected override void Run() { foreach (Rec r in c.Files) if (r.Ok && !r.Dup && !string.IsNullOrEmpty(st.WhyNeed(r))) { st.NeedDone(r); Done++; } st.Flush(); } }
+    // Plain: how many only wait for a correction, so they can be sent as they are when the user says so
+    public sealed class LeftJob : Job { readonly Catalog c; readonly State st; public long Plain; public List<Rec> Lost = new List<Rec>(); public readonly List<KeyValuePair<string, long>> Reasons = new List<KeyValuePair<string, long>>(); public LeftJob(Catalog c, State st) { this.c = c; this.st = st; Title = "Looking at what is left"; } protected override void Run() { List<Rec> l = c.Files.Where(delegate(Rec r) { return r.Ok && !r.Dup && r.Need; }).ToList(); Lost = EditJob.Unsaved(st, l); Dictionary<string, long> d = new Dictionary<string, long>(StringComparer.Ordinal); foreach (Rec r in l) { string w = EditJob.Plain(st.WhyNeed(r)); if (w == EditJob.NeedText) Plain++; w = Many.Reason(w); int i = w.IndexOf(":\\", StringComparison.Ordinal); if (i > 1) { i = w.LastIndexOf(':', i - 1); if (i > 0) w = w.Substring(0, i); } if (d.Count >= 200 && !d.ContainsKey(w)) w = "Other reasons"; long n; d.TryGetValue(w, out n); d[w] = n + 1; } Reasons.AddRange(d.OrderByDescending(delegate(KeyValuePair<string, long> k) { return k.Value; })); } }
+    // Clears the mark of images that only wait for a correction, because the user wants to send them as they are. Those that wait for something else are kept back:
+    // another image was chosen for the ID, the copy is missing or damaged, or it is not anonymised. Kept: how many
+    public sealed class AsTheyAre : Job { readonly Catalog c; readonly State st; public long Kept; public AsTheyAre(Catalog c, State st) { this.c = c; this.st = st; Title = "Allowing images as they are"; } protected override void Run() { foreach (Rec r in c.Files) { if (Stop) break; if (!r.Ok || r.Dup) continue; string w = st.Reason(r); if (w.Length == 0) continue; string p = EditJob.Plain(w); if (p == EditJob.NeedText) { st.NeedDone(r); Done++; continue; } Kept++; if (p == State.PickText && w != p) st.Need(r, p); } st.Flush(); } }
+    // Shows in the lists which images wait because anonymising is on, or no longer wait. The sender does not depend on it
+    public sealed class HideJob : Job { readonly Catalog c; readonly State st; public HideJob(Catalog c, State st) { this.c = c; this.st = st; Title = "Checking what may be sent"; } protected override void Run() { if (c != null) st.Cover(c.Files); } }
     // Files with the same image ID. Only files that are the same, byte for byte, are duplicates that may be moved away
     public sealed class SameJob : Job
     {
@@ -388,19 +304,24 @@ namespace Dm
         }
     }
     // The clinic names after a new scan
-    public sealed class NameJob : Job { readonly Catalog c; readonly System.Collections.IDictionary links; public List<NameRow> Names; public Dictionary<string, int[]> Now2; public NameJob(Catalog c, System.Collections.IDictionary links) { this.c = c; this.links = links; Title = "Reading the clinic names"; } protected override void Run() { Names = Dm.Names.Of(c, links); Now2 = c.Progress(); } }
+    public sealed class NameJob : Job { readonly Catalog c; readonly System.Collections.IDictionary links; public List<NameRow> Names; public Dictionary<string, int[]> Now2; public MatchRule Rule = new MatchRule(); public Likeness Eye; public Splits Splits; public NameJob(Catalog c, System.Collections.IDictionary links) { this.c = c; this.links = links; Title = "Reading the clinic names"; } protected override void Run() { if (Splits != null && Splits.Any) { Splits.Read(c, this); if (Splits.Changed) Splits.Save(); Splits.Apply(c); } Names = Dm.Names.Of(c, links, Rule, out Eye); Now2 = c.Progress(); } }
 
     // Finds the files for a job before it starts. The window then runs Next.
     public sealed class Prep : Job
     {
-        readonly Func<Job> make; public Job Next; Prep(string title, Func<Job> f) { make = f; Title = title; Now = "Finding the files"; } protected override void Run() { Job j = make(); if (!Stop) Next = j; }
+        // Books: the folder for a file with the old and the new values, "" = none. HideOld: without the old ones, because the images are anonymised
+        public string Books = ""; public bool HideOld; readonly Func<Job> make;
+        // Hide: set when all copies are saved again. "" = without anonymising, otherwise Fixes.Mark. null = nothing is said about it
+        public string Hide; public Job Next; public TagAsk Saved; Prep(string title, Func<Job> f) { make = f; Title = title; Now = "Finding the files"; } protected override void Run() { Job j = make(); EditJob e = j as EditJob; if (e != null && Books.Length > 0) e.Book = new ChangeBook(ChangeBook.NameIn(Books), e.Root, HideOld); if (e != null) { e.Hide = Hide; e.Saved = Saved; } ExportJob x = j as ExportJob; if (x != null) x.Saved = Saved; if (!Stop) Next = j; }
         // may: the access was Full access when the user pressed the button. all: the rules are all corrections that are saved. Then every copy is made from its original, with the values from the tag editor on top
         public static Prep Edit(Catalog c, List<Rule> rules, Dictionary<string, string> clinic, string root, string target, bool over, bool dry, State st, bool may, bool all) { return new Prep(dry ? "Test run" : (over ? "Overwriting files" : "Saving copies"), delegate() { EditJob j = new EditJob(c.Where(""), rules, clinic, root, target, over, dry, st); j.MayOverwrite = over && may; j.AllRules = all; return j; }); }
+
         // Only the images that still need a correction, also those with a damaged or missing copy
         public static Prep Finish(Catalog c, State st, Fixes f, string root, string target) { return new Prep("Finishing corrections", delegate() { EditJob j = new EditJob(c.Files.Where(delegate(Rec r) { return r.Ok && !r.Dup && r.Need; }).ToList(), f.Rules, f.Clinic, root, target, false, false, st); j.AllRules = true; return j; }); }
         // Only these images, from their originals. What was changed in their copies and never saved is lost, so the user has chosen this
         public static Prep Over(List<Rec> l, State st, Fixes f, string root, string target) { return new Prep("Starting over from the originals", delegate() { EditJob j = new EditJob(l, f.Rules, f.Clinic, root, target, false, false, st); j.AllRules = true; j.KeepEarlier = false; return j; }); }
-        public static Prep Sort(Catalog c, string[] levels, string target, bool move, Dictionary<string, string> clinic, bool may) { return new Prep(move ? "Moving files" : "Copying files", delegate() { List<Rec> l = new List<Rec>(c.Where("")); l.AddRange(c.Where("clash")); SortJob j = new SortJob(l, levels, target, move, clinic); j.MayOverwrite = move && may; return j; }); }
+        // st: corrected copies are used instead of their originals. root: the DICOM folder
+        public static Prep Sort(Catalog c, SortPlan plan, string target, bool move, State st, string root, bool may, bool dry) { return new Prep(dry ? "Test run" : (move ? "Moving files" : "Copying files"), delegate() { List<Rec> l = new List<Rec>(c.Where("")); l.AddRange(c.Where("clash")); SortJob j = new SortJob(l, plan, target, move); j.St = move ? null : st; j.Root = root; j.Dry = dry; j.MayOverwrite = may; return j; }); }
         public static Prep Export(Catalog c, string source, uint[] tags, string file, string fmt, string per) { return new Prep("Reading tags", delegate() { return new ExportJob(source, c.Where(""), tags, file, fmt, per); }); }
     }
     // A line in a list of files. Made when the window shows it, so millions of files cost nothing
@@ -447,11 +368,12 @@ namespace Dm
     // Files that were chosen in the tag editor and are in the scanned list get what is known about them, so Send can use the copies
     public sealed class MatchJob : Job
     {
-        readonly Catalog c; readonly List<Rec> l; public List<Rec> Recs; public int Known; public object Tag; public MatchJob(Catalog c, List<Rec> l) { this.c = c; this.l = l; Title = "Finding the files"; }
+        readonly Catalog c; readonly List<Rec> l; public List<Rec> Recs; public int Known; public object Tag; readonly State st; public MatchJob(Catalog c, List<Rec> l, State st) { this.c = c; this.l = l; this.st = st; Title = "Finding the files"; }   // an original that is repaired gives the repaired file, because that is the one that Send uses
         protected override void Run()
         {
             Dictionary<string, Dictionary<string, int>> d = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase); for (int i = 0; i < l.Count; i++) { string k = l[i].Dir; Dictionary<string, int> x; if (!d.TryGetValue(k, out x)) d[k] = x = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase); x[l[i].Name] = i; }
-            List<Rec> o = new List<Rec>(l); string last = null; Dictionary<string, int> now = null; foreach (Rec r in c.Files) { if (Stop) return; string k = r.Dir; if (!object.ReferenceEquals(k, last)) { last = k; d.TryGetValue(k, out now); } int i; if (now != null && now.TryGetValue(r.Name, out i) && r.Ok && !r.Dup) { o[i] = r; Known++; } } Recs = o;
+            List<Rec> o = new List<Rec>(l); Dictionary<string, List<int>> to = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase); string last = null; Dictionary<string, int> now = null; foreach (Rec r in c.Files) { if (Stop) return; string k = r.Dir; if (!object.ReferenceEquals(k, last)) { last = k; d.TryGetValue(k, out now); } int i; if (now == null || !now.TryGetValue(r.Name, out i)) continue; if (r.Ok && !r.Dup) { o[i] = r; Known++; } else if (r.Kind == Kind.Repaired && st != null) { string[] s = st.Fixes.Story(r.Path); if (s != null) { List<int> x; if (!to.TryGetValue(s[1], out x)) to[s[1]] = x = new List<int>(); x.Add(i); } } }
+            if (to.Count > 0) foreach (Rec r in c.Files) { if (Stop) return; List<int> x; if (r.Mend && to.TryGetValue(r.Path, out x)) foreach (int i in x) { o[i] = r; if (r.Ok) Known++; } } Recs = o;
         }
     }
     // Saves the changes of the tag editor. Images in the scanned list: the copy is what Send uses, and it starts from the copy that is there already.
@@ -459,11 +381,11 @@ namespace Dm
     {
         readonly List<Rec> files; readonly List<Rule> rules; readonly string dicom, root, target, others; readonly State st; public long Changed, Used, Before; public TagSave(List<Rec> files, List<Rule> rules, string dicom, string root, string target, string others, State st) { this.files = files; this.rules = rules; this.dicom = dicom; this.root = root; this.target = target; this.others = others; this.st = st; Title = "Saving copies"; Total = files.Count; }
         // over: overwrite the files. may: the access was Full access when the user pressed the button
-        readonly bool over, may; public readonly List<Rec> Edited = new List<Rec>();
+        public string Books = ""; public bool HideOld; readonly bool over, may; public List<Rule> Last; public readonly List<Rec> Edited = new List<Rec>();   // Last: how the images are anonymised, done again after what was typed
         public TagSave(List<Rec> files, List<Rule> rules, string dicom, string root, string target, string others, State st, bool over, bool may) : this(files, rules, dicom, root, target, others, st) { this.over = over; this.may = may; Title = over ? "Overwriting files" : "Saving copies"; }
         void One(List<Rec> l, string from, string to, State s)
         {
-            if (l.Count == 0 || Stop) return; EditJob j = new EditJob(l, rules, null, from, to, over, false, s); j.MayOverwrite = over && may; j.Typed = s != null; try { Inner.Run(this, j); } finally { Changed += j.Changed; Rec r; while (j.Edited.TryDequeue(out r)) Edited.Add(r); }
+            if (l.Count == 0 || Stop) return; EditJob j = new EditJob(l, rules, null, from, to, over, false, s); j.MayOverwrite = over && may; j.Typed = s != null; j.Last = Last; if (Books.Length > 0) j.Book = new ChangeBook(ChangeBook.NameIn(Books), from, HideOld); try { Inner.Run(this, j); } finally { Changed += j.Changed; Rec r; while (j.Edited.TryDequeue(out r)) Edited.Add(r); }
         }
         protected override void Run()
         {
@@ -498,7 +420,16 @@ namespace Dm
         }
     }
     // The tags of some files, for the tag editor. At most 200 files are read
-    public sealed class TagsJob : Job { readonly IList<Rec> l; public List<TagRow> Rows; public string Bad = ""; readonly State st; readonly string root; public TagsJob(IList<Rec> l, State st, string root) { this.st = st; this.root = root; this.l = l; Title = "Reading tags"; } protected override void Run() { List<string> p = new List<string>(); int step = Math.Max(1, (l.Count + 199) / 200); for (int i = 0; i < l.Count; i += step) p.Add(st != null && l[i].M != null ? st.PathOf(l[i], root) : l[i].Path); Rows = TagRow.Read(p, out Bad); } }
+    public sealed class TagsJob : Job { readonly IList<Rec> l; public List<TagRow> Rows; public string Bad = ""; readonly State st; readonly string root; public TagsJob(IList<Rec> l, State st, string root) { this.st = st; this.root = root; this.l = l; Title = "Reading tags"; } protected override void Run() { List<string> p = new List<string>(); int step = Math.Max(1, (l.Count + 199) / 200); for (int i = 0; i < l.Count; i += step) p.Add(st != null && l[i].M != null ? st.PathOf(l[i], root) : l[i].Path); Rows = TagRow.Read(p, out Bad); if (Rows.Count == 0 && Bad.Length > 0 && Saved != null) Old(step); }
+        // The files cannot be reached. The tags that were saved when they were scanned can still be looked at, but not changed
+        public TagAsk Saved; public bool FromDb;
+        void Old(int step)
+        {
+            List<Rec> f = new List<Rec>(); for (int i = 0; i < l.Count; i += step) f.Add(l[i]); using (SavedTags s = SavedTags.Open(Saved, f))
+            {
+                if (s == null) return; Head h = new Head(); string e; Dictionary<uint, long> cut = new Dictionary<uint, long>(); List<TagRow> r = TagRow.Read(f.Count, delegate(int i) { return s.Load(f[i], h, new uint[0]) ? h : null; }, out e); if (r.Count == 0) return; foreach (TagRow x in r) x.Locked = true; Rows = r; FromDb = true;
+            }
+        } }
     // Removes empty folders and nothing else
     public sealed class TidyJob : Job
     {
@@ -510,7 +441,7 @@ namespace Dm
     public sealed class ListJob : Job
     {
         readonly Catalog c; readonly State st; readonly string what, file, fmt; readonly Dictionary<string, string> clinic; public ListJob(Catalog c, State st, string what, string file, string fmt, Dictionary<string, string> clinic) { this.c = c; this.st = st; this.what = what; this.file = file; this.fmt = fmt; this.clinic = clinic; Title = "Saving the list"; }
-        string Cl(Meta m) { string s; return clinic.TryGetValue(m.Institution, out s) ? s : m.Institution; }
+        string Cl(Meta m) { string s; return clinic.TryGetValue(m.Place, out s) ? s : m.Institution; }
         protected override void Run()
         {
             if (what == "studies") using (Table t = new Table(file, fmt, new string[] { "Clinic", "Patient ID", "Patient", "Study date", "Modality", "Description", "Images", "Sent", "Errors", "Study UID" }))
@@ -518,8 +449,8 @@ namespace Dm
                 Dictionary<string, int[]> n = new Dictionary<string, int[]>(); Dictionary<string, Meta> m = new Dictionary<string, Meta>(); foreach (Rec r in c.Files) if (r.Ok && !r.Dup) { int[] x; if (!n.TryGetValue(r.M.Study, out x)) { n[r.M.Study] = x = new int[3]; m[r.M.Study] = r.M; } x[0]++; if (r.Sent) x[1]++; if (r.Error) x[2]++; }
                 foreach (KeyValuePair<string, int[]> k in n) { Meta a = m[k.Key]; t.Row(Cl(a), a.PatientId, a.Patient, a.Date, a.Modality, a.Description, k.Value[0].ToString(), k.Value[1].ToString(), k.Value[2].ToString(), k.Key); Done++; } t.Finish();
             }
-            else if (what == "names") using (Table t = new Table(file, fmt, new string[] { "Name in files", "Files", "Clinic" })) { foreach (KeyValuePair<string, int> k in c.Names()) { string s; t.Row(k.Key, k.Value.ToString(), clinic.TryGetValue(k.Key, out s) ? s : ""); Done++; } t.Finish(); }
-            else using (Table t = new Table(file, fmt, new string[] { "File", "Problem", "Detail" })) { foreach (Rec r in c.Files) if (r.Kind != Kind.Ok || r.Error || r.Dup || r.NoMeta) { t.Row(r.Path, r.Error ? "Not sent" : (r.Dup ? "Duplicate" : r.What), r.Error ? st.WhyBad(r) : (r.Why ?? "")); Done++; } t.Finish(); }
+            else if (what == "names") using (Table t = new Table(file, fmt, new string[] { "Name in files", "Files", "Clinic" })) { foreach (KeyValuePair<string, int> k in c.Names()) { string s; t.Row(Splits.Text(k.Key), k.Value.ToString(), clinic.TryGetValue(k.Key, out s) ? s : ""); Done++; } t.Finish(); }
+            else using (Table t = new Table(file, fmt, new string[] { "File", "Problem", "Detail" })) { foreach (Rec r in c.Files) if (r.Kind != Kind.Repaired && (r.Kind != Kind.Ok || r.Error || r.Dup || r.NoMeta)) { t.Row(r.Path, r.Error ? "Not sent" : (r.Dup ? "Duplicate" : r.What), r.Error ? st.WhyBad(r) : (r.Why ?? "")); Done++; } t.Finish(); }
         }
     }
 
@@ -528,11 +459,12 @@ namespace Dm
     {
         readonly string root, data; readonly bool failed; readonly Target t; readonly string[] aes; readonly Catalog cat; readonly ICollection<string> names; readonly Dictionary<string, string> ae, rename; List<string> pairs; public long Uncorrected; public string Who = ""; public readonly List<Check> Checks = new List<Check>(); public readonly List<string> NodeState = new List<string>(); public long Left, LeftBytes;
         // data: where the status is saved. names: the clinic names whose images will be sent, null when only the connection is tested
-        public long Held; public State St; public PreCheck(string root, string data, Target t, string[] aes, Catalog cat, ICollection<string> names, bool onlyFailed, Dictionary<string, string> ae, Dictionary<string, string> rename) { failed = onlyFailed; this.ae = ae; this.rename = rename; this.root = root; this.data = data; this.t = t; this.aes = aes; this.cat = cat; this.names = names; Title = "Checking"; }
+        public long Held; public State St; public string Study;   // Study: only this one
+        public PreCheck(string root, string data, Target t, string[] aes, Catalog cat, ICollection<string> names, bool onlyFailed, Dictionary<string, string> ae, Dictionary<string, string> rename) { failed = onlyFailed; this.ae = ae; this.rename = rename; this.root = root; this.data = data; this.t = t; this.aes = aes; this.cat = cat; this.names = names; Title = "Checking"; }
         void Add(string a, string b, string l) { lock (Checks) Checks.Add(new Check(a, b, l)); }
         protected override void Run()
         {
-            Dictionary<string, long> per = new Dictionary<string, long>(StringComparer.Ordinal); int broken = cat == null ? 0 : cat.Broken; if (cat != null) pairs = cat.Pairs(); if (cat != null && names != null) foreach (Rec r in cat.For(names)) if (r.Ok && !r.Dup && !r.Sent && (!failed || r.Error)) { if (St != null && St.NeedCount > 0 && !string.IsNullOrEmpty(St.WhyNeed(r))) { Held++; continue; } Left++; LeftBytes += r.Size; string a; string name = r.M == null ? "" : r.M.Institution ?? ""; if (ae != null) { if (!ae.TryGetValue(name, out a)) a = "?"; long k; per.TryGetValue(a, out k); per[a] = k + 1; } if (rename != null && !r.Changed && rename.ContainsKey(name)) Uncorrected++; }
+            Dictionary<string, long> per = new Dictionary<string, long>(StringComparer.Ordinal); int broken = cat == null ? 0 : cat.Broken; if (cat != null) pairs = cat.Pairs(); if (cat != null && names != null) foreach (Rec r in cat.For(names)) if (r.Ok && !r.Dup && !r.Sent && (!failed || r.Error) && (Study == null || Home.InStudy(r, Study))) { if (St != null && St.NeedCount > 0 && !string.IsNullOrEmpty(St.WhyNeed(r))) { Held++; continue; } Left++; LeftBytes += r.Size; string a; string name = r.M == null ? "" : r.M.Place; if (ae != null) { if (!ae.TryGetValue(name, out a)) a = "?"; long k; per.TryGetValue(a, out k); per[a] = k + 1; } if (rename != null && !r.Changed && rename.ContainsKey(name)) Uncorrected++; }
             if (per.Count > 0) { List<string> w = per.OrderByDescending(delegate(KeyValuePair<string, long> k) { return k.Value; }).Take(4).Select(delegate(KeyValuePair<string, long> k) { return k.Key + " gets " + k.Value.ToString("N0", CultureInfo.InvariantCulture) + (k.Value == 1 ? " image" : " images"); }).ToList(); if (per.Count > 4) w.Add((per.Count - 4) + " more AE titles get the rest"); Who = string.Join(", ", w) + "."; }
             string e = root.Length == 0 ? "" : Win.Access(root, false); if (root.Length > 0) Add("DICOM folder", e.Length == 0 ? "Can be read" : e + ". Check that the disk or share is connected", e.Length == 0 ? "ok" : "bad");
             long f = Win.Free(data); double need = Left * 100.0 + 5e8; Add("Disk space", f < 0 ? "Could not be read" : (f < need ? "Only " + (f / 1000000) + " MB free on the disk with " + data + ". What has been sent is saved there" : (f / 1000000000).ToString("N0", CultureInfo.InvariantCulture) + " GB free. Sending needs almost nothing"), f >= 0 && f < need ? "bad" : "ok");
@@ -548,8 +480,10 @@ namespace Dm
     // Work on long lists. PowerShell is far too slow for millions of rows
     public static class Many
     {
+        // Full paths for the clipboard, at most 100,000
+        public static string Paths(IEnumerable<Rec> l) { StringBuilder b = new StringBuilder(); int n = 0; foreach (Rec r in l) { if (n++ == 100000) break; if (b.Length > 0) b.Append("\r\n"); b.Append(r.Path); } return b.ToString(); }
         public static List<StudyRow> Diff(IEnumerable<StudyRow> rows) { List<StudyRow> o = new List<StudyRow>(); foreach (StudyRow r in rows) if (r.Status != "Complete") o.Add(r); return o; }
-        public static List<StudyRow> Missing(IEnumerable<StudyRow> rows) { List<StudyRow> o = new List<StudyRow>(); foreach (StudyRow r in rows) if (r.Status != "Complete" && r.Status != VerifyJob.NotCompared && !r.Status.StartsWith("Error")) o.Add(r); return o; }
+        public static List<StudyRow> Missing(IEnumerable<StudyRow> rows) { List<StudyRow> o = new List<StudyRow>(); foreach (StudyRow r in rows) if (r.Status != "Complete" && r.Status != VerifyJob.NotCompared && r.Status != VerifyJob.OtherValues && !r.Status.StartsWith("Error")) o.Add(r); return o; }
         // The images to send again: only those that the PACS does not have when it has told which, otherwise the whole study. None when the images were not compared, because then nothing says that one is missing
         public static IEnumerable<Rec> Lost(StudyRow r) { if (r.Status == VerifyJob.NotCompared) return new Rec[0]; return r.Gone != null ? (IEnumerable<Rec>)r.Gone : r.Files; }
         public static long Images(IEnumerable<StudyRow> rows) { long n = 0; foreach (StudyRow r in rows) n += r.Gone != null ? r.Gone.Count : r.Here; return n; }

@@ -260,7 +260,7 @@ namespace Dm
         public bool Join(int ms) { System.Diagnostics.Stopwatch w = System.Diagnostics.Stopwatch.StartNew(); while (Running && w.ElapsedMilliseconds < ms) Thread.Sleep(5); return !Running; }
         protected abstract void Run();
         protected bool Hold() { while ((Paused || Wait.Length > 0) && !Stop) Thread.Sleep(40); return !Stop; }
-        protected static void All(int n, Action<int> work)
+        protected internal static void All(int n, Action<int> work)
         {
             Thread[] t = new Thread[n]; Exception bad = null;
             for (int i = 0; i < n; i++) { int k = i; t[i] = new Thread(delegate() { try { work(k); } catch (Exception e) { bad = e; } }, 512 * 1024); t[i].IsBackground = true; t[i].Start(); }

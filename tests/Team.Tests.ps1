@@ -27,7 +27,8 @@ function Wait-Send($sec = 300) { Until $sec 'the end' { -not $run.job.Running };
 # Everything arrived, the status is exactly what the PACS has, and nothing is left in the folder
 function Check-All($name, $folder, $want = $count, $failed = 0) {
     $j = $run.job; Is "$name`: no error" $j.Error ''; Is "$name`: counted" "$($j.Done) $($j.Total) $($j.Failed)" "$($want + $failed) $($want + $failed) $failed"; Is "$name`: status = PACS" ([Dm.TestPacs]::Compare($run.cat.Files, $pacs)) ''; Is "$name`: arrived" $pacs.Images.Count $want
-    if ($folder) { Is "$name`: batches are cleaned" @(Get-ChildItem $folder -Recurse -File | Where-Object { $_.Name -match '^[br]-' }).Count 0 }
+    # A computer that was away can write its last answer after the end. The main computer looks for such files every five seconds
+    if ($folder) { $left = { @(Get-ChildItem $folder -Recurse -File | Where-Object { $_.Name -match '^[br]-' }) }; $w = [Diagnostics.Stopwatch]::StartNew(); $l0 = & $left; while ((& $left).Count -and $w.ElapsedMilliseconds -lt 12000) { Start-Sleep -Milliseconds 100 }; if ($l0.Count) { Write-Host "           $($l0.Count) late files at the end ($(($l0 | ForEach-Object Name) -join ', ')), gone after $([int]$w.ElapsedMilliseconds) ms" }; Is "$name`: batches are cleaned" (& $left).Count 0 }
     # the report of the main computer has every image exactly once, also what the others have sent and when one of them died
     if ($run.st.Rep) { $d = @($run.st.Rep.Deeds())[-1]; Is "$name`: report" "$($d.What) $($d.How) $($d.N[0]) $($d.N[1])" "Send 1 $want $failed" } elseif (-not $script:noRep) { $script:noRep = $true; Write-Host '           (no report in this engine)' }
     # after a restart too
@@ -117,6 +118,23 @@ try {
         $pacs.DelayMs = 120; $real = New-Folder; $f = "$Work\link"; cmd /c mklink /J "$f" "$real" | Out-Null; [void](New-Main $f { param($r) $r.main = $false }); $a = Start-Kid 'ANNA' $f; [void](Start-Kid 'BO' $f); Wait-Ready 2; $j = Start-Send; Until 200 'work' { $j.Done -gt 200 }; Until 10 'the folder to be away' { cmd /c rmdir "$f" 2>&1 | Out-Null; -not (Test-Path -LiteralPath $f) }
         Until 200 'it is noticed' { $run.team.Problem }; Start-Sleep 10; $n1 = $pacs.Images.Count; Start-Sleep 2; Is 'folder: they pause' ($pacs.Images.Count - $n1) 0; Is 'folder: nobody is called lost' @($run.team.Computers | Where-Object Status -eq 'No contact').Count 0; cmd /c mklink /J "$f" "$real" | Out-Null; [void](Wait-Send); Check-All 'folder' $f; Is 'folder: it is said' @($log | Where-Object { $_ -like 'warn|The team folder cannot be used*' }).Count 1; Is 'folder: nothing twice' $pacs.Twice 0; Write-Host "           $(Senders)"; Stop-Kids; $run.team.Close(5000); cmd /c rmdir "$f"
     }
+    Part 'posted' {
+        # The folder goes away just after the first batches were posted, before ANNA has said that it has them. The time away does not count, so they are not called lost
+        foreach ($sec in 6, 60) {
+            Stop-Kids; $pacs.Reset(); $pacs.DelayMs = 60; $real = New-Folder; $f = "$Work\link$sec"; cmd /c mklink /J "$f" "$real" | Out-Null; [void](New-Main $f { param($r) $r.main = $false; $r.team.LostSeconds = $sec }); $a = Start-Kid 'ANNA' $f; [void](Start-Kid 'BO' $f); Wait-Ready 2
+            [void][Dm.TeamTest]::Freeze($a.p, $true); $j = Start-Send; Until 5 'a batch for both' { @(Get-ChildItem $real -Recurse -File -Filter 'b-*.dat' | Group-Object DirectoryName).Count -eq 2 }; Start-Sleep -Milliseconds 300
+            Until 10 'the folder to be away' { cmd /c rmdir "$f" 2>&1 | Out-Null; -not (Test-Path -LiteralPath $f) }; Until 60 'it is noticed' { $run.team.Problem }; Is "posted $sec`: nobody is called lost" @($run.team.Computers | Where-Object Status -eq 'No contact').Count 0
+            Start-Sleep ($sec + 4); cmd /c mklink /J "$f" "$real" | Out-Null; Until 60 'the folder to be back' { -not $run.team.Problem }; Start-Sleep 1; [void][Dm.TeamTest]::Freeze($a.p, $false); [void](Wait-Send); Check-All "posted $sec" $f; Is "posted $sec`: no batch is called lost" @($story | Where-Object { $_ -match ' end .* lost' }).Count 0; Is "posted $sec`: nothing twice" $pacs.Twice 0; Write-Host "           $(Senders)"; Stop-Kids; $run.team.Close(5000); $script:run = $null; cmd /c rmdir "$f"
+        }
+    }
+    Part 'asleep' {
+        # The main computer stands still just after a batch was posted, longer than the time after which a computer is lost. ANNA has not said yet that it has the batch
+        $pacs.DelayMs = 60; $f = New-Folder; $h = "$Work\sleep"; [void](New-Item -ItemType Directory $h -Force); Copy-Item "$data\catalog.bin" $h; $a = Start-Kid 'ANNA' $f; $m = Start-Kid 'MAIN' $f @('-Role', 'main', '-Src', "`"$src`"", '-Copies', "`"$copies`"", '-Port', $Port) $h
+        $w = [Diagnostics.Stopwatch]::StartNew(); while (-not [IO.Directory]::GetFiles($f, 'b-*.dat', 'AllDirectories').Length) { if ($w.Elapsed.TotalSeconds -gt 200) { throw "No batch was posted: $(Out-Kid $m)" }; Start-Sleep -Milliseconds 5 }
+        [void][Dm.TeamTest]::Freeze($a.p, $true); Start-Sleep -Milliseconds 300; [void][Dm.TeamTest]::Freeze($m.p, $true); Start-Sleep 10; [void][Dm.TeamTest]::Freeze($m.p, $false); Start-Sleep -Milliseconds 1500; [void][Dm.TeamTest]::Freeze($a.p, $false)
+        if (-not $m.p.WaitForExit(200000)) { throw "The main computer did not finish: $(Out-Kid $m)" }; $o = (Out-Kid $m) -split "`r`n"; Is 'asleep: finished' @($o | Where-Object { $_ -eq "end|$count|$count|0|" }).Count 1; Is 'asleep: the batches are in the list' (@($o | Where-Object { $_ -match '^trace.* end ' }).Count -gt 0) $true; Is 'asleep: no batch is called lost' @($o | Where-Object { $_ -match '^trace.* end .* lost' }).Count 0; Is 'asleep: nobody is called lost' @($o | Where-Object { $_ -like '*No contact with*' }).Count 0
+        Is 'asleep: arrived' $pacs.Images.Count $count; Is 'asleep: nothing twice' $pacs.Twice 0; $c = [Dm.Catalog]::Load($h); $s = New-Object Dm.State($h, 'x'); $s.Apply($c); Is 'asleep: status = PACS' "$([Dm.TeamTest]::Sent($c)) $([Dm.TestPacs]::Compare($c.Files, $pacs))" "$count "; $s.Dispose()
+    }
     Part 'hostile' {
         foreach ($x in @('..', ''), @('a\..\b', 'x'), @('C:\a', 'x'), @('\\s\a', 'x'), @('a', '..'), @('a', 'b\c'), @('a', 'b:c'), @('a', 'b/c'), @("a`0", 'x'), @('a', "x`0"), @('a\\b', 'x')) { Is "hostile: path '$($x[0])' '$($x[1])'" ([Dm.TeamTest]::Name($x[0], $x[1])) $false }; Is 'hostile: a usual path' ([Dm.TeamTest]::Name('Clinic A (old)\2019..01', 'IM 1.dcm')) $true
         $f = New-Folder; [void](New-Main $f { param($r) $r.main = $false }); $a = Start-Kid 'ANNA' $f; Wait-Ready 1; $d = (Get-ChildItem "$f\DICOM-Migrator-team" -Directory)[0].FullName; $tmp = "$Work\msg.dat"
@@ -142,6 +160,19 @@ try {
         Is 'changed: separate results' "$($j.Changed) $($j.Kept) $($j.Damaged) $($j.Held)" '1 0 0 1'; Is 'changed: the changed file' "$($one.Sent) $($run.st.WhyBad($one) -like '*changed since the scan*')" 'False True'; Is 'changed: the missing copy' "$($gone.Sent) $(($log -join '|') -like '*copy is missing*')" 'False True'; $sop = { param($x) "1.2.826.0.1.9.$([int]$x.Name.Substring(2, 7) + 1)" }; Is 'changed: the copy was sent, not the original' $pacs.Hashes[(& $sop $copy)] ([Dm.TestPacs]::HashOf($copies + $copy.Path.Substring($s2.Length))); Is 'changed: the original of the missing copy was never sent' $pacs.Images.ContainsKey((& $sop $gone)) $false
         # The main computer sends what the others cannot, as it would alone
         $j2 = New-Object Dm.TeamSend($run.team, $run.t, $run.cat.Files, $none, 'KLINIK01', $s2, $run.st); [void]$j2.Start(); [void]$j2.Join(60000); Is 'changed: the main computer tries itself' "$($j2.Running) $($j2.Total) $($j2.Failed) $($j2.Held) $($one.Sent) $($gone.Sent)" 'False 1 0 1 True False'
+    }
+    Part 'anonymise' {
+        # Anonymise is on: no computer sends an original, and not a copy with other choices either
+        $f = New-Folder; $fix = [Dm.Fixes]::Add($null, (New-Object 'Collections.Generic.List[Dm.Rule]'), $null, $null, '', [string[]]('name', 'owner', 'id', 'birth', 'vet', 'acc', 'note', 'private', 'clinic')); $cp = "$copies\anon"
+        foreach ($how in 'chosen', 'other', 'saved') {
+            $pacs.Reset(); $pacs.SaveTo = "$Work\anon-$how"; [void](New-Item -ItemType Directory $pacs.SaveTo -Force); $f = New-Folder
+            [void](New-Main $f { param($r) $r.main = $false; if ($how -eq 'chosen') { $r.st.Hide(1, '') } else { $j = New-Object Dm.EditJob($r.cat.Files, $fix.Rules, $null, $src, $cp, $false, $false, $r.st); $j.AllRules = $true; $j.Hide = $fix.Mark; [void]$j.Start(); [void]$j.Join(120000); if ($j.Error -or $j.Failed) { throw "not anonymised: $($j.Error) $($j.Failed)" }; if ($how -eq 'other') { $r.st.Hide(2, 'DICOM Migrator, other choices') } } })
+            [void](Start-Kid 'ANNA' $f); Wait-Ready 1; [void](Start-Send); [void](Wait-Send); $sent = @([IO.Directory]::GetFiles($pacs.SaveTo))
+            if ($how -ne 'saved') { Is "anonymise, $how`: nothing is sent" "$($pacs.Images.Count) $($sent.Count) $(@($run.cat.Files | Where-Object { $_.Sent }).Count)" '0 0 0' }
+            else { Is 'anonymise, saved: all are sent' "$($pacs.Images.Count) $($sent.Count)" "$count $count"; $ids = @($run.cat.Files | ForEach-Object { $_.M.PatientId; $_.M.PatientName } | Where-Object { "$_".Length -gt 4 } | Select-Object -Unique); $hit = 0; foreach ($p in $sent) { $a = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($p)); if (-not $a.Contains($fix.Mark)) { $hit++ }; foreach ($w in $ids) { if ($a.Contains($w)) { $hit++ } } }; Is 'anonymise, saved: no name and no ID is left' $hit 0 }
+            Stop-Kids; $run.st.Dispose(); $run.team.Close(3000)
+        }
+        $pacs.SaveTo = $null
     }
     Part 'needs' {
         # Images that need a correction are never sent, the PACS that keeps an old version is not called sent, and another PACS is another job

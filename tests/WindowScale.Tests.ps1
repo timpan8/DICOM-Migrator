@@ -47,24 +47,25 @@ function Sort-By($grid, [int]$col) { $h = $grid.Columns[$col]; $m = [Windows.Con
 foreach ($k in $base.Keys) { $cfg[$k] = $base[$k] }; $nodeRows[0].Host = '127.0.0.1'; $nodeRows[0].Port = "$Port"; $ui.SrvRae.Text = 'NEWPACS'; $h1 = Get-Home; [void][IO.Directory]::CreateDirectory($h1); Get-ChildItem "$Work\cat" -File | Copy-Item -Destination $h1
 $win.ShowActivated = $false; $win.Topmost = $false; $win.Left = 40; $win.Top = 40; $win.Width = $W; $win.Height = $H; $win.Show(); Set-Theme; Set-Vis $ui.Guide $false; $timer.Start(); Show-Page 'Scan'; Run-Ui 800
 Time 'Open 5 million images' { Open-Data } -Idle; Shot '01-scan'
-foreach ($p in 'Clinics', 'Change', 'Send', 'Verify', 'Tags', 'Sort', 'Delete', 'Export', 'Log', 'Settings') { Time "Page $p" { Show-Page $p }; Shot "02-$p" }
-foreach ($p in 'Clinics', 'Change', 'Send', 'Sort') { Time "Page $p again" { Show-Page $p } }
+foreach ($p in 'Overview', 'Clinics', 'Change', 'Send', 'Verify', 'Tags', 'Sort', 'Delete', 'Export', 'Log', 'Settings') { Time "Page $p" { Show-Page $p }; Shot "02-$p" }
+foreach ($p in 'Overview', 'Clinics', 'Change', 'Send', 'Sort') { Time "Page $p again" { Show-Page $p } }
+foreach ($q in '1', 'pat', 'clinic 4', '2016-02', 'pat 77 clinic', 'nosuch') { Time "Search '$q'" { $ui.TopQ.Text = $q; Run-Ui 300; $sq = [Diagnostics.Stopwatch]::StartNew(); while (Busy) { Run-Ui 20 }; Write-Host "        found $($found.Found) after 300 + $($sq.ElapsedMilliseconds) ms, memory $([int]([Diagnostics.Process]::GetCurrentProcess().PrivateMemorySize64 / 1MB)) MB" } }; Shot '02-search'; Close-Find; Time 'Overview while the names are counted' { Show-Page 'Overview' } -Idle
 Show-Page 'Clinics'; Run-Ui 300
-Time 'Clinic of one name changed' { $nameRows[3].Clinic = 'Example group' }; Time 'Clinic name searched' { $ui.ClinQ.Text = 'clinic 4' }; Time 'Search cleared' { $ui.ClinQ.Text = '' }; Time 'Clinics sorted' { Sort-By $ui.ClinGrid 0 }
-if ($ui.ClinAccept.IsEnabled) { Time 'Suggestions accepted' { Click $ui.ClinAccept } }; Shot '03-clinics'
-Time 'Same clinic for 100 names' { foreach ($i in 10..109) { [void]$ui.ClinGrid.SelectedItems.Add($nameRows[$i]) }; Click $ui.ClinSame }; Time 'Same clinic saved' { Click $ui.AskOk }
+Time 'Clinic of one name changed' { $board.Join([Dm.NameRow[]]@($nameRows[3]), 'Example group'); Update-Page }; Time 'Clinic name searched' { $ui.ClinQ.Text = 'clinic 4' }; Time 'Search cleared' { $ui.ClinQ.Text = '' }; Time 'Clinics sorted' { $board.ByName = $true }; $board.ByName = $false
+if ($ui.ClinAccept.IsVisible) { Time 'Suggestions accepted' { Click $ui.ClinAccept } }; Shot '03-clinics'
+Time 'Same clinic for 100 names' { $board.Join([Dm.NameRow[]]@($nameRows[10..109]), 'Example group'); Update-Page }
 Show-Page 'Send'; Run-Ui 300; Time 'AE title typed, 6 letters' { foreach ($t in 'C', 'CL', 'CLI', 'CLIN', 'CLINI', 'CLINIC') { $clinicRows[1].Ae = $t; Run-Ui 60 } }; Time 'Address typed, 9 letters' { foreach ($i in 1..9) { $nodeRows[0].Host = '127.0.0.1'.Substring(0, $i); Run-Ui 60 } }
 $pacs = New-Object Dm.TestPacs($Port)
 Time 'Sending starts' { $script:sr = Start-Sending; if ("$sr".StartsWith('!')) { throw $sr }; if ($script:send) { $script:send.Paused = $true } } -Ms 4000
 $script:send.Paused = $true; $pr = New-Object Dm.Pretend($script:send, $script:state, $script:cat, 25); Time 'Sending for 15 seconds' { } -Ms 15000; Shot '04-sending'
 Time 'Pages while sending' { foreach ($p in 'Clinics', 'Problem', 'Log', 'Send') { Show-Page $p; Run-Ui 800 } }; if (-not $sendFiles) { $script:sendFiles = $true; Update-Page }; Time 'List of errors while sending' { } -Ms 8000; Shot '05-errors'
 $pr.Stop = $true; Time 'Sending stops' { $script:send.Stop = $true; while ($script:send) { Run-Ui 100 } }; if ($ui.Ask.Visibility -eq 'Visible') { Close-Ask }
-Time 'Failed images on Send' { Show-Page 'Send'; $script:sendFiles = $true; Update-Page } -Idle; foreach ($k in 'meta', 'ext', 'zip', 'dup', 'other', 'broken') { Time "Fix files, $k" { Show-Files $k } -Idle }; Time 'Fix files sorted' { Sort-By $ui.FixGrid 1 } -Idle; Shot '06-fix'
+Time 'Failed images on Send' { Show-Page 'Send'; $script:sendFiles = $true; Update-Page } -Idle; Time 'Repair files' { Show-Page 'Repair' } -Idle; foreach ($k in 'zip', 'dup', 'other', 'broken') { Time "Fix files, $k" { Show-Files $k } -Idle }; Time 'Problem files, all ticked' { $fileLists.broken.list.All($true); Update-FileTicks $fileLists.broken } -Idle; Show-Files 'dup'; Time 'Duplicates, another rule' { $ui.DupKeep.SelectedIndex = 1 } -Idle; Shot '06-fix'
 Show-Page 'Verify'; $ui.VerSent.IsChecked = $false; Time 'Verify, 500,000 studies' { Click $ui.VerGo } -Idle; if ($ui.Ask.Visibility -eq 'Visible') { throw $ui.AskB.Children[0].Text }; Shot '07-verify'
 Time 'Verify, all studies' { $ui.VerShow.SelectedIndex = 1 } -Idle; Time 'Verify, only differences' { $ui.VerShow.SelectedIndex = 0 } -Idle; Time 'Verify sorted by patient' { Sort-By $ui.VerGrid 2 } -Idle; Time 'Verify, scrolled to the end' { $ui.VerGrid.ScrollIntoView($ui.VerGrid.Items[$ui.VerGrid.Items.Count - 1]) }
 function Select-Save([string]$Name, [string]$Fmt) { "$Work\$Name.$Fmt" }
 Time 'Verify report saved' { $ui.RepTab.IsChecked = $true } -Idle; Time 'Report, clinics' { $ui.VerTab.IsChecked = $true; $ui.RepTab.IsChecked = $true } -Idle
-Show-Page 'Export'; $ui.ExFmt.SelectedIndex = 1; foreach ($i in 1..3) { $ui.ExWhat.SelectedIndex = $i; Time "Export, $($ui.ExWhat.SelectedItem.Content)" { Click $ui.ExGo } -Idle }; Shot '08-export'
+Show-Page 'Export'; $ui.ExFmt.SelectedIndex = 1; foreach ($i in 'studies', 'names', 'problems') { foreach ($k in $exBox.Keys) { $exBox[$k].IsChecked = $k -eq $i }; Time "Export, $i" { Click $ui.ExGo } -Idle }; Shot '08-export'
 if (Get-Command Set-Names -ErrorAction SilentlyContinue) { Time 'Names read again' { Set-Names } -Idle }
 $errs = @($logRows | Where-Object { $_.L -eq 'error' -and $_.X -notlike 'D:\DICOM\*' } | Select-Object -First 5 | ForEach-Object X); if ($errs.Count) { $bad++; Write-Host ('In the log: ' + ($errs -join "`n")) -ForegroundColor Red }
 $beat.Stop = $true; $script:quit = $true; $timer.Stop(); if ($state) { $state.Dispose() }; $win.Close(); $pacs.Close(); Write-Host ("Memory {0:N0} MB. {1} steps, {2} over {3} ms, longest {4} ms (PowerShell {5})" -f ([Diagnostics.Process]::GetCurrentProcess().PrivateMemorySize64 / 1MB), $res.Count, $bad, $Limit, ($res | Measure-Object LongestMs -Maximum).Maximum, $PSVersionTable.PSVersion); if ($bad) { exit 1 }

@@ -163,21 +163,26 @@ namespace Dm
     public interface INotes : IDisposable { void Beat(); bool Write(bool hard); void Apply(Catalog c); void Uncheck(Rec r); }
 
     // What has been corrected and sent. Survives a crash, a power failure and a restart. When something is unsure an image is not sent or sent once more, never said to be sent and never sent without its correction
-    public sealed class State : IDisposable
+    public sealed partial class State : IDisposable
     {
         readonly Journal log, elog; readonly object gate = new object(), all = new object(); readonly Timer t; readonly List<string> texts = new List<string>(), roots = new List<string>(); readonly Dictionary<string, int> ids = new Dictionary<string, int>(StringComparer.Ordinal), rootIds = new Dictionary<string, int>(StringComparer.Ordinal); bool closed; KeyMap paths; long stamp = DateTime.UtcNow.Ticks;
         // sent: Mark of what was sent, 0 = not known. edited: 16 bits folder, 24 bits the original, 23 bits different for every correction, 1 bit ByHand; and the checksum of the copy. needs, bad: number of the reason. kept: 1 = the PACS kept its old version, 0 = it was already there. resent: was sent, but must be sent again. overs: size and time, and checksum, of an original that was overwritten
-        readonly KeyMap sent = new KeyMap(true), edited = new KeyMap(true, true), overs = new KeyMap(true, true), needs = new KeyMap(true), bad = new KeyMap(true), kept = new KeyMap(true), resent = new KeyMap(false); int old, needHere, needVer; Key id, seenId; long told, seenLen; bool gone; readonly HashSet<Key> former = new HashSet<Key>(); public readonly INotes Rep; public readonly TypedList Typed; Key typedId; long typedLen;   // Typed: values from the tag editor
+        readonly KeyMap sent = new KeyMap(true), edited = new KeyMap(true, true), overs = new KeyMap(true, true), needs = new KeyMap(true), bad = new KeyMap(true), kept = new KeyMap(true), resent = new KeyMap(false); int old, needHere, needVer; Key id, seenId; long told, seenLen; bool gone; readonly HashSet<Key> former = new HashSet<Key>(); public readonly INotes Rep; public readonly TypedList Typed; public readonly Repairs Fixes; Key typedId; long typedLen;   // Typed: values from the tag editor
         // Target: which PACS this is about. OnKept: called after Kept, outside the lock
         public readonly string Target; internal Action<Rec> OnKept;
         public const string KeptWhy = "The PACS kept its old version";
         // The same, but the corrected version may have been sent before without an answer. Not sent either: a comparison only looks at the IDs, so it cannot tell which version the PACS has
         public const string DoubtWhy = "The PACS already had the image. Nobody knows if it has the corrected version or the old one";
+        // Several files here have the ID, so nobody knows which of them the PACS has
+        public const string TwinWhy = "The PACS already had an image with this ID. Several of your files have the ID, and nobody knows which one the PACS has";
+        internal static bool IsDoubt(string why) { return why == DoubtWhy || why == TwinWhy; }
         const int Fixed = 1 << 24;   // mark in Rec: the original itself was corrected. 1 << 23 is used by EditJob
         // Has the image corrected values, in a copy or in the file itself?
-        public static bool Corrected(Rec r) { return r.Is(4 | Fixed); }
-        bool InDoubt(Key k) { long v, i; return kept.Get(k, out v) && v == 1 && bad.Get(k, out i) && texts[(int)i] == DoubtWhy; }
+        public static bool Corrected(Rec r) { return r.Is(4 | Fixed | Rec.Altered); }
+        bool InDoubt(Key k) { long v, i; return kept.Get(k, out v) && v == 1 && bad.Get(k, out i) && (texts[(int)i] == DoubtWhy || texts[(int)i] == TwinWhy); }
         public int SentCount { get { return sent.Count; } } public int ResentCount { get { return resent.Count; } }
+        // Images that have a corrected copy
+        public int EditedCount { get { return edited.Count; } }
         // Images in the catalogue that wait for a correction. Those whose file is away are remembered, but not counted
         public int NeedCount { get { return Volatile.Read(ref needHere); } }
         // Corrected images that the PACS did not take because it already had the ID
@@ -203,18 +208,59 @@ namespace Dm
         long RootId(string s) { int i; if (!rootIds.TryGetValue(s, out i)) { if (roots.Count > 65535) throw new DmException("The corrected copies are in too many folders"); rootIds[s] = i = roots.Count; roots.Add(s); } return i; }
         static ulong Mix(ulong x) { x = (x ^ x >> 31) * 0x9E3779B97F4A7C15UL; x = (x ^ x >> 29) * 0xD6E8FEB86659FD93UL; return x ^ x >> 32; }
         // Size and time of the original. Never 0
-        static long Print(Rec r) { long v = (long)Mix(Mix((ulong)r.Size + 1) ^ (ulong)r.Time); return v == 0 ? 1 : v; }
+        static long Print(Rec r) { return Print(r.Size, r.Time); } internal static long Print(long size, long time) { long v = (long)Mix(Mix((ulong)size + 1) ^ (ulong)time); return v == 0 ? 1 : v; }
         static long Short(Rec r) { long v = Print(r) & 0xFFFFFF; return v == 0 ? 1 : v; }
         // What is sent now for this image: the original as it is, or this correction of it. Every correction has its own mark, so what was sent before it does not count, also when only one of the two files was saved before a power failure
         static long Mark(long e) { long v = (long)Mix((ulong)(e & 0xFFFFFFFFFFFE) | 1UL << 60); return v == 0 ? 1 : v; }
         long Mark(Rec r) { long e; return edited.Count > 0 && edited.Get(r.Sop, out e) ? Mark(e) : Print(r); }
         // True only when it is known that exactly this file was sent
-        internal bool SentAs(Rec r) { long v; lock (gate) return sent.Get(r.Sop, out v) && v != 0 && v == Mark(r); }
+        public bool SentAs(Rec r) { long v; lock (gate) return sent.Get(r.Sop, out v) && v != 0 && v == Mark(r) && !Foreign(r); }
+        // Another content than this one was sent with the ID. False when nobody knows
+        internal bool SentOther(Rec r) { long v; lock (gate) return sent.Get(r.Sop, out v) && v != 0 && v != Mark(r) && !edited.Has(r.Sop) && !overs.Has(r.Sop); }
+        // Something has been sent with this ID, or the PACS had it already
+        public bool SentAny(Rec r) { long v; lock (gate) return sent.Get(r.Sop, out v) || resent.Has(r.Sop) || kept.Has(r.Sop); }
+        // The program itself has written the original again, and nobody has changed it since
+        internal bool Wrote(Rec r) { long v, w; lock (gate) return overs.Get(r.Sop, out v, out w) && v == Print(r); }
+        // ---- another file gets the ID. First Hold and Safe, then Swap and Safe, then the choice is saved, and Free comes last. Whatever happens in between, nothing is sent
+        public const string PickText = "Another image was chosen for this ID";
+        public void Hold(Rec r) { lock (gate) { if (closed) return; Uncheck(r); Begin(); Do('N', r.Sop, PickText, 0); elog.Add('N', r.Sop, PickText, "", 0, true); needVer++; } }
+        // The corrections of the file that had the ID do not belong to the new one. What was sent stays known, so the new one is not taken for it
+        internal void Swap(Rec r) { lock (gate) { if (closed) return; if (edited.Has(r.Sop)) { Do('O', r.Sop, "", 0); paths = null; elog.Add('O', r.Sop, "", "", 0, true); } if (Typed.Text(r.Sop).Length > 0) Typed.Set(r.Sop, "w|"); if (bad.Has(r.Sop)) Log('X', r, "", 0, false); } }
+        internal void Free(Rec r) { if (WhyNeed(r) == PickText) NeedDone(r); }
+        // Two files with the same content, byte for byte: what is known about one is now true for the other. path: where the corrected copy is
+        internal void Moved(Rec from, Rec to)
+        {
+            lock (gate)
+            {
+                if (closed || Print(from) == Print(to)) return; bool was = SentAs(from); long e, sum; if (edited.Get(from.Sop, out e, out sum)) { string p = Saved(from.Sop), root = roots[(int)((ulong)e >> 48)], why = WhyNeed(from); long n = e & 0xFFFFFF | Short(to) << 24; Do('G', from.Sop, root, n, sum); paths = null; elog.Add('G', from.Sop, root, p, n, sum, true); if (why.Length > 0) { Do('N', from.Sop, why, 0); elog.Add('N', from.Sop, why, "", 0, true); } }
+                if (was) Log('D', to, "", Mark(to), false);
+            }
+        }
+        // The correction was made for another file than this one
+        bool Foreign(Rec r) { long e; return edited.Get(r.Sop, out e) && (e >> 24 & 0xFFFFFF) != 0 && (e >> 24 & 0xFFFFFF) != Short(r); }
+        internal static bool HasSent(Rec r) { return r.Ok && !r.Dup && r.Sent; }
         static bool Skip(Rec r) { return r.Dup || r.Kind == Kind.Clash; }   // another file speaks for this ID
+        // ---- anonymise. 0 = off. 1 = it is chosen, but the copies are not saved: no image is sent. 2 = the copies are saved: an image without a copy is not sent, and the sender reads in every copy that it is anonymised with these choices (Veil).
+        // It is a file of its own in the folder of the archive, so that everything that sends sees it, also after a crash and for files of a later scan. A file that cannot be understood holds all images
+        volatile int hiding; volatile string veil = ""; readonly string hideFile; public const string HideName = "anonymise.txt", HideWhy = "Anonymise is on, and the image has no anonymised copy", BareWhy = "Anonymise is on, and the copy is not anonymised with the choices that are saved";
+        public int Hiding { get { return hiding; } } internal string Veil { get { return veil; } set { veil = value ?? ""; } }
+        internal static int HidingAt(string home, out string mark) { mark = ""; string[] l; try { string f = Win.Join(home, HideName); if (!Win.Exists(f)) return 0; l = File.ReadAllLines(f); } catch (Exception) { return 1; } if (l.Length != 3 || l[0] != "1" || l[2] != "end" || !l[1].StartsWith("copies\t", StringComparison.Ordinal) || l[1].Length < 8) return 1; mark = l[1].Substring(7); return 2; }
+        // It is on in memory before it is on the disk, and off on the disk before it is off in memory. Call Cover afterwards, so the lists show it. mark: Anon.Mark of the choices
+        public void Hide(int level, string mark)
+        {
+            if (level == 2 && string.IsNullOrEmpty(mark)) level = 1; if (level == 1 && hiding != 1) hiding = 1; if (level == 0) { if (Win.Exists(hideFile)) Win.Delete(hideFile); if (Win.Exists(hideFile)) throw new DmException("Anonymise could not be switched off. The file cannot be deleted: " + hideFile); hiding = 0; veil = ""; return; }
+            Write(hideFile, level, mark); if (level == 2) { veil = mark; hiding = 2; }
+        }
+        internal static void Write(string file, int level, string mark) { Saver.Write(file, "1\r\n" + (level == 2 ? "copies\t" + mark : "wait") + "\r\nend\r\n"); }
+        // Must the image wait because it is not anonymised? Asked by everything that sends, right before it reads the file
+        public bool Holds(Rec r) { int h = hiding; if (h == 0) return false; if (h == 1) return true; lock (gate) return !edited.Has(r.Sop); }
+        bool Veiled(Rec r) { return hiding == 1 || hiding == 2 && !edited.Has(r.Sop); }
+        // Marks the images again after Hide
+        public void Cover(List<Rec> l) { for (int i = 0; i < l.Count; ) lock (gate) for (int e = Math.Min(l.Count, i + 4096); i < e; i++) { Rec r = l[i]; if (r.Ok && !Skip(r)) Wait(r, needs.Has(r.Sop)); } }
         public State(string home, string target)
         {
-            Target = target; StringBuilder s = new StringBuilder(); foreach (char c in target) s.Append(char.IsLetterOrDigit(c) || c == '-' ? c : '_'); string name = Win.Join(home, "status-" + s), ename = Win.Join(home, "edited"); Directory.CreateDirectory(home);
-            log = new Journal(name + ".dat"); try { elog = new Journal(ename + ".dat"); } catch (Exception) { log.Dispose(); throw; } try { Typed = new TypedList(Win.Join(home, "typed.dat")); } catch (Exception) { log.Dispose(); elog.Dispose(); throw; }
+            Target = target; hideFile = Win.Join(home, HideName); string hm; hiding = HidingAt(home, out hm); veil = hm; StringBuilder s = new StringBuilder(); foreach (char c in target) s.Append(char.IsLetterOrDigit(c) || c == '-' ? c : '_'); string name = Win.Join(home, "status-" + s), ename = Win.Join(home, "edited"); Directory.CreateDirectory(home);
+            log = new Journal(name + ".dat"); try { elog = new Journal(ename + ".dat"); } catch (Exception) { log.Dispose(); throw; } try { Typed = new TypedList(Win.Join(home, "typed.dat")); } catch (Exception) { log.Dispose(); elog.Dispose(); throw; } try { Fixes = new Repairs(Win.Join(home, "repaired.dat")); } catch (Exception) { log.Dispose(); elog.Dispose(); Typed.Dispose(); throw; }
             try
             {
                 bool had = false; long lines = 0; Journal.Line on = delegate(char op, Key k, string text, string path, long at, long n, long m) { if (op == 'I') had = true; else { lines++; Do(op, k, text, n, m); } };
@@ -297,10 +343,10 @@ namespace Dm
         {
             int replaced = 0, here = 0, ver; lock (gate) ver = needVer; List<Rec> l = c.Files; for (int i = 0; i < l.Count; ) lock (gate) for (int e = Math.Min(l.Count, i + 4096); i < e; i++)
             {
-                Rec r = l[i]; if (!r.Ok) continue; int b = 0; long v, w;
+                Rec r = l[i]; if (!r.Ok) { if (r.Kind == Kind.Clash) r.Change(Bits, 0); continue; } int b = 0; long v, w;
                 if (edited.Count > 0 && edited.Get(r.Sop, out w)) { b = 4; if (!r.Dup && (w >> 24 & 0xFFFFFF) != 0 && (w >> 24 & 0xFFFFFF) != Short(r) && !needs.Has(r.Sop) && !closed) Ask(r, "The original was changed after it was corrected"); }
-                if (sent.Count > 0 && sent.Get(r.Sop, out v)) { if (v == 0 || r.Dup || v == Mark(r)) b |= 8; else replaced++; }
-                if ((b & 8) == 0 && bad.Count > 0 && bad.Has(r.Sop) && !InDoubt(r.Sop)) b |= 16; if (overs.Count > 0 && overs.Has(r.Sop)) b |= Fixed; if (needs.Count > 0 && needs.Has(r.Sop)) { b |= Rec.Needs; if (!r.Dup) here++; } if (kept.Count > 0 && kept.Get(r.Sop, out v) && (v == 1 || (b & 8) != 0)) b |= Rec.Keeps; r.Change(Bits, b);
+                if (sent.Count > 0 && sent.Get(r.Sop, out v)) { if (v == 0 || r.Dup || v == Mark(r) && !(r.HasTwins && Foreign(r))) b |= 8; else replaced++; }
+                if ((b & 8) == 0 && bad.Count > 0 && bad.Has(r.Sop) && !InDoubt(r.Sop)) b |= 16; if (overs.Count > 0 && overs.Has(r.Sop)) b |= Fixed; if (needs.Count > 0 && needs.Has(r.Sop) || !Skip(r) && Veiled(r)) { b |= Rec.Needs; if (!r.Dup) here++; } if (kept.Count > 0 && kept.Get(r.Sop, out v) && (v == 1 || (b & 8) != 0)) b |= Rec.Keeps; r.Change(Bits, b);
             }
             lock (gate) { if (ver != needVer) { here = 0; foreach (Rec r in l) if (r.Need && r.Ok && !r.Dup) here++; } needHere = here; } ReplacedCount = replaced; if (Rep != null) Rep.Apply(c);
         }
@@ -309,15 +355,15 @@ namespace Dm
         void Ask(Rec r, string why) { Begin(); Do('N', r.Sop, why, 0); elog.Add('N', r.Sop, why, "", 0, true); }
         void Want(Rec r, string why) { Ask(r, why); Wait(r, true); }
         // Keeps the number of images that wait
-        void Wait(Rec r, bool on) { needVer++; if (r.Need != on) needHere += on ? 1 : -1; r.Change(Rec.Needs, on ? Rec.Needs : 0); }
+        void Wait(Rec r, bool on) { on |= Veiled(r); needVer++; if (r.Need != on) needHere += on ? 1 : -1; r.Change(Rec.Needs, on ? Rec.Needs : 0); }
         static string Line(string s) { return (s ?? "").Replace('\r', ' ').Replace('\n', ' '); }
         // The PACS has taken the image
         public void Sent(Rec r, string note) { lock (gate) { if (closed || r.Kind == Kind.Clash) return; Uncheck(r); Log('D', r, note ?? "", Mark(r), false); r.Change(8 | 16 | Rec.Keeps, 8); } }
-        // The PACS answered 0111: it already had this ID. An image with corrected values is then not sent, because the PACS has the old version for all that is known. doubt: this version may have been sent before without an answer
+        // The PACS answered 0111: it already had this ID. An image that was sent before with other values, for example a corrected copy that was removed afterwards, is not sent then either. An image with corrected values is then not sent, because the PACS has the old version for all that is known. doubt: this version may have been sent before without an answer
         public void Kept(Rec r) { Kept(r, false); }
         public void Kept(Rec r, bool doubt)
         {
-            lock (gate) { if (closed || r.Kind == Kind.Clash) return; Uncheck(r); if (edited.Has(r.Sop) || overs.Has(r.Sop)) { doubt |= InDoubt(r.Sop); Log('B', r, "", 0, true); if (doubt) Log('E', r, DoubtWhy, 0, true); r.Change(8 | 16 | Rec.Keeps, Rec.Keeps); } else { Log('K', r, "", Mark(r), false); r.Change(8 | 16 | Rec.Keeps, 8 | Rec.Keeps); } }
+            lock (gate) { if (closed || r.Kind == Kind.Clash) return; Uncheck(r); if (edited.Has(r.Sop) || overs.Has(r.Sop) || resent.Has(r.Sop) || r.HasTwins || r.Is(Rec.Altered)) { doubt |= InDoubt(r.Sop); Log('B', r, "", 0, true); if (r.HasTwins) Log('E', r, TwinWhy, 0, true); else if (doubt) Log('E', r, DoubtWhy, 0, true); r.Change(8 | 16 | Rec.Keeps, Rec.Keeps); } else { Log('K', r, "", Mark(r), false); r.Change(8 | 16 | Rec.Keeps, 8 | Rec.Keeps); } }
             Action<Rec> a = OnKept; if (a != null) a(r);
         }
         // The PACS had an image with this ID already
@@ -329,7 +375,9 @@ namespace Dm
         // A correction is needed but not done: the image must not be sent. Mark all images and call Safe before the first file is changed
         public void Need(Rec r, string why) { lock (gate) { if (closed || Skip(r)) return; why = Line(why); long i; if (needs.Get(r.Sop, out i) && texts[(int)i] == why) { Wait(r, true); return; } Want(r, why); } }
         public void NeedDone(Rec r) { lock (gate) { if (closed || Skip(r)) return; if (needs.Has(r.Sop)) { Do('Q', r.Sop, "", 0); elog.Add('Q', r.Sop, "", "", 0, true); } Wait(r, false); } }
-        public string WhyNeed(Rec r) { long i; lock (gate) return needs.Get(r.Sop, out i) ? texts[(int)i] : ""; }
+        public string WhyNeed(Rec r) { string w = Reason(r); return w.Length > 0 || !Holds(r) ? w : HideWhy; }
+        // The same without anonymising, which is not kept for each image. For code that writes the reason back
+        internal string Reason(Rec r) { long i; lock (gate) return needs.Get(r.Sop, out i) ? texts[(int)i] : ""; }
         public void Edited(Rec r, string root) { Edited(r, root, ""); } public void Edited(Rec r, string root, string copy) { Edited(r, root, copy, 0, true); }
         // The corrected copy is on the disk. copy: its full path, so it is found also when the original gets another name or place. An image that was sent before is sent again, and an error is taken away
         // sum: Hash64 of the whole copy, 0 = not known. byHand: it has, or may have, changes that are not among the saved rules
@@ -342,21 +390,23 @@ namespace Dm
         public bool ByHand(Rec r) { long e; lock (gate) return edited.Get(r.Sop, out e) && (e & 1) != 0; }
         // It was sent, but what was sent is not what should be in the PACS
         void Again(Rec r) { if (InDoubt(r.Sop)) Fine(r); if (sent.Has(r.Sop)) Log('R', r, "", 0, true); else if (kept.Has(r.Sop)) Log('U', r, "", 0, true); r.Change(8 | Rec.Keeps, 0); }
-        public void Unedited(Rec r) { lock (gate) { if (closed || Skip(r)) return; if (edited.Has(r.Sop)) { Uncheck(r); Again(r); Do('O', r.Sop, "", 0); paths = null; elog.Add('O', r.Sop, "", "", 0, true); } r.Set(4, false); } }
+        public void Unedited(Rec r) { lock (gate) { if (closed || Skip(r)) return; if (edited.Has(r.Sop)) { Uncheck(r); Again(r); Do('O', r.Sop, "", 0); paths = null; elog.Add('O', r.Sop, "", "", 0, true); } r.Set(4, false); Wait(r, needs.Has(r.Sop)); } }
         // The original itself was corrected. size, time and sum (Hash64, 0 = not known) are those of the new file
         public void Overwritten(Rec r, long size, long time) { Overwritten(r, size, time, 0); }
-        public void Overwritten(Rec r, long size, long time, ulong sum) { lock (gate) { if (closed) return; r.Size = size; r.Time = time; if (Skip(r)) return; Uncheck(r); Again(r); if (needs.Has(r.Sop)) { Do('Q', r.Sop, "", 0); elog.Add('Q', r.Sop, "", "", 0, true); } Wait(r, false); Fine(r); Begin(); long p = Print(r); overs.Set(r.Sop, p, (long)sum); elog.Add('W', r.Sop, "", "", p, (long)sum, true); r.Change(Fixed, Fixed); } }
+        public void Overwritten(Rec r, long size, long time, ulong sum) { if (r.Is(Rec.Mended)) Fixes.Changed(r.Path, Print(size, time), sum); lock (gate) { if (closed) return; r.Size = size; r.Time = time; if (Skip(r)) return; Uncheck(r); Again(r); if (needs.Has(r.Sop)) { Do('Q', r.Sop, "", 0); elog.Add('Q', r.Sop, "", "", 0, true); } Wait(r, false); Fine(r); Begin(); long p = Print(r); overs.Set(r.Sop, p, (long)sum); elog.Add('W', r.Sop, "", "", p, (long)sum, true); r.Change(Fixed, Fixed); } }
         // Hash64 of the whole file that PathOf gives, 0 = not known
-        public ulong SumOf(Rec r) { long v, w; lock (gate) { if (r.Kind == Kind.Clash) return 0; if (edited.Get(r.Sop, out v, out w)) return (ulong)w; return overs.Get(r.Sop, out v, out w) && v == Print(r) ? (ulong)w : 0; } }
+        public ulong SumOf(Rec r) { long v, w; lock (gate) { if (r.Kind == Kind.Clash) return 0; if (edited.Get(r.Sop, out v, out w)) return (ulong)w; if (overs.Get(r.Sop, out v, out w) && v == Print(r)) return (ulong)w; } return r.Is(Rec.Mended) ? Fixes.SumOf(r) : 0; }
         // Reads the whole file and compares it: 1 = right, 0 = wrong, -1 = not known. Throws DmException when it cannot be read
         public int CheckFile(Rec r, string path)
         {
             ulong want = SumOf(r); if (want == 0) return -1; int e; Hash64 h = new Hash64(); byte[] b = new byte[1 << 18]; using (SafeFileHandle f = Win.OpenRead(path, out e)) { if (f.IsInvalid) throw new DmException(Win.Text(e) + ": " + path, e); int n; while ((n = Win.Read(f, b, 0, b.Length)) > 0) h.Add(b, 0, n); } return h.Value == want ? 1 : 0;
         }
-        // The file to send: the corrected copy if there is one. Throws DmException when the image was corrected but the copy is away, because the original has the old values
+        // While Anonymise is on, no page may take the original of an image instead of its anonymised copy. Files with the same ID as another image, and duplicates, never have a copy of their own
+        public bool Exposed(Rec r) { return hiding != 0 && (r.Need || !r.Changed || r.Kind == Kind.Clash); }
+        // The file to send: the corrected copy if there is one. Copies are found by the image ID, so another image with the same ID never gets the copy. Throws DmException when the image was corrected but the copy is away, because the original has the old values
         public string PathOf(Rec r, string root)
         {
-            long i; string to; lock (gate) { if (!edited.Get(r.Sop, out i)) return r.Path; to = roots[(int)((ulong)i >> 48)]; }
+            long i; string to; if (r.Kind == Kind.Clash) return r.Path; lock (gate) { if (!edited.Get(r.Sop, out i)) return r.Path; to = roots[(int)((ulong)i >> 48)]; }
             string p = to.Length == 0 ? "" : Win.Join(to, EditJob.Rel(root, r.Path)); if (p.Length > 0 && Win.Exists(p)) return p; string q = Saved(r.Sop); if (q.Length > 0 && q != p && Same(q, r.Sop)) return q;
             if (p.EndsWith(".dcm", StringComparison.OrdinalIgnoreCase) && Same(p.Substring(0, p.Length - 4), r.Sop)) return p.Substring(0, p.Length - 4);   // .dcm was added to the original afterwards
             throw new DmException("The corrected copy is missing: " + (q.Length > 0 ? q : p));
@@ -370,10 +420,10 @@ namespace Dm
         static bool HasCopy(char op) { return op == 'C' || op == 'M' || op == 'G'; }
         // The typed values first, then their length in the list of corrections, so a power failure never gives a false alarm
         bool SaveTyped(bool hard) { bool y = Typed.Write(hard); long n = Typed.OnDisk; lock (gate) if (!Typed.Broken && n > 0 && (n != typedLen || !Typed.Id.Equals(typedId))) { Begin(); typedId = Typed.Id; typedLen = n; elog.Add('Y', typedId, "", "", n, true); } return y; }
-        bool Save(bool hard) { lock (all) { lock (gate) if (closed) return false; bool h = SaveTyped(hard), a = log.Write(hard), b = elog.Write(hard); lock (gate) if (!closed) Tell(); return a && b && h; } }
+        bool Save(bool hard) { lock (all) { lock (gate) if (closed) return false; bool h = Fixes.Write(hard) & SaveTyped(hard), a = log.Write(hard), b = elog.Write(hard); lock (gate) if (!closed) Tell(); return a && b && h; } }
         public void Flush() { if (Rep != null) Rep.Write(false); Save(false); }
         // True when everything is on the disk itself
         public bool Safe() { bool r = Rep == null || Rep.Write(true); return Save(true) && r; }
-        public void Dispose() { t.Dispose(); lock (gate) { if (closed) return; closed = true; } if (Rep != null) Rep.Dispose(); lock (all) { SaveTyped(true); elog.Write(true); lock (gate) Tell(); log.Dispose(); elog.Dispose(); Typed.Dispose(); } }
+        public void Dispose() { t.Dispose(); lock (gate) { if (closed) return; closed = true; } if (Rep != null) Rep.Dispose(); lock (all) { SaveTyped(true); elog.Write(true); lock (gate) Tell(); log.Dispose(); elog.Dispose(); Typed.Dispose(); Fixes.Dispose(); } }
     }
 }

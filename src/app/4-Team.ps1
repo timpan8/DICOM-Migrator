@@ -6,7 +6,7 @@ $pages += 'Team'; $ui.NavTeam.Add_Checked({ if ($script:page -ne 'Team') { Show-
 $ui.PTeam.Add_SizeChanged({ $w = $ui.PTeam.ActualWidth; foreach ($k in 'TeamOff', 'TeamHelp') { $ui[$k].HorizontalAlignment = 'Left'; $ui[$k].Width = [Math]::Min(900, $w) }; $ui.TeamTwo.Columns = if ($w -ge 620) { 2 } else { 1 } })
 
 # The folders with files that can be sent, and how the other computers reach them
-function Get-TeamRoots { $l = @($cfg.dicom); foreach ($p in $cfg.work, $cfg.copies, $cfg.unpacked) { if ($p -and -not @($l | Where-Object { [Dm.Win]::Inside($p, $_) }).Count) { $l += $p } }; @($l | Where-Object { $_ }) }
+function Get-TeamRoots { $l = @($cfg.dicom); foreach ($p in $cfg.work, $cfg.copies, $cfg.unpacked, $cfg.repaired) { if ($p -and -not @($l | Where-Object { [Dm.Win]::Inside($p, $_) }).Count) { $l += $p } }; @($l | Where-Object { $_ }) }
 function Get-TeamAt([string]$p) { foreach ($x in $cfg.teamat) { if ("$($x.p)" -eq $p) { return "$($x.a)" } }; '' }
 function New-TeamSetup($t, [string]$ae) { $r = @(Get-TeamRoots); New-Object Dm.TeamSetup($team, $cat.Files, $state, [string[]]$r, [string[]]@($r | ForEach-Object { Get-TeamAt $_ }), $t, $ae, $cfg.target, "$($cfg.dicom)|$([int]$cfg.teamjob)") }
 # Used by Start-Sending. The numbers are the same as in Sender, for all computers together
