@@ -382,7 +382,10 @@ namespace Dm
         int Mine { get { int r = Most, f = floodWait + floodOpen; if (f == 0 || r <= 0) return r; return Math.Max(r > 1 || floodLast && Interlocked.Read(ref ready) > 0 ? 1 : 0, r - f); } }
         bool FloodMay(DateTime since) { lock (gate) { int r = Most; if (r <= 0) return false; bool others = Interlocked.Read(ref ready) > 0; return !others || (r > 1 ? floodOpen < r - 1 : !floodLast || (Mono.Now - since).TotalSeconds > 2 * r); } }
         bool AnySeat() { foreach (End e in ends) if (e.Seat.May) return true; return false; }
-        void Sit() { bool on = !Off() && (!Paused && !Shut || floodWait > 0); int n = int.MaxValue; foreach (End e in ends) { e.Seat.Wants = on; n = Math.Min(n, e.Seat.Share); } Part = n; }
+        void Sit() { bool on = !Off() && (!Paused && !Shut || floodWait > 0); int n = int.MaxValue; DateTime now = Mono.Now; bool empty, some = false; lock (gate) empty = OutOpen + floodWait + floodOpen == 0 && (Interlocked.Read(ref ready) == 0 || full.Length > 0 && now < fullAt) && !later.Exists(delegate(RelayImage x) { return x.After <= now; });
+            foreach (End e in ends) { e.Seat.Empty = e.Down ? e.Busy || now < e.At : empty; e.Seat.Wants = on; int k = e.Seat.Share; n = Math.Min(n, k); some |= k > 0; } if (n == 0 && on && some) n = 1; Part = n; }
+        // With several addresses the turns at one of them can be over while they go on at another
+        bool Over(End e) { return ends.Count > 1 && e.Seat.Share == 0; }
         public State Shared; public string Home = "", Homes = ""; public SqlFollow Sql; public bool MayJoin; bool ids;
         // Homes: the folder with what is saved about every DICOM folder. Sql: what other computers do with the open one
         FolderHolds holds = new FolderHolds(); OpenWaits waits = new OpenWaits(""); volatile string news = "";
@@ -669,7 +672,7 @@ namespace Dm
         }
         Assoc Connect(int id, string ae, string first, out End e)
         {
-            e = null; DateTime now = Mono.Now; lock (gate) { for (int i = 0; i < ends.Count && e == null; i++) { End x = ends[(id + i) % ends.Count]; if (!x.Down) e = x; } if (e == null) for (int i = 0; i < ends.Count; i++) { End x = ends[(id + i) % ends.Count]; if (x.Down && !x.Busy && now >= x.At) { e = x; x.Busy = true; break; } } if (e == null) return null; pairs.Add(first); }
+            e = null; DateTime now = Mono.Now; lock (gate) { for (int i = 0; i < ends.Count && e == null; i++) { End x = ends[(id + i) % ends.Count]; if (!x.Down && (ends.Count == 1 || x.Seat.May)) e = x; } for (int i = 0; i < ends.Count && e == null; i++) { End x = ends[(id + i) % ends.Count]; if (!x.Down) e = x; } if (e == null) for (int i = 0; i < ends.Count; i++) { End x = ends[(id + i) % ends.Count]; if (x.Down && !x.Busy && now >= x.At) { e = x; x.Busy = true; break; } } if (e == null) return null; pairs.Add(first); }
             bool sits = false; List<string> p = new List<string>(); p.Add(first); if (first.EndsWith("|" + Assoc.ExplicitVr, StringComparison.Ordinal)) p.Add(first.Substring(0, first.IndexOf('|') + 1) + Assoc.ImplicitVr); lock (gate) foreach (string s in pairs) if (p.Count < 120) p.Add(s); try
             {
                 if (!e.Seat.Enter()) return null; sits = true; Assoc a; int w = e.NoWindow ? 1 : Math.Max(1, Window), ms = Math.Min(plan.Timeout, 30) * 1000; try { a = new Assoc(e.Host, e.Port, plan.Tls, plan.Thumb, plan.Calling, ae, p, ms, w); if (w > 1) e.WindowOk = true; } catch (NoDicom x) { if (w == 1 || e.WindowOk || Sender.TimedOut(x.InnerException)) throw; a = new Assoc(e.Host, e.Port, plan.Tls, plan.Thumb, plan.Calling, ae, p, ms, 1); e.NoWindow = true; }
@@ -718,11 +721,11 @@ namespace Dm
             {
                 while (true)
                 {
-                    x = null; bool rest = Fatal.Length > 0 || Stop || id >= Math.Min(Mine, Math.Min(outFlow.Target, outCap)) || a == null && !AnySeat(); if (!rest) x = Take(ref cur);
+                    x = null; bool rest = Fatal.Length > 0 || Stop || id >= Math.Min(Mine, Math.Min(outFlow.Target, outCap)) || (a == null ? !AnySeat() : Over(e)); if (!rest) x = Take(ref cur);
                     if (x == null)
                     {
                         if (outs.Count > 0) { try { answer(); } catch (Exception ex) { if (!Net(ex)) throw; broken(ex); } continue; } if (cur != null && rest) { lock (gate) cur.Lanes--; cur = null; } if (Off() || ended) return;
-                        if (a != null && (id >= Mine || (Mono.Now - a.Used).TotalSeconds > 8)) close(true); lock (gate) if (ready == 0 || rest) Monitor.Wait(gate, rest ? 100 : 30); else Monitor.Wait(gate, 5); continue;
+                        if (a != null && (id >= Mine || Over(e) || (Mono.Now - a.Used).TotalSeconds > 8)) close(true); lock (gate) if (ready == 0 || rest) Monitor.Wait(gate, rest ? 100 : 30); else Monitor.Wait(gate, 5); continue;
                     }
                     bool sending = false; try
                     {

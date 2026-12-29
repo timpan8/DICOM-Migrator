@@ -2681,7 +2681,7 @@ namespace Dm
     {
         static readonly Dictionary<string, Seats> all = new Dictionary<string, Seats>(StringComparer.OrdinalIgnoreCase); public static volatile int Most = -1;   // the user's limit now, 0 = none. -1: what each of them was started with
         public static volatile int TurnMs = 3000; public static volatile ConcurrentQueue<string> Trace; static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
-        internal readonly List<Seat> L = new List<Seat>(); internal string Name; internal int Open;
+        internal readonly List<Seat> L = new List<Seat>(); internal string Name; internal int Open; internal bool Tight; long nr; internal long Next() { return ++nr; } static long Ms { get { return clock.ElapsedMilliseconds; } }
         public static Seat Join(string host, int port, string who, int most, bool rest) { string k = host.Trim() + ":" + port; Seats s; lock (all) if (!all.TryGetValue(k, out s)) { s = new Seats(); s.Name = k; all[k] = s; } Seat x = new Seat(); x.S = s; x.Who = who; x.Own = most; x.Rest = rest; lock (s.L) s.L.Add(x); return x; }
         public static int OpenAt(string host, int port) { Seats s; lock (all) if (!all.TryGetValue(host + ":" + port, out s)) return 0; lock (s.L) return s.Open; }
         // The user's limit now, for somebody that was started with own. 0 = none
@@ -2690,29 +2690,47 @@ namespace Dm
         internal int Limit() { int m = Most; if (m >= 0) return m; m = 0; foreach (Seat x in L) if (x.Own > 0 && (m == 0 || x.Own < m)) m = x.Own; return m; }
         internal int Share(Seat s)
         {
-            int most = Limit(), n = 0, at = -1; if (most <= 0) return int.MaxValue; foreach (Seat x in L) if (x.Wants && !x.Gone) { if (x == s) at = n; n++; } if (at < 0) return n > 0 ? 0 : most; if (n == 1) return most;
+            int most = Limit(), n = 0, at = -1; Tight = false; if (most <= 0) return int.MaxValue; foreach (Seat x in L) if (x.Wants && !x.Gone) { if (x == s) at = n; n++; } if (at < 0) return n > 0 ? 0 : most; if (n == 1) return most;
             if (most >= n) { int part = most / n; return s.Rest ? most - part * (n - 1) : part; }
-            // Fewer places than those who want one: they take turns, so that nobody waits for ever
-            long slot = clock.ElapsedMilliseconds / Math.Max(1, TurnMs); return (at + n - (int)(slot * most % n)) % n < most ? 1 : 0;
+            Tight = true; return Turn(s, most);
         }
+        // Fewer places than those who want one: they take turns. A turn begins when somebody gets a place, not by the clock: what is on its way when it is over can take longer than a turn to finish.
+        // Whoever has had its turn gives the place back before it can have it again, and the one that has waited longest is next. Nobody gives a place back for nothing: only as many do as there are others that wait
+        int Turn(Seat s, int most)
+        {
+            long now = Ms, turn = Math.Max(1, TurnMs); int held = 0, waits = 0, free = most - Open; foreach (Seat x in L) if (x.Wants && !x.Gone && x.Open > 0) held++;
+            foreach (Seat x in L)
+            {
+                if (!x.Wants || x.Gone || x.Open > 0) continue; if (x.Empty || Before(x, false) >= free) x.Offer = -1; else if (x.Offer < 0) x.Offer = now;
+                else if (now - x.Offer >= turn) { x.Offer = -1; x.Missed = now; x.Nr = Next(); Note(x, "missed"); }   // it was its turn, but it did not take the place. The next one gets it, and for a while nobody gives a place back for its sake
+                if (!x.Empty && (x.Missed < 0 || now - x.Missed >= 10 * turn)) waits++;
+            }
+            if (s.Open == 0) return !s.Empty && Before(s, false) < free ? 1 : 0; int older = Before(s, true); if (held - 1 - older >= most) return 0;   // the limit is lower than it was
+            return now - s.Since >= turn && older < waits - Math.Max(0, most - held) ? 0 : 1;
+        }
+        // How many there are before it: of those that have a place, or of those that wait for one
+        int Before(Seat s, bool open) { int n = 0; foreach (Seat x in L) if (x != s && x.Wants && !x.Gone && x.Open > 0 == open && (open || !x.Empty) && x.Nr < s.Nr) n++; return n; }
+        internal void Took(Seat x) { if (x.Open++ == 0) { x.Nr = Next(); x.Since = Ms; x.Offer = x.Missed = -1; } Open++; }
+        internal void Gave(Seat x, int left) { Open += left - x.Open; x.Open = left; if (left == 0) { x.Nr = Next(); x.Offer = -1; } }
     }
-    // What one job has at one server. Wants: it has something to send now. Rest: gets what is left when the limit cannot be divided evenly
+    // What one job has at one server. Wants: it is running. Empty: right now it could not use a place, because nothing has come yet or the server is down, so nobody takes turns with it. Rest: gets what is left when the limit cannot be divided evenly
     public sealed class Seat
     {
-        internal Seats S; public string Who; public int Own, Open; public bool Rest, Gone; volatile bool wants; int told = -1; public bool Wants { get { return wants; } set { if (wants == value) return; lock (S.L) { wants = value; Seats.Note(this, value ? "wants" : "rests"); } } }
+        internal Seats S; public string Who; public int Own, Open; public bool Rest, Gone; internal long Nr, Since, Offer = -1, Missed = -1; public volatile bool Empty; volatile bool wants; int told = -1; public bool Wants { get { return wants; } set { if (wants == value) return; lock (S.L) { wants = value; if (value && Open == 0) { Nr = S.Next(); Offer = Missed = -1; } Seats.Note(this, value ? "wants" : "rests"); } } }
         public int Share { get { lock (S.L) { int n = S.Share(this); if (n != told) { told = n; Seats.Note(this, "share " + (n == int.MaxValue ? "all" : n.ToString())); } return n; } } }
         bool Fits() { int m = S.Limit(); return m <= 0 || S.Open < m && Open < S.Share(this); }
         public bool May { get { lock (S.L) return Fits(); } }
-        public bool Enter() { lock (S.L) { if (Gone || !Fits()) return false; Open++; S.Open++; Seats.Note(this, "open"); return true; } }
-        public void Leave() { lock (S.L) { if (Open == 0) return; Open--; S.Open--; Seats.Note(this, "close"); if (Gone && Open == 0) S.L.Remove(this); } }
+        public bool Enter() { lock (S.L) { if (Gone || !Fits()) return false; S.Took(this); Seats.Note(this, "open"); return true; } }
+        public void Leave() { lock (S.L) { if (Open == 0) return; S.Gave(this, Open - 1); Seats.Note(this, "close"); if (Gone && Open == 0) S.L.Remove(this); } }
         // For Auto send, whose connections are opened by the ordinary sending: places are taken before it is told that it may use them, and given back when it has no more connections than it may have.
         // A connection that is just being opened is not in open yet, so it is half a second before a place is given back. Returns how many it may have now
-        int calm = -1; internal int Hold(int open)
+        // When turns are taken, one that was never seen open since the place was taken can still be on its way, so it is given a turn to come
+        int calm = -1; bool seen; internal int Hold(int open)
         {
             lock (S.L)
             {
-                int most = S.Limit(), was = Open, may; if (most <= 0) { S.Open += open - Open; Open = open; calm = -1; return int.MaxValue; } may = Share; if (Open <= may) { calm = -1; while (Open < may && S.Open < most) { Open++; S.Open++; } }
-                else if (open >= Open) calm = -1; else if (calm < 0) calm = Environment.TickCount & int.MaxValue; else if ((Environment.TickCount & int.MaxValue) - calm > 500) { int keep = Math.Max(may, open); S.Open += keep - Open; Open = keep; calm = -1; }
+                int most = S.Limit(), was = Open, may; if (most <= 0) { if (Open == 0) Nr = S.Next(); S.Open += open - Open; Open = open; calm = -1; return int.MaxValue; } may = Share; if (Open <= may) { calm = -1; while (Open < may && S.Open < most) { S.Took(this); seen = false; } if (open >= Open) seen = true; }
+                else if (open >= Open) { calm = -1; seen = true; } else if (calm < 0) calm = Environment.TickCount & int.MaxValue; else if ((Environment.TickCount & int.MaxValue) - calm > (seen || !S.Tight ? 500 : Math.Max(500, Seats.TurnMs))) { S.Gave(this, Math.Max(may, open)); calm = -1; }
                 if (Open != was) Seats.Note(this, "holds"); return Math.Min(may, Open);
             }
         }
@@ -14726,7 +14744,10 @@ namespace Dm
         int Mine { get { int r = Most, f = floodWait + floodOpen; if (f == 0 || r <= 0) return r; return Math.Max(r > 1 || floodLast && Interlocked.Read(ref ready) > 0 ? 1 : 0, r - f); } }
         bool FloodMay(DateTime since) { lock (gate) { int r = Most; if (r <= 0) return false; bool others = Interlocked.Read(ref ready) > 0; return !others || (r > 1 ? floodOpen < r - 1 : !floodLast || (Mono.Now - since).TotalSeconds > 2 * r); } }
         bool AnySeat() { foreach (End e in ends) if (e.Seat.May) return true; return false; }
-        void Sit() { bool on = !Off() && (!Paused && !Shut || floodWait > 0); int n = int.MaxValue; foreach (End e in ends) { e.Seat.Wants = on; n = Math.Min(n, e.Seat.Share); } Part = n; }
+        void Sit() { bool on = !Off() && (!Paused && !Shut || floodWait > 0); int n = int.MaxValue; DateTime now = Mono.Now; bool empty, some = false; lock (gate) empty = OutOpen + floodWait + floodOpen == 0 && (Interlocked.Read(ref ready) == 0 || full.Length > 0 && now < fullAt) && !later.Exists(delegate(RelayImage x) { return x.After <= now; });
+            foreach (End e in ends) { e.Seat.Empty = e.Down ? e.Busy || now < e.At : empty; e.Seat.Wants = on; int k = e.Seat.Share; n = Math.Min(n, k); some |= k > 0; } if (n == 0 && on && some) n = 1; Part = n; }
+        // With several addresses the turns at one of them can be over while they go on at another
+        bool Over(End e) { return ends.Count > 1 && e.Seat.Share == 0; }
         public State Shared; public string Home = "", Homes = ""; public SqlFollow Sql; public bool MayJoin; bool ids;
         // Homes: the folder with what is saved about every DICOM folder. Sql: what other computers do with the open one
         FolderHolds holds = new FolderHolds(); OpenWaits waits = new OpenWaits(""); volatile string news = "";
@@ -15013,7 +15034,7 @@ namespace Dm
         }
         Assoc Connect(int id, string ae, string first, out End e)
         {
-            e = null; DateTime now = Mono.Now; lock (gate) { for (int i = 0; i < ends.Count && e == null; i++) { End x = ends[(id + i) % ends.Count]; if (!x.Down) e = x; } if (e == null) for (int i = 0; i < ends.Count; i++) { End x = ends[(id + i) % ends.Count]; if (x.Down && !x.Busy && now >= x.At) { e = x; x.Busy = true; break; } } if (e == null) return null; pairs.Add(first); }
+            e = null; DateTime now = Mono.Now; lock (gate) { for (int i = 0; i < ends.Count && e == null; i++) { End x = ends[(id + i) % ends.Count]; if (!x.Down && (ends.Count == 1 || x.Seat.May)) e = x; } for (int i = 0; i < ends.Count && e == null; i++) { End x = ends[(id + i) % ends.Count]; if (!x.Down) e = x; } if (e == null) for (int i = 0; i < ends.Count; i++) { End x = ends[(id + i) % ends.Count]; if (x.Down && !x.Busy && now >= x.At) { e = x; x.Busy = true; break; } } if (e == null) return null; pairs.Add(first); }
             bool sits = false; List<string> p = new List<string>(); p.Add(first); if (first.EndsWith("|" + Assoc.ExplicitVr, StringComparison.Ordinal)) p.Add(first.Substring(0, first.IndexOf('|') + 1) + Assoc.ImplicitVr); lock (gate) foreach (string s in pairs) if (p.Count < 120) p.Add(s); try
             {
                 if (!e.Seat.Enter()) return null; sits = true; Assoc a; int w = e.NoWindow ? 1 : Math.Max(1, Window), ms = Math.Min(plan.Timeout, 30) * 1000; try { a = new Assoc(e.Host, e.Port, plan.Tls, plan.Thumb, plan.Calling, ae, p, ms, w); if (w > 1) e.WindowOk = true; } catch (NoDicom x) { if (w == 1 || e.WindowOk || Sender.TimedOut(x.InnerException)) throw; a = new Assoc(e.Host, e.Port, plan.Tls, plan.Thumb, plan.Calling, ae, p, ms, 1); e.NoWindow = true; }
@@ -15062,11 +15083,11 @@ namespace Dm
             {
                 while (true)
                 {
-                    x = null; bool rest = Fatal.Length > 0 || Stop || id >= Math.Min(Mine, Math.Min(outFlow.Target, outCap)) || a == null && !AnySeat(); if (!rest) x = Take(ref cur);
+                    x = null; bool rest = Fatal.Length > 0 || Stop || id >= Math.Min(Mine, Math.Min(outFlow.Target, outCap)) || (a == null ? !AnySeat() : Over(e)); if (!rest) x = Take(ref cur);
                     if (x == null)
                     {
                         if (outs.Count > 0) { try { answer(); } catch (Exception ex) { if (!Net(ex)) throw; broken(ex); } continue; } if (cur != null && rest) { lock (gate) cur.Lanes--; cur = null; } if (Off() || ended) return;
-                        if (a != null && (id >= Mine || (Mono.Now - a.Used).TotalSeconds > 8)) close(true); lock (gate) if (ready == 0 || rest) Monitor.Wait(gate, rest ? 100 : 30); else Monitor.Wait(gate, 5); continue;
+                        if (a != null && (id >= Mine || Over(e) || (Mono.Now - a.Used).TotalSeconds > 8)) close(true); lock (gate) if (ready == 0 || rest) Monitor.Wait(gate, rest ? 100 : 30); else Monitor.Wait(gate, 5); continue;
                     }
                     bool sending = false; try
                     {
