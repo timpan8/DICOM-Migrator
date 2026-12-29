@@ -59,3 +59,15 @@ A short message, for example to Microsoft Teams, when a long job is done, has st
 - A page, "Remote connections", where computers are added and removed. It says why a computer does not work, for example that it does not reach the DICOM folder.
 
 Open question: should the program also be able to start itself on another computer? That needs sign-in and administrator rights there.
+
+## 6. Tidier code
+
+**Planned for the version after 0.11.0, before the new functions.** The program looks and works the same afterwards. It is still one file to download, with nothing to install.
+
+1. One statement on each line. Many lines hold several today, which makes the code hard to read and changes hard to follow.
+2. One file for each page, with its look beside its code. Today all pages share one XAML file.
+3. One common check of what may be sent. Send, Auto send, PACS to PACS and the clone all go through it, and so must everything new.
+4. Quick tests for every change, also on GitHub. The long ones are run before a release.
+5. A short guide for developers: where things are, how to build and test, and the rules that must never be broken, such as that the originals are not changed.
+
+One part at a time, with all tests in between and no new functions at the same time.
