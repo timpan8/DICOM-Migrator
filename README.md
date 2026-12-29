@@ -62,6 +62,15 @@ Settings, log and status are kept in `%LOCALAPPDATA%\DICOM-Migrator`. Many compu
 - **Several computers** share only the sending. Scanning and corrections are done on the main computer. It is meant for large jobs. Small ones can take longer than with one computer.
 - **Cloning** never removes anything in the new place, and lists what could not be cloned. If the old PACS limits its answers there can be studies it does not tell about, and the clone then never says that it is done. Do not change the address of a PACS or swap a disk in the middle of a clone.
 
+## Ideas for later
+
+Not decided, and not being built yet. Help is welcome. [Read more](docs/ideas.md)
+
+- **Archive view:** a list like in a PACS over all scanned images, with search, filters and right-click to send, save or show tags.
+- **Receive images:** act as a small PACS, so that a modality can send directly to a folder on this computer.
+- **DICOMweb:** search in, download from and back up a cloud PACS.
+- **Alerts:** a message when a long job is done or needs an answer.
+
 ## For developers
 
 The engine is C# 5 in `src/engine`, compiled at the first start by the compiler that is part of Windows. The window is WPF in `src/app`. This builds the single file:

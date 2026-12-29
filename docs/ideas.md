@@ -1,0 +1,44 @@
+# Ideas for later
+
+Ideas that are written down so they are not forgotten. Nothing here is decided or promised, and nothing is being built yet. Some of it may become a separate, more advanced program, so that this one stays simple.
+
+Do you want to build one of them? Open an [issue](https://github.com/timpan8/DICOM-Migrator/issues) first, so that two people do not do the same work.
+
+## 1. Archive view
+
+A page that works like the list in a PACS, over everything that has been scanned. It is a view of the data and not an image viewer.
+
+- One table with patients, studies, series and images, with fast search, filters and sorting on any column.
+- Right-click one or several rows: send, save to a folder, show tags, export the list.
+- Must stay fast with millions of images. The list of files and the built-in database can be the base.
+- Everything that is held or corrected in the rest of the program must be respected here too.
+
+Open questions: only scanned files, or also search directly in a PACS? Should images that are already sent be shown with where they are?
+
+## 2. Receive images like a small PACS
+
+Turn on a simple receiver, so that a modality or another PACS can send images directly to this computer.
+
+- Settings: AE title, port, and which senders are allowed.
+- Choose what happens with the images: save in a folder, sort into folders by tags, or save and send on to a PACS.
+- An image is confirmed to the sender only when it is safely on the disk. When the disk is almost full, it says no instead of losing images.
+- Can start with Windows, because a receiver that is not running gets nothing.
+- Parts exist: cloning can already receive images, and there are ready functions for sorting into folders.
+
+Open questions: should it only receive, or also answer searches and give images back? Some modalities also want a worklist or a receipt (storage commitment).
+
+## 3. DICOMweb
+
+Work with a cloud PACS over https, in the same way as with an ordinary PACS.
+
+- Search and filter studies (QIDO-RS).
+- Download or back up studies, a part at a time, and continue after a stop (WADO-RS).
+- Perhaps upload (STOW-RS).
+- Sign-in differs between suppliers, and the password or key must be stored protected.
+- Limits in the service must be respected, so that a large backup does not disturb it.
+
+Open questions: which sign-in is needed, and does the service allow a download of the whole archive?
+
+## 4. Alerts
+
+A short message, for example to Microsoft Teams, when a long job is done, has stopped or needs an answer. Off from the start, and never with patient data.
