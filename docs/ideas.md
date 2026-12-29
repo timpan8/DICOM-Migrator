@@ -1,6 +1,6 @@
 # Ideas for later
 
-Ideas that are written down so they are not forgotten. Nothing here is decided or promised, and nothing is being built yet. Some of it may become a separate, more advanced program, so that this one stays simple.
+Ideas that are written down so they are not forgotten. Nothing is being built yet. What is marked **Planned** is meant for the version after 0.11.0, and the rest is not decided. Some of it may become a separate, more advanced program, so that this one stays simple.
 
 Do you want to build one of them? Open an [issue](https://github.com/timpan8/DICOM-Migrator/issues) first, so that two people do not do the same work.
 
@@ -18,6 +18,8 @@ First step: only what has been scanned. Second step: choose a PACS in the same p
 Open question: should images that are already sent be shown with where they are?
 
 ## 2. Receive images like a small PACS
+
+**Planned for the version after 0.11.0.** More may be added to that version before the work begins.
 
 Turn on a simple receiver, so that a modality or another PACS can send images directly to this computer.
 
