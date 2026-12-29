@@ -119,3 +119,13 @@ When the part at the top has got new values and the program has been started on 
 - Settings and status that an account has already can be taken along.
 - Shared settings is the default. It can be turned off for all at the installation, and each person can turn it off under Settings, Program. The shared settings are then copied to that person's own folder, `%LOCALAPPDATA%\DICOM-Migrator`, and changes there are only theirs. The shared ones are left as they are for the others. It can be turned on again.
 - Decided: what is sent, corrected and held is always shared, and that cannot be turned off. Otherwise two persons could send the same images twice, or send images that somebody else has held back.
+
+## 10. No short stops in the window
+
+**Planned for the version after 0.11.0.** A known limit in 0.10.0 and 0.11.0.
+
+With very many files the window can stand still for a short moment, up to about a third of a second on a quiet computer. The goal is under 0.1 seconds in every step, in both versions of PowerShell.
+
+- First find out why, one step at a time. The cause is not known yet.
+- The test for it keeps its limit and fails until the goal is reached.
+- Sending must not become slower.

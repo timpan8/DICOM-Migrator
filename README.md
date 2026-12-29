@@ -74,6 +74,7 @@ Nothing here is being built yet. Help is welcome. [Read more](docs/ideas.md)
 - **Tidier code** (planned for the version after 0.11.0): easier to read, test and help with.
 - **Where the files are** (planned for the version after 0.11.0): all places in one list under Settings, with size, and the settings folder can be moved.
 - **Install for everyone on the computer** (planned for the version after 0.11.0): common settings and status for all accounts.
+- **No short stops in the window** (planned for the version after 0.11.0): it can stand still for a moment with very many files.
 - **Alerts** (perhaps in the version after 0.11.0): a message when a long job is done or needs an answer.
 
 ## For developers
