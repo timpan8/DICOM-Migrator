@@ -83,6 +83,15 @@ One part at a time, with all tests in between and no new functions at the same t
 - An update keeps the part.
 - Never passwords. Do not publish a file with your own addresses and names in it.
 
+A small helper, `Edit-Settings.ps1`, fills it in. It is a file of its own that works without the program running:
+
+- Point out `DICOM-Migrator.ps1`. The helper shows what is in it now.
+- Paste lists from Excel, a mail or a text file: clinic names with their other spellings, PACS and AE titles. One on each line, or in columns.
+- It shows what it understood, and what is wrong or there twice, before anything is saved.
+- It saves the old program file as a copy first, changes only the part at the top, and checks that the program file still works.
+- It can also copy the settings from an older program file to a new one.
+- Same demands as the program: ordinary user, Windows PowerShell 5.1, nothing to install.
+
 It is an addition to the [settings file](settings-file.md), which is better when many computers get their settings from one place.
 
 Open question: are these only the values at the first start, or do they win every time the program starts?

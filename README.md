@@ -70,7 +70,7 @@ Nothing here is being built yet. Help is welcome. [Read more](docs/ideas.md)
 - **Receive images** (planned for the version after 0.11.0): a modality can send directly to this computer, which saves the images or sends them on by rules.
 - **DICOMweb:** search in, download from and back up a cloud PACS.
 - **Several computers** (planned for the version after 0.11.0): see which computers are sending, and turn them on or off in a list.
-- **Own settings at the top of the program file** (planned for the version after 0.11.0): PACS, AE titles and clinics that are always the same.
+- **Own settings at the top of the program file** (planned for the version after 0.11.0): PACS, AE titles and clinics that are always the same, with a small helper that fills them in from pasted lists.
 - **Tidier code** (planned for the version after 0.11.0): easier to read, test and help with.
 - **Alerts** (perhaps in the version after 0.11.0): a message when a long job is done or needs an answer.
 
