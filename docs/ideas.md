@@ -94,4 +94,6 @@ A small helper, `Edit-Settings.ps1`, fills it in. It is a file of its own that w
 
 It is an addition to the [settings file](settings-file.md), which is better when many computers get their settings from one place.
 
-Open question: are these only the values at the first start, or do they win every time the program starts?
+Decided: at the first start the values are written to the local settings, and the program works from those afterwards. Changes in the program are kept.
+
+Open question: what happens when the part at the top is changed on a computer that has started the program before? One way is to ask once, and show what differs.
