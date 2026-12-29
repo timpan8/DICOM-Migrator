@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  DICOM Migrator 0.11.0 - scan, correct, sort and send DICOM files to a PACS.
+  DICOM Migrator 0.11.1 - scan, correct, sort and send DICOM files to a PACS.
 .DESCRIPTION
   This one file is the whole program. Right-click it and choose "Run with PowerShell", or run
     powershell -ExecutionPolicy Bypass -File .\DICOM-Migrator.ps1
@@ -12,7 +12,7 @@
 [CmdletBinding()]
 param([switch]$Child, [string]$DataDir = '', [string]$Settings = '', [switch]$Test, [switch]$Wait, [switch]$FromWindows, [switch]$FromCrash, [int]$WatchFor = 0)   # FromWindows: started by Windows. FromCrash: after a crash. WatchFor: waits for that process to end
 $ErrorActionPreference = 'Stop'
-$AppVersion = '0.11.0'
+$AppVersion = '0.11.1'
 $ScriptPath = $PSCommandPath
 # ---- SETTINGS AS CODE. The text from Settings, Back up settings, takes the place of the next line. It is used on a computer that has no settings yet
 $Preset = ''
@@ -16451,7 +16451,7 @@ function Start-Check([bool]$Then) {
         if ($state.Problem) { Show-Ask 'Sending cannot start' @("$($state.Problem.TrimEnd('.')).", 'The program keeps a list of what has been sent and corrected. Without a list that is whole, wrong images could be sent.', $(if ($state.Problem -match 'disk|space|write') { "Free some space on the disk with $DataDir, then start the program again." } else { 'Do the corrections under Change tags again. The log has the details.' })) 'OK' $null; return }
         if (-not (Test-Checked)) { $script:needGo = $go; Start-Need { $script:goingOn = $script:needGo; Start-Check $true }; return }
     }
-    $used = @(if ($l) { $l.Used } else { $cfg.rae.Trim() | Where-Object { $_ } })
+    $used = @(if ($l) { $l.Used }); if (-not $used.Count -and -not ($Then -and $l)) { $used = @($cfg.rae.Trim() | Where-Object { $_ }) }   # Test works also before any image is known
     if (-not $used.Count) { Show-Error $(if ($cfg.one) { 'All files are in one group. Fill in the AE title that should get them.' } else { 'Fill in an AE title to send to.' }); return }; $names = $null; if ($Then -and $l) { $names = $l.Names }; $script:preThen = $Then; $script:preGo = $go; $script:preMissing = if ($l) { $l.Missing } else { 0 }
     Find-Trial $Then $l
     $pre = New-Object Dm.PreCheck($cfg.dicom, $DataDir, $t, [string[]]$used, $cat, $names, $script:onlyFailed, $(if ($Then -and $l) { $l.Ae }), $(if ($Then -and -not $cfg.one) { Get-NameChanges })); $pre.St = $state; if ($Then) { $pre.Homes = [IO.Path]::Combine($DataDir, 'data'); $pre.Open = Get-Home }; if ($Then -and $sendOnly -and $sendOnly.study) { $pre.Study = $sendOnly.study }; if ($Then -and $l.Images -le $l.Sent -and $sendOnly) { Show-Error "There is nothing left to send for $($sendOnly.name)."; return }
