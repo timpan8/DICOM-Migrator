@@ -106,3 +106,14 @@ When the part at the top has got new values and the program has been started on 
 - It shows how large each place is.
 - It says which ones hold patient data, and that the folder with settings and status must not be deleted in the middle of a job.
 - That folder can be moved to another disk from the window. Today it needs the parameter `-DataDir`. Everything is copied and checked before the old one is removed.
+
+## 9. Install for everyone on the computer
+
+**Planned for the version after 0.11.0.**
+
+- A choice at the installation: only for me, as today, or for everyone on this computer.
+- For everyone: the program is put in Program Files, and settings and status in one common folder, `C:\ProgramData\DICOM-Migrator`. An administrator is needed once, at the installation.
+- All accounts then work with the same settings, and know what is already sent, corrected and held.
+- One at a time. If somebody else has the program open, it says who.
+- Everyone who can sign in to the computer can use it. There is no list of who may. The common folder holds patient data, and the installation says so.
+- Settings and status that an account has already can be taken along.
