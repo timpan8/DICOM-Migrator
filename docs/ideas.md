@@ -97,3 +97,12 @@ It is an addition to the [settings file](settings-file.md), which is better when
 Decided: at the first start the values are written to the local settings, and the program works from those afterwards. Changes in the program are kept.
 
 When the part at the top has got new values and the program has been started on the computer before, it asks once: add them, keep mine, or show what differs. It asks again only when the part is changed the next time.
+
+## 8. Where the program keeps its files, easier to find
+
+**Planned for the version after 0.11.0.**
+
+- The list of places moves from Settings, Program, where it is folded in, to Settings, Folders.
+- It shows how large each place is.
+- It says which ones hold patient data, and that the folder with settings and status must not be deleted in the middle of a job.
+- That folder can be moved to another disk from the window. Today it needs the parameter `-DataDir`. Everything is copied and checked before the old one is removed.
