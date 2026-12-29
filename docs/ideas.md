@@ -34,16 +34,21 @@ Open question: some modalities also want a worklist or a receipt (storage commit
 
 ## 3. DICOMweb
 
-Work with a cloud PACS over https, in the same way as with an ordinary PACS.
+**Planned for the version after 0.11.0.** It is tried out in the prototype first.
 
-- First of all backup: download studies, a part at a time, and continue after a stop (WADO-RS).
-- Search and filter studies directly in the service (QIDO-RS), in the same page as the archive view.
-- Perhaps upload (STOW-RS).
-- Sign-in differs between suppliers. Some use a password or key, which must be stored protected. Others only look at the AE title.
-- Limits in the service must be respected, so that a large backup does not disturb it.
+Fetch and back up images from a PACS over DICOMweb, in the same way as from an ordinary PACS. It is for backup and moving, not for looking at images.
 
-Open question: does the service allow a download of the whole archive?
+- Search and filter studies in the service, choose some or everything that matches, and download them to a folder. The rest of the program then works with them as with any other files.
+- Back up everything: newest first, can be stopped at any time and goes on where it was.
+- Several AE titles or addresses at the same time. The program takes turns between them, and one that does not work does not stop the others.
+- Choose the speed: how many images at a time and at most how many MB per second. It can be changed while the download runs.
+- A study is called complete only when every image the server says it has is on the disk and checked.
+- Works with any DICOMweb server, also those that do not follow the standard in everything. The program finds out what the server can do and adapts.
+- Later perhaps: upload (STOW-RS).
 
+How it should work with servers that differ is in [DICOMweb: how it should work](dicomweb.md).
+
+Open questions: which ways to sign in are needed first (none, user name and password, key), and does the service allow a download of the whole archive?
 ## 4. Alerts
 
 **Perhaps in the version after 0.11.0.** It is tried out in the prototype first, and is built only if it turns out good and simple.
