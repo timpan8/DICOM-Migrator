@@ -71,3 +71,18 @@ Open question: should the program also be able to start itself on another comput
 5. A short guide for developers: where things are, how to build and test, and the rules that must never be broken, such as that the originals are not changed.
 
 One part at a time, with all tests in between and no new functions at the same time.
+
+## 7. Your own settings at the top of the program file
+
+**Planned for the version after 0.11.0.**
+
+- A short and clear part at the very top of `DICOM-Migrator.ps1`, for what is often the same everywhere: PACS with address, port and AE titles, the own AE title, clinic names with their other spellings, folders, access and speed.
+- Easy to edit in Notepad, with an example for each line. Empty means that the program works as usual.
+- A mistake in it is told in plain words with the line, and the program starts anyway.
+- A button that saves the present settings into a copy of the program file, so that nobody has to write it by hand.
+- An update keeps the part.
+- Never passwords. Do not publish a file with your own addresses and names in it.
+
+It is an addition to the [settings file](settings-file.md), which is better when many computers get their settings from one place.
+
+Open question: are these only the values at the first start, or do they win every time the program starts?
