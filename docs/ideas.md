@@ -96,4 +96,4 @@ It is an addition to the [settings file](settings-file.md), which is better when
 
 Decided: at the first start the values are written to the local settings, and the program works from those afterwards. Changes in the program are kept.
 
-Open question: what happens when the part at the top is changed on a computer that has started the program before? One way is to ask once, and show what differs.
+When the part at the top has got new values and the program has been started on the computer before, it asks once: add them, keep mine, or show what differs. It asks again only when the part is changed the next time.
