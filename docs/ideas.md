@@ -49,3 +49,13 @@ Open question: does the service allow a download of the whole archive?
 **Perhaps in the version after 0.11.0.** It is tried out in the prototype first, and is built only if it turns out good and simple.
 
 A short message, for example to Microsoft Teams, when a long job is done, has stopped or needs an answer. Off from the start, and never with patient data.
+
+## 5. Several computers, easier to handle
+
+**Planned for the version after 0.11.0.** It is tried out in the prototype first.
+
+- A box in the menu, "Sending from", that always shows which computers are active.
+- Click it for a list where each computer is ticked on or off, with its state: sends, ready, needs attention or no contact. A computer that is ticked off finishes what it is doing, and the others take the rest.
+- A page, "Remote connections", where computers are added and removed. It says why a computer does not work, for example that it does not reach the DICOM folder.
+
+Open question: should the program also be able to start itself on another computer? That needs sign-in and administrator rights there.
