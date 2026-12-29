@@ -13,31 +13,34 @@ A page that works like the list in a PACS, over everything that has been scanned
 - Must stay fast with millions of images. The list of files and the built-in database can be the base.
 - Everything that is held or corrected in the rest of the program must be respected here too.
 
-Open questions: only scanned files, or also search directly in a PACS? Should images that are already sent be shown with where they are?
+First step: only what has been scanned. Second step: choose a PACS in the same page, search directly in it and download from it. The same table, search and right-click are used for both, and it is always clear which one is shown.
+
+Open question: should images that are already sent be shown with where they are?
 
 ## 2. Receive images like a small PACS
 
 Turn on a simple receiver, so that a modality or another PACS can send images directly to this computer.
 
 - Settings: AE title, port, and which senders are allowed.
-- Choose what happens with the images: save in a folder, sort into folders by tags, or save and send on to a PACS.
+- Choose what happens with the images: save in a folder, sort into folders by tags, or send on. Rules decide, for example by sender, type of image or clinic.
+- It only receives. Others cannot search in it or fetch images from it, so it does not replace a PACS.
 - An image is confirmed to the sender only when it is safely on the disk. When the disk is almost full, it says no instead of losing images.
 - Can start with Windows, because a receiver that is not running gets nothing.
 - Parts exist: cloning can already receive images, and there are ready functions for sorting into folders.
 
-Open questions: should it only receive, or also answer searches and give images back? Some modalities also want a worklist or a receipt (storage commitment).
+Open question: some modalities also want a worklist or a receipt (storage commitment). Is that needed?
 
 ## 3. DICOMweb
 
 Work with a cloud PACS over https, in the same way as with an ordinary PACS.
 
-- Search and filter studies (QIDO-RS).
-- Download or back up studies, a part at a time, and continue after a stop (WADO-RS).
+- First of all backup: download studies, a part at a time, and continue after a stop (WADO-RS).
+- Search and filter studies directly in the service (QIDO-RS), in the same page as the archive view.
 - Perhaps upload (STOW-RS).
-- Sign-in differs between suppliers, and the password or key must be stored protected.
+- Sign-in differs between suppliers. Some use a password or key, which must be stored protected. Others only look at the AE title.
 - Limits in the service must be respected, so that a large backup does not disturb it.
 
-Open questions: which sign-in is needed, and does the service allow a download of the whole archive?
+Open question: does the service allow a download of the whole archive?
 
 ## 4. Alerts
 
