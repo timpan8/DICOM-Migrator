@@ -60,6 +60,8 @@ A short message, for example to Microsoft Teams, when a long job is done, has st
 
 Open question: should the program also be able to start itself on another computer? That needs sign-in and administrator rights there.
 
+Safety: when an image is held, or Anonymise is switched on, while other computers help, they hear it through the shared folder, normally within a second. Images can leave in that time. The goal is that a helping computer asks before every image, without slower sending.
+
 ## 6. Tidier code
 
 **Planned for the version after 0.11.0, before the new functions.** The program looks and works the same afterwards. It is still one file to download, with nothing to install.
