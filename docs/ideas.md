@@ -117,3 +117,5 @@ When the part at the top has got new values and the program has been started on 
 - One at a time. If somebody else has the program open, it says who.
 - Everyone who can sign in to the computer can use it. There is no list of who may. The common folder holds patient data, and the installation says so.
 - Settings and status that an account has already can be taken along.
+- Shared settings is the default. It can be turned off for all at the installation, and each person can turn it off under Settings, Program. The shared settings are then copied to that person's own folder, `%LOCALAPPDATA%\DICOM-Migrator`, and changes there are only theirs. The shared ones are left as they are for the others. It can be turned on again.
+- Proposed: what is sent, corrected and held stays shared even then. Otherwise two persons could send the same images twice, or send images that somebody else has held back.
