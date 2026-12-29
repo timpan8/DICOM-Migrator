@@ -19,7 +19,7 @@ Open question: should images that are already sent be shown with where they are?
 
 ## 2. Receive images like a small PACS
 
-**Planned for the version after 0.11.0.** More may be added to that version before the work begins.
+**Planned for the version after 0.11.0.** More may be added to that version before the work begins. It is tried out in a clickable prototype first.
 
 Turn on a simple receiver, so that a modality or another PACS can send images directly to this computer.
 
@@ -45,5 +45,7 @@ Work with a cloud PACS over https, in the same way as with an ordinary PACS.
 Open question: does the service allow a download of the whole archive?
 
 ## 4. Alerts
+
+**Perhaps in the version after 0.11.0.** It is tried out in the prototype first, and is built only if it turns out good and simple.
 
 A short message, for example to Microsoft Teams, when a long job is done, has stopped or needs an answer. Off from the start, and never with patient data.
