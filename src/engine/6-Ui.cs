@@ -71,7 +71,7 @@ namespace Dm
 
     public sealed class LogRow { public string T { get; set; } public string L { get; set; } public string X { get; set; } public string Word { get { return L == "error" ? "Error" : (L == "warn" ? "Warning" : "Info"); } }
         // The part of the program that wrote it, from the first words
-        static readonly string[][] steps = { new string[] { "Scan", "Scan", "Reading the clinic", "Opening" }, new string[] { "Send", "Sending", "Send again", "Trial round", "Images that", "The PACS kept" }, new string[] { "Verify", "Compared", "Comparing with", "Report" }, new string[] { "Tags", "Saving copies", "Overwriting", "Test run", "Finishing corr", "Starting over", "Tags" }, new string[] { "PACS", "PACS", "New address", "Another PACS", "Changed after", "AE title" }, new string[] { "Export", "Export", "Reading tags", "Saving the list" }, new string[] { "Clone", "Clon", "Batch", "Fetch" }, new string[] { "Program", "DICOM Migrator", "Closed", "Access", "Settings", "The settings", "Several computers", "Update", "Log" } };
+        static readonly string[][] steps = { new string[] { "Scan", "Scan", "Reading the clinic", "Opening" }, new string[] { "Send", "Sending", "Send again", "Trial round", "Images that", "The PACS kept" }, new string[] { "Verify sent images", "Compared", "Comparing with", "Report" }, new string[] { "Tags", "Saving copies", "Overwriting", "Test run", "Finishing corr", "Starting over", "Tags" }, new string[] { "PACS", "PACS", "New address", "Another PACS", "Changed after", "AE title" }, new string[] { "Export", "Export", "Reading tags", "Saving the list" }, new string[] { "Back up PACS", "Back up PACS", "Backing up", "Clon", "Batch", "Fetch" }, new string[] { "Program", "DICOM Migrator", "Closed", "Access", "Settings", "The settings", "Several computers", "Update", "Log" } };
         public static string[] Steps { get { string[] s = new string[steps.Length + 1]; for (int i = 0; i < steps.Length; i++) s[i] = steps[i][0]; s[steps.Length] = "Files"; return s; } }
         public string Step { get { foreach (string[] s in steps) for (int i = 1; i < s.Length; i++) if (X.StartsWith(s[i], StringComparison.Ordinal)) return s[0]; return "Files"; } } }
     // The log: the last lines in the window and one file for every month
@@ -208,7 +208,7 @@ namespace Dm
         public static Fixes Add(Fixes old, List<Rule> rules, Dictionary<string, string> clinic, string saved) { return Add(old, rules, clinic, null, saved, null); }
         // The secret that the codes of anonymised images are made from. Joined: patients with different IDs that the user has said yes to make one of
         public string Secret = ""; public readonly HashSet<string> Joined = new HashSet<string>(StringComparer.Ordinal);
-        public List<Rule> Last { get { return Rules.FindAll(delegate(Rule r) { return r.Set == "anon"; }); } } public string[] Kinds { get { return Anon.Kinds(Rules); } } public string Mark { get { return Anon.Mark(Rules); } }
+        public List<Rule> Last { get { return Rules.FindAll(delegate(Rule r) { return r.Set == "anon"; }); } } public string[] Kinds { get { return Anon.Kinds(Rules); } } public string Mark { get { return Anon.Mark(Rules); } } public bool Old { get { return Kinds.Length > 0 && Mark.Length == 0; } }   // Old: an older version of the program anonymised, and this one removes more
         static bool Uses(List<Rule> l, uint tag) { return l.Exists(delegate(Rule x) { return x.IfTag == tag || x.From == tag; }); }
         // drop: names of clinics that keep the name they have. anon: how to anonymise, empty = not at all, null = as before
         public static Fixes Add(Fixes old, List<Rule> rules, Dictionary<string, string> clinic, IEnumerable<string> drop, string saved, string[] anon)
@@ -461,9 +461,19 @@ namespace Dm
         // data: where the status is saved. names: the clinic names whose images will be sent, null when only the connection is tested
         public long Held; public State St; public string Study;   // Study: only this one
         public PreCheck(string root, string data, Target t, string[] aes, Catalog cat, ICollection<string> names, bool onlyFailed, Dictionary<string, string> ae, Dictionary<string, string> rename) { failed = onlyFailed; this.ae = ae; this.rename = rename; this.root = root; this.data = data; this.t = t; this.aes = aes; this.cat = cat; this.names = names; Title = "Checking"; }
+        // What is held or corrected in the other DICOM folders. Send works with the open folder, so it is only told. Homes: where that is saved, Open: the folder for the open one
+        public string Homes = "", Open = ""; public long Away; FolderHolds away; string awayBad = "";
+        void Look() { try { away = FolderHolds.Of(Homes, Open, false, delegate() { return Stop; }); } catch (Exception e) { awayBad = e.Message; } }
+        void Tell()
+        {
+            if (awayBad.Length > 0) { Add("Other DICOM folders", awayBad, "warn"); return; } if (away == null || away.Count == 0) return; List<string> l = new List<string>();
+            foreach (Rec r in cat.For(names)) { if (Stop) return; if (!r.Ok || r.Dup || r.Sent || failed && !r.Error || r.Need || Study != null && !Home.InStudy(r, Study)) continue; string w = away.Where(r.Sop); if (w.Length == 0 || away.Corrected(r.Sop) && St != null && r.Changed && St.SumOf(r) != 0 && St.SumOf(r) == away.Sum(r.Sop)) continue; Away++; if (!l.Contains(w)) l.Add(w); }
+            if (Away > 0) Add("Other DICOM folders", Away.ToString("N0", CultureInfo.InvariantCulture) + (Away == 1 ? " image is" : " images are") + " held or corrected in another DICOM folder: " + string.Join(", ", l.Take(3).ToArray()) + (l.Count > 3 ? " and " + (l.Count - 3) + " more" : "") + ". " + (Away == 1 ? "It is" : "They are") + " sent as in this folder", "warn");
+        }
         void Add(string a, string b, string l) { lock (Checks) Checks.Add(new Check(a, b, l)); }
         protected override void Run()
         {
+            Thread side = null; if (cat != null && names != null && Homes.Length > 0) { side = new Thread(Look); side.IsBackground = true; side.Start(); }
             Dictionary<string, long> per = new Dictionary<string, long>(StringComparer.Ordinal); int broken = cat == null ? 0 : cat.Broken; if (cat != null) pairs = cat.Pairs(); if (cat != null && names != null) foreach (Rec r in cat.For(names)) if (r.Ok && !r.Dup && !r.Sent && (!failed || r.Error) && (Study == null || Home.InStudy(r, Study))) { if (St != null && St.NeedCount > 0 && !string.IsNullOrEmpty(St.WhyNeed(r))) { Held++; continue; } Left++; LeftBytes += r.Size; string a; string name = r.M == null ? "" : r.M.Place; if (ae != null) { if (!ae.TryGetValue(name, out a)) a = "?"; long k; per.TryGetValue(a, out k); per[a] = k + 1; } if (rename != null && !r.Changed && rename.ContainsKey(name)) Uncorrected++; }
             if (per.Count > 0) { List<string> w = per.OrderByDescending(delegate(KeyValuePair<string, long> k) { return k.Value; }).Take(4).Select(delegate(KeyValuePair<string, long> k) { return k.Key + " gets " + k.Value.ToString("N0", CultureInfo.InvariantCulture) + (k.Value == 1 ? " image" : " images"); }).ToList(); if (per.Count > 4) w.Add((per.Count - 4) + " more AE titles get the rest"); Who = string.Join(", ", w) + "."; }
             string e = root.Length == 0 ? "" : Win.Access(root, false); if (root.Length > 0) Add("DICOM folder", e.Length == 0 ? "Can be read" : e + ". Check that the disk or share is connected", e.Length == 0 ? "ok" : "bad");
@@ -474,6 +484,7 @@ namespace Dm
                 bool down = worst != null && worst.Text != "AE title"; if (down) Interlocked.Increment(ref bad); res[i] = down ? worst.Detail : (no.Count > 0 ? worst.Detail : "Ready"); if (down) Add("PACS " + n.Address, worst.Detail, t.Nodes.Count > 1 ? "warn" : "bad"); else if (no.Count > 0) Add("PACS " + n.Address, worst.Detail + (no.Count > 1 ? " and " + (no.Count - 1) + " more" : ""), no.Count == aes.Length ? "bad" : "warn"); else Add("PACS " + n.Address, "Answers and accepts " + (aes.Length == 1 ? "the AE title" : "all AE titles (" + aes.Length + ")"), "ok");
             }); NodeState.AddRange(res); if (bad == t.Nodes.Count && bad > 1) Add("PACS", "No server answers", "bad");
             Add("Files", broken > 0 ? (broken == 1 ? "1 broken file is" : broken.ToString("N0", CultureInfo.InvariantCulture) + " broken files are") + " left out" : "No broken files", broken > 0 ? "warn" : "ok"); Add("Computer", "Does not fall asleep. Windows Update can still restart it", (LeftBytes + Left * 2e5) / 5e7 > 86400 ? "warn" : "ok");
+            if (side != null) { side.Join(); if (!Stop) Tell(); }
         }
     }
 
@@ -495,7 +506,7 @@ namespace Dm
         public static string Cure(string why)
         {
             string w = why.ToLowerInvariant(); Func<string, bool> has = delegate(string x) { return w.Contains(x); };
-            if (has("send again")) return ""; if (has("corrected copy") || has("changed copy")) return "Choose Finish corrections. Then send again.";
+            if (has("send again")) return ""; if (has("by an older version")) return "Save the copies again under Change tags with Anonymise on, or choose Remove the copies there."; if (has("corrected copy") || has("changed copy")) return "Choose Finish corrections. Then send again.";
             if (has("out of space") || has("a700") || has("out of resources")) return "Free some space in the PACS, then send again."; if (has("ae title")) return "Add the AE title in the PACS, or change it in the list, then send again.";
             if (has("not found") || has("cannot be opened") || has("access denied") || has("in use") || has("disk")) return "Check the disk or share with the files, then send again."; if (has("does not accept") || has("does not support") || has("no server can") || has("not supported")) return "The PACS cannot store this kind of image. Ask the supplier of the PACS.";
             if (has("already has")) return "Nothing to do if it is the same image."; if (has("answer") || has("connect") || has("network") || has("time") || has("abort")) return "Check that the PACS is running, then send again."; if (has("changed since") || has("cut off") || has("damaged")) return "Scan the files again."; return "Send again. If it does not help, ask the supplier of the PACS.";

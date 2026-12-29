@@ -136,3 +136,12 @@ With very many files the window can stand still for a short moment, up to about 
 - First find out why, one step at a time. The cause is not known yet.
 - The test for it keeps its limit and fails until the goal is reached.
 - Sending must not become slower.
+
+## 11. Small gaps in 0.11.0
+
+**Planned for the version after 0.11.0.**
+
+- Anonymise in one DICOM folder, sending from another that has the same files: Send should warn at once, not only when the copies are saved.
+- Copies that were anonymised with 0.10.0 and are opened as a DICOM folder of their own should be recognised and held.
+- A second start while the first window is still opening should wait longer before it says that the program is already open.
+- PACS to PACS can ask about several studies in one question, or on connections that are open already. Then it needs fewer connections.

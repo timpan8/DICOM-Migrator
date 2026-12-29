@@ -23,18 +23,18 @@ namespace Dm
         readonly string source; readonly List<string> mine = new List<string>(); readonly ConcurrentDictionary<string, int> seen = new ConcurrentDictionary<string, int>(StringComparer.Ordinal); public Ground(string source) { this.source = source; }
         public void Add(string dir)
         {
-            if (source.Length > 0 && (Files.In(dir, source) || Files.In(source, dir))) throw new DmException("The server that is cloned is only read. Choose a folder that is not in it: " + dir); lock (mine) if (!mine.Contains(dir)) mine.Add(dir);
+            if (source.Length > 0 && (Files.In(dir, source) || Files.In(source, dir))) throw new DmException("The server that is backed up is only read. Choose a folder that is not in it: " + dir); lock (mine) if (!mine.Contains(dir)) mine.Add(dir);
         }
         // A name says nothing about where a folder really is: a link in the folders of the clone can lead into the source. So every folder on the way down is looked at, and again after half a second
         void Straight(string dir, string root)
         {
-            dir = dir.TrimEnd('\\'); int t; if (seen.TryGetValue(dir, out t) && unchecked((uint)(Environment.TickCount - t)) < 500) return; if (dir.Length <= root.Length) { if (source.Length > 0 && (Files.In(root, source) || Files.In(source, root))) throw new DmException("This folder leads to the server that is cloned, which is only read. Nothing is changed there: " + root); dir = root; }
+            dir = dir.TrimEnd('\\'); int t; if (seen.TryGetValue(dir, out t) && unchecked((uint)(Environment.TickCount - t)) < 500) return; if (dir.Length <= root.Length) { if (source.Length > 0 && (Files.In(root, source) || Files.In(source, root))) throw new DmException("This folder leads to the server that is backed up, which is only read. Nothing is changed there: " + root); dir = root; }
             else { Straight(Win.Parent(dir), root); if (Win.IsLink(dir)) throw new DmException("This folder is a link to another place, so nothing is changed there. Remove the link or choose another folder: " + dir); if (!Win.Exists(dir)) return; } if (seen.Count > 20000) seen.Clear(); seen[dir] = Environment.TickCount;
         }
         // The file is a link to another file, so it is no copy. Files that the server has packed (deduplication) look like links but are not
         public static bool Linked(string p) { if (!Win.IsLink(p)) return false; string a = Win.Real(p), d = Win.Real(Win.Parent(p)); return a.Length == 0 || d.Length == 0 || !string.Equals(a, Win.Join(d, p.Substring(p.LastIndexOf('\\') + 1)), StringComparison.OrdinalIgnoreCase); }
         void Check(string p) { Check(p, false); }
-        void Check(string p, bool itself) { string at = null; bool ok = false; lock (mine) foreach (string m in mine) if (Win.Inside(p, m)) { ok = true; if (at == null || m.Length < at.Length) at = m; } if (!ok || ("\\" + p + "\\").IndexOf("\\..\\", StringComparison.Ordinal) >= 0 || source.Length > 0 && Win.Inside(p, source)) throw new DmException("This is not a folder of the clone, so nothing is changed there: " + p); Straight(itself ? p : Win.Parent(p), at.TrimEnd('\\')); }
+        void Check(string p, bool itself) { string at = null; bool ok = false; lock (mine) foreach (string m in mine) if (Win.Inside(p, m)) { ok = true; if (at == null || m.Length < at.Length) at = m; } if (!ok || ("\\" + p + "\\").IndexOf("\\..\\", StringComparison.Ordinal) >= 0 || source.Length > 0 && Win.Inside(p, source)) throw new DmException("This is not a folder of the backup, so nothing is changed there: " + p); Straight(itself ? p : Win.Parent(p), at.TrimEnd('\\')); }
         public NewFile New(string tmp, long size) { Check(tmp); return new NewFile(tmp, size); }
         public void Folder(string p) { Check(p, true); Win.MakeDir(p); }
         public int Remove(string p) { Check(p); return Win.Delete(p); }
@@ -115,7 +115,7 @@ namespace Dm
         public int Nr; public long First, Last; internal long[] Some; public Phase Phase; public long Files, Bytes;   // Files, Bytes: what is planned. Some: only these, when files are fetched again
         public long Got, GotBytes, Up, UpBytes, Left, LeftBytes, Failed, Changed, Held; public bool Approved; public string Note = "", Waits = "";   // Waits: why the last upload left the whole batch here
           // Got: fetched and checked. Up: confirmed in the new place. Left: still on this computer
-        internal List<CFile> L; internal Ledger Log; internal HashSet<string> Taken; internal HashSet<long> Ready; internal bool Own;   // Own: the status file says that it is of this batch in this clone
+        internal List<CFile> L; internal Ledger Log; internal HashSet<string> Taken; internal HashSet<long> Ready; internal bool Own;   // Own: the status file says that it is of this batch in this backup
           // Ready: things in the list that are done with
         public string Folder { get { return "Batch " + Nr; } }
     }
@@ -131,7 +131,7 @@ namespace Dm
     public sealed class Clone : IDisposable
     {
         sealed class Block { public long At, First, N, Bytes, Files; }
-        public readonly string Home; public ClonePlan Plan; Ledger main; readonly List<Block> blocks = new List<Block>(); readonly object gate = new object(); long listEnd; internal readonly List<CloneBatch> All = new List<CloneBatch>(); readonly Dictionary<long, List<MissRow>> misses = new Dictionary<long, List<MissRow>>(); readonly List<string> badDirs = new List<string>(); internal KeyMap Sops;   // Sops: IDs that have been cloned and what they contained
+        public readonly string Home; public ClonePlan Plan; Ledger main; readonly List<Block> blocks = new List<Block>(); readonly object gate = new object(); long listEnd; internal readonly List<CloneBatch> All = new List<CloneBatch>(); readonly Dictionary<long, List<MissRow>> misses = new Dictionary<long, List<MissRow>>(); readonly List<string> badDirs = new List<string>(); internal KeyMap Sops;   // Sops: IDs that have been copied and what they contained
         public long Items, Files, Bytes, Next, Added; public int Round; public double Guess; public bool Listed; public DateTime ListedAt; public string Problem { get { return main.Problem.Length > 0 ? main.Problem : ""; } } public string Damage = "";   // Damage: told once when the clone is opened
         // Guess: seconds that fetching will take, from a short measurement. Round: how many times the server has been listed. Added: new files in the last list
         string ListFile { get { return Win.Join(Home, "list.dat"); } }
@@ -141,7 +141,7 @@ namespace Dm
         }
         public static bool Exists(string home) { return System.IO.File.Exists(Win.Join(home, "plan.txt")); }
         // Nothing is saved in the server that is cloned, not even the status
-        void Apart() { if (!Plan.Dicom && Plan.Folder.Length > 0 && Dm.Files.In(Home, Plan.Folder)) throw new DmException("The server that is cloned is only read, but the status of the clone would be saved in it: " + Home); }
+        void Apart() { if (!Plan.Dicom && Plan.Folder.Length > 0 && Dm.Files.In(Home, Plan.Folder)) throw new DmException("The server that is backed up is only read, but the status of the backup would be saved in it: " + Home); }
         public void SavePlan() { Apart(); Plan.Id = Id.ToString(); Plan.Save(Win.Join(Home, "plan.txt")); }
 
         // ---- who the server (F) and the new place (T) are. Half a clone in one PACS and half in another would look complete, so what has been used is remembered
@@ -162,16 +162,16 @@ namespace Dm
         // "" or why this may be another one. A PACS can get or lose an address, but one has to be the same. A new clinic is no difference
         internal string Other(char q, string[] now)
         {
-            string[] was; lock (who) who.TryGetValue(q, out was); string what = now[0] == "folder" ? "folder" : "PACS", end = q == 'F' ? " than the one that this clone is made from" : " than the one that this clone uploads to"; if (was == null) return q == 'T' ? Sum("Up") == 0 ? "" : "It is not known where this clone has uploaded, because its status was damaged. This may be another " + what + ": " + Name(now) : Listed ? "It is not known what this clone was made from, because its status was damaged. This may be another " + what + ": " + Name(now) : "";
+            string[] was; lock (who) who.TryGetValue(q, out was); string what = now[0] == "folder" ? "folder" : "PACS", end = q == 'F' ? " than the one that this backup is made from" : " than the one that this backup uploads to"; if (was == null) return q == 'T' ? Sum("Up") == 0 ? "" : "It is not known where this backup has uploaded, because its status was damaged. This may be another " + what + ": " + Name(now) : Listed ? "It is not known what this backup was made from, because its status was damaged. This may be another " + what + ": " + Name(now) : "";
             bool same = was[0] == now[0] && string.Equals(was[1], now[1], now[0] == "folder" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal); if (same && now[0] == "pacs") { same = was[2].Split(' ').Intersect(now[2].Split(' ')).Any(); for (int i = 3; same && i + 1 < now.Length; i += 2) { string a = Ae(was, now[i]); if (a != null && a != now[i + 1]) return "The AE title of " + now[i] + " was " + a + " and is now " + now[i + 1] + ". This may be another PACS" + end; } }
             return same ? "" : "This may be another " + what + end + ". Before: " + Name(was) + ". Now: " + Name(now);
         }
         internal string[] From() { return Plan.Dicom ? new string[] { "pacs", Plan.Server.Called, (Plan.Server.Host + ":" + Plan.Server.Port.ToString(CultureInfo.InvariantCulture)).ToLowerInvariant() } : new string[] { "folder", Plan.Folder.TrimEnd('\\') }; }
-        internal const string Ask = ". Nothing has been done. Confirm that it is the same one, or start a new clone";
+        internal const string Ask = ". Nothing has been done. Confirm that it is the same one, or start a new backup";
 
         // ---- the list
-        internal Key Id;   // of this clone, in all its files
-        void Foreign(string file) { throw new DmException("This file belongs to another clone: " + file + ". Put the right file back, or remove the clone here and start it again"); }
+        internal Key Id;   // of this backup, in all its files
+        void Foreign(string file) { throw new DmException("This file belongs to another backup: " + file + ". Put the right file back, or remove the backup here and start it again"); }
         void Load(string said)
         {
             main.Read(delegate(byte[] b, int n)
@@ -196,7 +196,7 @@ namespace Dm
             if (Id.Equals(none)) { if (Listed || All.Count > 0) Foreign(main.File); Id = Key.New(); Id.Add(Guid.NewGuid().ToString("N")); main.Add(delegate(Pen p) { p.Byte('N'); p.Key(Id); }); main.Write(true); } SavePlan();
             if (!Listed) { listEnd = 0; Next = 0; } else if (main.Damaged) More(); Index(); if (!Listed && All.Count > 0) Lost(); if (main.Damaged) foreach (CloneBatch b in All) if (b.Some == null ? b.Last > Items : b.Some.Length > 0 && b.Some.Max() >= Items) Lost(); foreach (CloneBatch b in All) if (b.Phase != Phase.Done) Open(b); if (main.Damaged) { Damage = Hurt; Audit(); if (Listed) { Added = Math.Max(1, Added); main.Add(delegate(Pen p) { PutList(p); p.Byte('H'); }); main.Write(true); } }
         }
-        const string Hurt = "The status of the clone was damaged. What is not certain is fetched and uploaded again. Files that are already in the new place are recognized and not copied twice.";
+        const string Hurt = "The status of the backup was damaged. What is not certain is fetched and uploaded again. Files that are already in the new place are recognized and not copied twice.";
         // The status does not say for certain how long the list is. Every whole part that follows belongs to it: what is there twice or too early does no harm, but what is cut off would be forgotten
         void More() { if (!System.IO.File.Exists(ListFile)) return; using (FileStream f = new FileStream(ListFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096)) { byte[] b = null; int n; f.Position = listEnd; while (f.Position < f.Length && Pen.Next(f, ref b, out n)) listEnd = f.Position; } }
         // The status has a hole. Everything in the list that no batch knows about is put on the list of files to fetch again
@@ -208,7 +208,7 @@ namespace Dm
                 List<CFile> l = b.L; if (l == null) { string file = FileOf(b); if (!System.IO.File.Exists(file)) continue; CloneBatch t = new CloneBatch(); t.L = new List<CFile>(); t.Ready = new HashSet<long>(); t.Nr = b.Nr; using (Ledger x = new Ledger(file)) ReadOne(t, x, null); if (!t.Own) continue; l = t.L; }
                 foreach (CFile f in l) if (f != null && !f.Is(CFile.Lost) && f.Item < Items) { if (!Plan.Dicom) { ok[(int)f.Item] = true; continue; } int n; images.TryGetValue(f.Item, out n); images[f.Item] = n + 1; }
             }
-            foreach (long i in misses.Keys) if (i < Items) ok[(int)i] = true; foreach (CloneItem x in Read(0, Math.Min(Next, Items))) { if (ok[(int)x.Nr]) continue; int n; if (x.Study != null && images.TryGetValue(x.Nr, out n) && x.Study.Images > 0 && n >= x.Study.Images) continue; Miss(x.Nr, "Not certain", x.Rel, "The status was damaged, so it is not known whether this was cloned", true); }
+            foreach (long i in misses.Keys) if (i < Items) ok[(int)i] = true; foreach (CloneItem x in Read(0, Math.Min(Next, Items))) { if (ok[(int)x.Nr]) continue; int n; if (x.Study != null && images.TryGetValue(x.Nr, out n) && x.Study.Images > 0 && n >= x.Study.Images) continue; Miss(x.Nr, "Not certain", x.Rel, "The status was damaged, so it is not known whether this was copied", true); }
         }
         internal static string Str(byte[] b, ref int p) { string s = Pack.Get(b, p); p = Pack.Next(b, p); return s; }
         CloneBatch Of(int nr) { return All.Find(delegate(CloneBatch b) { return b.Nr == nr; }); }
@@ -218,7 +218,7 @@ namespace Dm
             blocks.Clear(); Items = Files = Bytes = 0; if (!System.IO.File.Exists(ListFile)) { if (listEnd > 0) Lost(); return; }
             using (FileStream f = new FileStream(ListFile, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 4096)) { if (f.Length < listEnd) { Lost(); return; } if (f.Length > listEnd) f.SetLength(listEnd); byte[] h = new byte[40]; for (long at = 0; at < listEnd; ) { f.Position = at; if (f.Read(h, 0, 40) < 40) { Lost(); return; } Note(at, BitConverter.ToInt64(h, 16), BitConverter.ToInt64(h, 24), BitConverter.ToInt64(h, 32)); at += 16 + (uint)BitConverter.ToInt32(h, 4); } }
         }
-        void Lost() { throw new DmException("The list of the clone is damaged: " + ListFile + ". Remove the clone here and start it again. Files that are already in the new place are recognized and not copied twice"); }
+        void Lost() { throw new DmException("The list of the backup is damaged: " + ListFile + ". Remove the backup here and start it again. Files that are already in the new place are recognized and not copied twice"); }
         void Note(long at, long n, long bytes, long files) { Block b = new Block(); b.At = at; b.First = Items; b.N = n; b.Bytes = bytes; b.Files = files; blocks.Add(b); Items += n; Bytes += bytes; Files += files; }
         // Adds to the list. Every part begins with how much there is in it
         internal sealed class Writer : IDisposable
@@ -283,7 +283,7 @@ namespace Dm
         internal void Open(CloneBatch b)
         {
             b.L = new List<CFile>(); b.Ready = new HashSet<long>(); b.Taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase); b.Log = new Ledger(FileOf(b)); ReadOne(b, b.Log, null);
-            // The status of another clone or another batch says nothing about these files. It is put aside, and everything in the batch begins again
+            // The status of another backup or another batch says nothing about these files. It is put aside, and everything in the batch begins again
             if (!b.Own) { bool hurt = b.Log.Damaged; b.Log.Dispose(); string file = FileOf(b); if (new FileInfo(file).Length > 0) { System.IO.File.Move(file, file + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".other"); Damage = Hurt; } else { if (hurt || b.Got > 0) Damage = Hurt; System.IO.File.Delete(file); } b.L.Clear(); b.Ready.Clear(); b.Got = 0; b.Log = Fresh(b); b.Phase = Phase.Fetching; b.Approved = false; Save(b); } b.L.RemoveAll(delegate(CFile f) { return f == null; }); long said = b.Got; Count(b); foreach (CFile f in b.L) if (!f.Is(CFile.Lost)) b.Taken.Add(f.Rel);
             if (b.Log.Damaged || b.Phase != Phase.Fetching && b.Got < said) { b.Phase = Phase.Fetching; b.Approved = false; b.Ready.Clear(); Damage = Hurt; Save(b); }   // what is missing in the status is fetched again, the rest is kept
         }
@@ -297,7 +297,7 @@ namespace Dm
             b.Log.Add(delegate(Pen p) { p.Byte(op); p.Var((ulong)f.N); if ("CUW".IndexOf(op) >= 0) p.Str(s); if ("CAK".IndexOf(op) >= 0) p.Key(k); });
         }
         internal static void Finished(CloneBatch b, long item) { lock (b) b.Ready.Add(item); b.Log.Add(delegate(Pen p) { p.Byte('S'); p.Var((ulong)item); }); }
-        // The IDs of everything that has been cloned: what a PACS already has from us, and what has been fetched from a PACS
+        // The IDs of everything that has been copied: what a PACS already has from us, and what has been fetched from a PACS
         internal void LoadSops() { if (Sops != null) return; KeyMap m = new KeyMap(true); CloneBatch[] l; lock (gate) l = All.ToArray(); foreach (CloneBatch b in l) { if (b.L != null) { foreach (CFile f in b.L) Learn(m, f); continue; } string file = FileOf(b); if (!System.IO.File.Exists(file)) continue; CloneBatch t = new CloneBatch(); t.L = new List<CFile>(); t.Ready = new HashSet<long>(); t.Nr = b.Nr; using (Ledger x = new Ledger(file)) ReadOne(t, x, null); if (!t.Own) continue; foreach (CFile f in t.L) if (f != null) Learn(m, f); } Sops = m; }
         void Learn(KeyMap m, CFile f) { if (f.Sop.Length > 0 && !f.Is(CFile.Lost) && (Plan.Dicom || f.Is(CFile.Confirmed))) m.Set(Fetcher.KeyOf(f.Sop), (long)f.Sum.A); }
 
@@ -305,12 +305,12 @@ namespace Dm
         void Put(MissRow m) { List<MissRow> l; if (!misses.TryGetValue(m.Item, out l)) misses[m.Item] = l = new List<MissRow>(1); l.RemoveAll(delegate(MissRow x) { return x.Path == m.Path; }); l.Add(m); }
         void Drop(long item) { misses.Remove(item); }
         internal void Miss(long item, string what, string path, string why) { Miss(item, what, path, why, false); }
-        void Miss(long item, string what, string path, string why, bool many) { MissRow m = new MissRow(); m.Item = item; m.What = what; m.Path = path; m.Why = why; lock (gate) { Put(m); if (!many && misses.Count > 200000) throw new DmException("More than 200,000 files could not be read. Check the access to the server before the clone goes on. The last answer was: " + why); } main.Add(delegate(Pen p) { p.Byte('X'); p.Var((ulong)item); p.Str(what); p.Str(path); p.Str(why); }); }
+        void Miss(long item, string what, string path, string why, bool many) { MissRow m = new MissRow(); m.Item = item; m.What = what; m.Path = path; m.Why = why; lock (gate) { Put(m); if (!many && misses.Count > 200000) throw new DmException("More than 200,000 files could not be read. Check the access to the server before the backup goes on. The last answer was: " + why); } main.Add(delegate(Pen p) { p.Byte('X'); p.Var((ulong)item); p.Str(what); p.Str(path); p.Str(why); }); }
         internal void Found(long item) { lock (gate) { if (!misses.ContainsKey(item)) return; Drop(item); } main.Add(delegate(Pen p) { p.Byte('G'); p.Var((ulong)item); }); }
         internal bool Missed(long item) { lock (gate) return misses.ContainsKey(item); }
         internal long[] MissItems() { lock (gate) return misses.Keys.OrderBy(delegate(long x) { return x; }).ToArray(); }
         public int MissCount { get { lock (gate) { int n = 0; foreach (List<MissRow> l in misses.Values) n += l.Count; return n; } } } public int BadFolders { get { lock (gate) return badDirs.Count; } }
-        // Everything that is not cloned, with the reason. The list can be long, so at most max rows
+        // Everything that is not copied, with the reason. The list can be long, so at most max rows
         public List<MissRow> Problems(int max)
         {
             List<MissRow> o = new List<MissRow>(); lock (gate)
@@ -338,7 +338,7 @@ namespace Dm
     }
 
     // Opens a clone without freezing the window
-    public sealed class CloneOpen : Job { readonly string home; public Clone C; public CloneOpen(string home) { this.home = home; Title = "Opening the clone"; } protected override void Run() { C = new Clone(home, null); } }
+    public sealed class CloneOpen : Job { readonly string home; public Clone C; public CloneOpen(string home) { this.home = home; Title = "Opening the backup"; } protected override void Run() { C = new Clone(home, null); } }
     // Makes the list of everything the server has, or looks for what is new. Nothing is fetched
     public sealed class CloneList : Job
     {
@@ -351,7 +351,7 @@ namespace Dm
         {
             string other = Other(); if (other.Length > 0 && !Accept) throw new DmException(other + Clone.Ask); string[] from = c.From(); if (other.Length > 0) c.Meet('F', from);
             bool ok = false, first = !c.Listed; using (w = new Clone.Writer(c)) try { if (c.Listed) known = c.Known(); if (c.Plan.Dicom) Server(); else Folders(); if (!Stop) { w.Flush(); ok = true; } } finally { if (!ok) { w.Dispose(); c.Undo(w.Start); } }
-            CloneHooks.Hit("list"); if (ok) { c.Meet('F', from); Now = "Measuring the speed"; double g = c.Plan.Dicom || !first ? c.Guess : Measure(); if (links > 0) Log.Enqueue("warn|" + links + " links to other folders are not followed"); c.SaveList(c.Round + 1, added, g, bad); if (bad.Count > 0) Log.Enqueue("error|" + bad.Count + " places could not be listed. What is there is not cloned"); Log.Enqueue("info|" + (c.Round == 1 ? "The list has " + c.Items.ToString("N0", CultureInfo.InvariantCulture) + (c.Plan.Dicom ? " studies" : " files") : added.ToString("N0", CultureInfo.InvariantCulture) + " new since the last list")); }
+            CloneHooks.Hit("list"); if (ok) { c.Meet('F', from); Now = "Measuring the speed"; double g = c.Plan.Dicom || !first ? c.Guess : Measure(); if (links > 0) Log.Enqueue("warn|" + links + " links to other folders are not followed"); c.SaveList(c.Round + 1, added, g, bad); if (bad.Count > 0) Log.Enqueue("error|" + bad.Count + " places could not be listed. What is there is not copied"); Log.Enqueue("info|" + (c.Round == 1 ? "The list has " + c.Items.ToString("N0", CultureInfo.InvariantCulture) + (c.Plan.Dicom ? " studies" : " files") : added.ToString("N0", CultureInfo.InvariantCulture) + " new since the last list")); }
         }
         void Server()
         {
@@ -376,7 +376,7 @@ namespace Dm
                         }); if (away != null) throw away;
                     }
                 }
-                catch (ServerAway e) { throw new DmException("The server does not answer. " + e.Message + ". Try again when it can be reached"); } w.Put(p, n, b, im); foreach (string s in f.Cut) bad.Add(s + "|The server limits its answers"); string t; while (f.Log.TryDequeue(out t)) Log.Enqueue(t);
+                catch (ServerAway e) { throw new DmException("The server does not answer. " + e.Message + ". Try again when it can be reached"); } w.Put(p, n, b, im); foreach (string s in f.Cut) bad.Add(s + "|The server limits its answers"); foreach (string s in f.Odd) bad.Add(s + "|The study has no valid ID"); string t; while (f.Log.TryDequeue(out t)) Log.Enqueue(t);
             }
         }
         // Folders are listed by several threads. A folder with millions of files is written to the list while it is read, so memory stays flat
@@ -406,8 +406,8 @@ namespace Dm
                 flush();
             });
         }
-        // Links are not followed, because they can lead anywhere and in circles. What is behind them is not cloned, and that is said
-        void Links(List<string> l) { foreach (string s in l) { Interlocked.Increment(ref links); if (!o.Own(s)) lock (bad) bad.Add(s + "|This is a link to another place. What is there is not cloned"); } }
+        // Links are not followed, because they can lead anywhere and in circles. What is behind them is not copied, and that is said
+        void Links(List<string> l) { foreach (string s in l) { Interlocked.Increment(ref links); if (!o.Own(s)) lock (bad) bad.Add(s + "|This is a link to another place. What is there is not copied"); } }
         // Reads some files from all over the list for a few seconds, without saving anything
         double Measure()
         {
@@ -424,7 +424,7 @@ namespace Dm
         // Fetch: the next batch. Again: files that could not be fetched before. Release: a batch whose files the user wants to remove without an upload
         public bool Fetch, Again; public int Release; public Target Pacs; public Dictionary<string, string> Ae = new Dictionary<string, string>(), Clinic = new Dictionary<string, string>(), Aes = new Dictionary<string, string>(); public string DefaultAe = "", Homes = "", StateName = ""; public State Shared; public string SharedRoot = ""; public SqlFollow Sql; public FetchPace Pace = new FetchPace();   // Shared: the status that the window has open, for the folder SharedRoot
         public volatile string FetchSay = "", UpSay = "", FetchWait = "", UpWait = ""; public long InFiles, InBytes, OutFiles, OutBytes; public readonly Meter In = new Meter(), Out = new Meter(); public CloneBatch FetchAt, UpAt; volatile bool fetching; public long TotalBytes; public int Part;   // Part: a new number when the job begins to count something else
-        public CloneJob(Clone c) { this.c = c; plan = c.Plan; origin = new SourceFolder(plan.Folder); space = plan.Space; Title = "Cloning"; }
+        public CloneJob(Clone c) { this.c = c; plan = c.Plan; origin = new SourceFolder(plan.Folder); space = plan.Space; Title = "Backing up"; }
         bool Off() { return Stop; }
         bool Go() { while (Paused && !Stop) Thread.Sleep(40); return !Stop; }
         // Waits with a reason until ok says yes. False = stopped
@@ -455,8 +455,8 @@ namespace Dm
         public string Other() { string s = Release == 0 && (Fetch || Again) ? c.Other('F', c.From()) : ""; return s.Length == 0 && Aims ? c.Other('T', To()) : s; }
         protected override void Run()
         {
-            if (!c.Listed) throw new DmException("Make a list of the server first"); string other = Other(); if (other.Length > 0) { if (!Accept) throw new DmException(other + Clone.Ask); if (Fetch || Again) c.Meet('F', c.From()); if (Aims) c.Meet('T', To()); } if (space.Length < 3) throw new DmException("Choose where the batches are put"); if (!plan.Dicom && Homes.Length > 0 && Files.In(Homes, plan.Folder)) throw new DmException("The server that is cloned is only read, but the status would be saved in it: " + Homes); ground = new Ground(plan.Dicom ? "" : plan.Folder); ground.Add(space); if (plan.To == "folder") { if (plan.ToFolder.Length < 3) throw new DmException("Choose where the files are uploaded"); if (Files.In(plan.ToFolder, space) || Files.In(space, plan.ToFolder)) throw new DmException("The batches and the new place cannot be in each other"); ground.Add(plan.ToFolder); }
-            Win.ForgetFolders(); ground.Folder(space); if (plan.To == "folder" && !Win.Exists(plan.ToFolder)) Win.MakeDir(plan.ToFolder); used = c.Sum("LeftBytes"); floor = Math.Max(TestHooks.DiskFloor, Total2() / 20); if (plan.Dicom || plan.To == "pacs") { Now = "Reading what has been cloned"; c.LoadSops(); Now = ""; }
+            if (!c.Listed) throw new DmException("Make a list of the server first"); string other = Other(); if (other.Length > 0) { if (!Accept) throw new DmException(other + Clone.Ask); if (Fetch || Again) c.Meet('F', c.From()); if (Aims) c.Meet('T', To()); } if (space.Length < 3) throw new DmException("Choose where the batches are put"); if (!plan.Dicom && Homes.Length > 0 && Files.In(Homes, plan.Folder)) throw new DmException("The server that is backed up is only read, but the status would be saved in it: " + Homes); ground = new Ground(plan.Dicom ? "" : plan.Folder); ground.Add(space); if (plan.To == "folder") { if (plan.ToFolder.Length < 3) throw new DmException("Choose where the files are uploaded"); if (Files.In(plan.ToFolder, space) || Files.In(space, plan.ToFolder)) throw new DmException("The batches and the new place cannot be in each other"); ground.Add(plan.ToFolder); }
+            Win.ForgetFolders(); ground.Folder(space); if (plan.To == "folder" && !Win.Exists(plan.ToFolder)) Win.MakeDir(plan.ToFolder); used = c.Sum("LeftBytes"); floor = Math.Max(TestHooks.DiskFloor, Total2() / 20); if (plan.Dicom || plan.To == "pacs") { Now = "Reading what has been copied"; c.LoadSops(); Now = ""; }
             using (new Timer(Tick, null, 300, 300))
             {
                 try
@@ -515,7 +515,7 @@ namespace Dm
             // A half file from before
             Sweep(Win.Join(root, ".in"));
         }
-        // Only the half files of this clone, in its own folder for them
+        // Only the half files of this backup, in its own folder for them
         void Sweep(string dir) { if (!Win.Exists(dir)) return; List<string> l = new List<string>(); Win.List(dir, delegate(FindData d) { if (d.Name.EndsWith(".dmtmp", StringComparison.Ordinal)) l.Add(Win.Join(dir, d.Name)); }); foreach (string p in l) for (int i = 0; i < 20; i++) { int e = ground.Remove(p); if (e != 32 && e != 5) break; Thread.Sleep(100); } Win.ForgetFolders(); if (!ground.RemoveEmpty(dir)) Win.ForgetFolders(); }
         string half = "";
 
@@ -601,7 +601,7 @@ namespace Dm
         struct FileInfo2 { public readonly long Size; public FileInfo2(string p) { Info i; Size = Fs.Stat(p, out i) == 0 ? i.Size : -1; } }
         [DllImport("kernel32", SetLastError = true)] static extern bool ReadFile(SafeFileHandle h, IntPtr b, int n, out int got, IntPtr o);
         // The checksum of what is on the disk itself, not of what Windows remembers
-        static Key SumOf(string p, Tray w)
+        internal static Key SumOf(string p, Tray w)
         {
             int e; SafeFileHandle h = Fs.Open(p, 0x80000000, 7, 3, 0x28000000, out e); if (h.IsInvalid) { h.Dispose(); h = Win.OpenRead(p, out e); } Summer s = new Summer(); using (h) { if (h.IsInvalid) throw new DmException(Win.Text(e), e); IntPtr m = w.Aligned(); while (true) { int got; if (!ReadFile(h, m, Tray.Block, out got, IntPtr.Zero)) { e = Marshal.GetLastWin32Error(); if (e == 38) break; throw new DmException(Win.Text(e), e); } if (got == 0) break; s.Add(m, got); if (got < Tray.Block) break; } } return s.End();
         }
@@ -656,7 +656,7 @@ namespace Dm
         {
             if (plan.To != "pacs") return; string root = Win.Join(space, b.Folder); bool follows = Sql != null && Same(SharedRoot, root) && Same(Sql.Root, root);   // only the archive that is open hears what other computers do
             if (!follows && SqlFollow.Shares(home)) { SqlFollow.Keep(home); throw new BatchWaits(b.Folder + WaitText); } if (SqlHolds.IsFresh(home) || SqlFollow.Waits(home)) throw new BatchWaits(b.Folder + WaitText);
-            if (SharedRoot.Length > 0) { string open = HomeOf(SharedRoot); if (SqlHolds.IsFresh(open) || SqlFollow.Waits(open)) throw new DmException("Nothing is uploaded: what other computers have sent or hold in the open archive has not been read from the database. See Settings, Storage"); }
+            if (SharedRoot.Length > 0) { string open = HomeOf(SharedRoot); if (SqlHolds.IsFresh(open) || SqlFollow.Waits(open)) throw new DmException("Nothing is uploaded: what other computers have sent or hold in the open archive has not been read from the database. See Settings, Index database"); }
             SqlFollow f = Sql; if (f == null) return; if (f.Harm.Length > 0) throw new DmException("Nothing is uploaded: " + f.Harm); bool held; string who = f.MaySend(out held); if (who.Length > 0) throw new DmException(held ? "Nothing is uploaded: " + who + " works with the open archive now" : "Nothing is uploaded: the program is reading from the database what other computers have sent. Try again in a moment");
         }
         const string WaitText = " is not uploaded: what other computers have sent or hold in it has not been read from the database. Open it with Work with this batch, and look at Send"; static bool Same(string a, string b) { return string.Equals(a.TrimEnd('\\'), b, StringComparison.OrdinalIgnoreCase); }
@@ -666,13 +666,13 @@ namespace Dm
         public string WaitSay = ""; void Tell() { if (skip.Count == 0) return; List<CloneBatch> l = skip.OrderBy(delegate(CloneBatch b) { return b.Nr; }).ToList(); WaitSay = l[0].Waits + (l.Count > 1 ? ". The same for " + string.Join(", ", l.Skip(1).Select(delegate(CloneBatch b) { return b.Folder; }).ToArray()) : ""); }
         void Upload2(CloneBatch b)
         {
-            if (plan.To == "none") return; Known(b, HomeOf(Win.Join(space, b.Folder))); b.Waits = ""; b.Phase = Phase.Uploading; c.Save(b); c.Sure(b); CloneHooks.Hit("phase"); UpAt = b; string root = Win.Join(space, b.Folder); State own = null; try
+            if (plan.To == "none") return; Known(b, HomeOf(Win.Join(space, b.Folder))); Abroad(b); b.Waits = ""; b.Phase = Phase.Uploading; c.Save(b); c.Sure(b); CloneHooks.Hit("phase"); UpAt = b; string root = Win.Join(space, b.Folder); State own = null; try
             {
                 UpSay = "Looking for changes"; State st = null; string home = HomeOf(root); if (Shared != null && string.Equals(SharedRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase)) st = Shared; else if (plan.To == "pacs" || Directory.Exists(home) && (System.IO.File.Exists(Win.Join(home, "edited.dat")) || System.IO.File.Exists(Win.Join(home, State.HideName)) || Directory.GetFiles(home, "status-*.dat").Length > 0)) st = own = new State(home, StateName.Length > 0 ? StateName : "clone"); if (st != null && st.Problem.Length > 0) throw new DmException(st.Problem);
                 List<CFile> l; lock (b) l = b.L.Where(delegate(CFile f) { return f.Here; }).ToList(); Catalog cat = null; Dictionary<string, Rec> recs = new Dictionary<string, Rec>(StringComparer.OrdinalIgnoreCase);
                 if (st != null && l.Count > 0) { Scanner s = new Scanner(root, home, false, null); s.St = st; Sub(s, false); if (Stop) return; cat = s.Result; foreach (Rec r in cat.Files) if (Win.Inside(r.Path, root)) recs[r.Path.Substring(root.Length + 1)] = r; }
                 UpSay = ""; List<CFile> go = new List<CFile>(), sure = new List<CFile>(), same = new List<CFile>(); Dictionary<Key, CFile> fixd = new Dictionary<Key, CFile>(); b.Held = 0; HashSet<Key> over = new HashSet<Key>(); foreach (CFile f in l) { Rec r; if (recs.TryGetValue(f.Rel, out r) && (r.Size != f.Size || r.Time != f.Time)) over.Add(r.Sop); }
-                string hide = Hidden(root, st); if (hide.Length > 0) Log.Enqueue("warn|" + b.Folder + ": " + hide);
+                int cover = Cover(st); string hide = Hidden(root, st); if (hide.Length > 0) Log.Enqueue("warn|" + b.Folder + ": " + hide);
                 foreach (CFile f in l)
                 {
                     if (hide.Length > 0)
@@ -689,18 +689,42 @@ namespace Dm
                         else if (f.Alt.Length > 0) Clone.Mark(b, f, 'O', "", new Key());
                     }
                     if (f.Is(CFile.Confirmed)) { string p = f.Alt.Length > 0 ? f.Alt : Win.Join(root, f.Rel); if (!Win.Exists(Win.Join(root, f.Rel)) || CFile.Version(p).Equals(f.UpKey)) { sure.Add(f); continue; } Clone.Mark(b, f, 'Q', "", new Key()); if (c.Sops != null && !plan.Dicom && f.Sop.Length > 0) lock (c.Sops) c.Sops.Remove(Fetcher.KeyOf(f.Sop)); }   // another version than the one that is confirmed
+                    if (r != null && plan.To == "pacs") { string no = Elsewhere(r, root); if (no.Length > 0) { b.Held++; Clone.Mark(b, f, 'W', no, new Key()); continue; } }
                     go.Add(f);
                 }
-                Remove(b, root, sure); if (plan.To == "folder") ToFolder(b, root, go); else ToPacs(b, root, go, recs, cat, st); if (Stop) return;
+                Remove(b, root, sure); if (plan.To == "folder") ToFolder(b, root, go, st, cover); else ToPacs(b, root, go, recs, cat, st); if (Stop) return;
                 if (same.Count > 0) { List<CFile> gone = new List<CFile>(); Twins(b, root, same, fixd, gone); Remove(b, root, gone); foreach (CFile f in same) if (!f.Is(CFile.Confirmed)) Stay(b, f, "It is a copy of an image that is corrected, but the corrected one is not confirmed in the new place"); } if (Stop) return; c.Count(b); b.Approved = false; if (b.Left == 0) { b.Phase = Phase.Done; ground.RemoveEmpty(root); } else b.Phase = Phase.Rest; c.Save(b); c.Sure(b); CloneHooks.Hit("phase"); Log.Enqueue((b.Left == 0 ? "info|Batch " : "warn|Batch ") + b.Nr + ": " + b.Up.ToString("N0", CultureInfo.InvariantCulture) + " files are confirmed in the new place" + (b.Left > 0 ? ". " + b.Left.ToString("N0", CultureInfo.InvariantCulture) + " are not, and stay on this computer" : " and removed from this computer")); if (b.Phase == Phase.Done) c.Close(b);
             }
             finally { if (own != null) own.Dispose(); UpAt = null; UpSay = ""; }
         }
-        // Is anonymising on for the batch, for another batch of this clone, or in the window? Then a file goes on only as a copy that is anonymised with the choices of its own batch
+        // What is held or corrected in the other DICOM folders of this computer. Only for a PACS: a copy to a disk is a backup, and has everything
+        readonly HoldBook book = new HoldBook(); OpenWaits waits = new OpenWaits(""); string sharedOf = "";
+        bool OpenIs(string root) { return Shared != null && string.Equals(SharedRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase); }
+        HashSet<string> Mates() { HashSet<string> l = new HashSet<string>(StringComparer.OrdinalIgnoreCase); foreach (CloneBatch x in c.Batches) l.Add(HomeOf(Win.Join(plan.Space, x.Folder))); return l; }
+        void Abroad(CloneBatch b)
+        {
+            if (plan.To != "pacs") return; string root = Win.Join(space, b.Folder); HashSet<string> skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase); skip.Add(HomeOf(root)); bool open = Shared != null && SharedRoot.Length > 0; if (open) skip.Add(HomeOf(SharedRoot)); waits = new OpenWaits(open && !OpenIs(root) && Homes.Length > 0 ? HomeOf(SharedRoot) : "");
+            try { book.Read(Homes, skip, Mates(), Off); } catch (Exception e) { if (!(e is DmException || e is IOException || e is UnauthorizedAccessException)) throw; throw new BatchWaits(b.Folder + " is not uploaded: " + e.Message.TrimEnd('.')); }
+            string l = string.Join(", ", book.Others.ToArray()); if (l != sharedOf && l.Length > 0) Log.Enqueue("warn|What other computers have held or corrected in these DICOM folders since they were open here is not known, and is not looked at: " + l); sharedOf = l;
+        }
+        // "" or why this image waits. One that is corrected in the batch goes, unless it is held somewhere else
+        string Elsewhere(Rec r, string root)
+        {
+            bool mine = r.Changed; ulong known = 0; Func<ulong> sum = delegate() { if (known != 0) return known; int e; using (SafeFileHandle h = Win.OpenRead(r.Path, out e)) known = h.IsInvalid ? 1 : Fs.Hash(h, new byte[1 << 18]); return known; }; string s;
+            if (Shared != null && !OpenIs(root)) { bool wait, same; s = Shared.Bars(r.Sop, 0, out wait, out same); if (s.Length > 0 && !wait) s = mine ? "" : Shared.Bars(r.Sop, sum(), out wait, out same); if (s.Length > 0) return "The DICOM folder that is open (" + SharedRoot + ") has this image too. " + s; s = waits.Why(r.Sop); if (s.Length > 0) return s; }
+            return book.Why(r.Sop, mine, sum);
+        }
+        // Anonymise is on in a DICOM folder that has nothing to do with this backup
+        string Veiled() { string m; if (plan.To != "pacs" || Homes.Length == 0 || !Directory.Exists(Homes)) return ""; HashSet<string> no = Mates(); if (Shared != null && SharedRoot.Length > 0) no.Add(HomeOf(SharedRoot)); foreach (string d in Directory.GetDirectories(Homes)) if (!no.Contains(d) && State.HidingAt(d, out m) > 0) return "Anonymise is on in another DICOM folder on this computer: " + FolderHolds.NameOf(d) + ". Open that folder and switch Anonymise off under Change tags"; return ""; }
+        // Is anonymising on for the batch, for another batch of this backup, or in the window? Then a file goes on only as a copy that is anonymised with the choices of its own batch
+        const string OpenHides = "Anonymise is on under Change tags. Open the batch there and save anonymised copies, or switch Anonymise off";
+        // Has Anonymise been switched on, or its choices changed, since the files of the batch were looked at? was: Cover at that time
+        int Cover(State st) { return (st == null ? 0 : st.Hiding) * 4 + (Shared == null ? 0 : Shared.Hiding); }
+        bool Covered(State st, int was) { int n = Cover(st); return n != was && n != 0; }
         string Hidden(string root, State st)
         {
-            if (st != null && st.Hiding > 0) return State.HideWhy; if (Shared != null && Shared.Hiding > 0) return "Anonymise is on under Change tags. Open the batch there and save anonymised copies, or switch Anonymise off";
-            int nr = Plain ? 0 : Sibling(); return nr > 0 ? Other1(nr) : "";
+            if (st != null && st.Hiding > 0) return State.HideWhy; if (Shared != null && Shared.Hiding > 0) return OpenHides;
+            if (Plain) return ""; int nr = Sibling(); return nr > 0 ? Other1(nr) : Veiled();
         }
         // Plain: the user has said yes to upload this as it is, although another batch is anonymised
         public bool Plain; static string Other1(int nr) { return "Anonymise is on for batch " + nr + ". Open this batch too under Change tags and save anonymised copies"; }
@@ -709,7 +733,7 @@ namespace Dm
         public string HideText(int nr, out bool ask)
         {
             ask = false; string root = ""; foreach (CloneBatch x in c.Batches) if (x.Nr == nr) root = Win.Join(plan.Space, x.Folder); bool open = root.Length > 0 && Shared != null && string.Equals(SharedRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase); string m; int h = root.Length == 0 ? 0 : open ? Shared.Hiding : State.HidingAt(HomeOf(root), out m);
-            if (h == 1) return "Anonymise is on for this batch, but the anonymised copies are not saved. Nothing is uploaded before that"; if (h == 2) return ""; if (Shared != null && Shared.Hiding > 0) return "Anonymise is on under Change tags, so these files are not uploaded as they are. Open the batch there and save anonymised copies, or switch Anonymise off"; int s = Sibling(); ask = s > 0; return ask ? Other1(s) : "";
+            if (h == 1) return "Anonymise is on for this batch, but the anonymised copies are not saved. Nothing is uploaded before that"; if (h == 2) return ""; if (Shared != null && Shared.Hiding > 0) return "Anonymise is on under Change tags, so these files are not uploaded as they are. Open the batch there and save anonymised copies, or switch Anonymise off"; int s = Sibling(); string v = s > 0 ? Other1(s) : Veiled(); ask = v.Length > 0; return v;
         }
         static bool Bare(string p, State st) { Head h = new Head(); return st.Hiding != 2 || st.Veil.Length == 0 || h.Load(p) != Kind.Ok || h.Str(0x00120063) != st.Veil; }
         string HomeOf(string root) { if (Homes.Length == 0) return Win.Join(Win.Join(c.Home, "state"), root.Substring(root.LastIndexOf('\\') + 1)); using (System.Security.Cryptography.SHA256 h = System.Security.Cryptography.SHA256.Create()) return Win.Join(Homes, BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(root.ToLowerInvariant()))).Replace("-", "").Substring(0, 12)); }
@@ -726,16 +750,16 @@ namespace Dm
         }
 
         sealed class Lift { public CFile F; public NewFile N; public string Tmp, To, From; public Key Sum; public Info Was; public bool Ok; }
-        void ToFolder(CloneBatch b, string root, List<CFile> l)
+        void ToFolder(CloneBatch b, string root, List<CFile> l, State st, int cover)
         {
             string target = plan.ToFolder; Key hk = Key.New(); hk.Add(c.Home + "|" + Environment.MachineName); half = Win.Join(target, ".dm-" + hk.ToString().Substring(0, 12)); Sweep(half); if (l.Count > 0) { c.Meet('T', To()); long need = 0; foreach (CFile f in l) need += f.Size; long have = Win.Free(target); if (have >= 0 && have - TestHooks.DiskFloor < need) Log.Enqueue("warn|The new place has less room than this batch needs: " + target); } int next = -1;
             using (Tuner tune = Speed.Tune(delegate() { return Interlocked.Read(ref OutBytes) + Interlocked.Read(ref OutFiles) * 20000.0; })) All(Speed.Max, delegate(int i)
             {
                 using (Tray w = new Tray())
                 {
-                    Summer sum = new Summer(); List<Lift> g = new List<Lift>(); long held = 0; int since = 0; Action flush = delegate() { if (g.Count > 0) Land(b, root, g, w); g.Clear(); held = 0; }; try
+                    Summer sum = new Summer(); List<Lift> g = new List<Lift>(); long held = 0; int since = 0; Action<CFile> hold = delegate(CFile f) { Interlocked.Increment(ref b.Held); Clone.Mark(b, f, 'W', st != null && st.Hiding > 0 ? State.HideWhy : OpenHides, new Key()); }; Func<CFile, bool> veil = delegate(CFile f) { if (!Covered(st, cover)) return false; hold(f); return true; }; Action flush = delegate() { if (g.Count > 0) Land(b, root, g, w, veil); g.Clear(); held = 0; }; try
                     {
-                        while (Go() && Hours(false)) { if (i >= tune.Target) { flush(); if (Volatile.Read(ref next) >= l.Count) break; Thread.Sleep(30); continue; } int k = Interlocked.Increment(ref next); if (k >= l.Count) break; Lift x = Send(b, root, target, l[k], w, sum, flush); if (x != null) { if (g.Count == 0) since = Environment.TickCount; g.Add(x); held += x.F.Size; } if (g.Count >= 64 || held > 32 << 20 || g.Count > 0 && Environment.TickCount - since > 1500) flush(); }
+                        while (Go() && Hours(false)) { if (i >= tune.Target) { flush(); if (Volatile.Read(ref next) >= l.Count) break; Thread.Sleep(30); continue; } int k = Interlocked.Increment(ref next); if (k >= l.Count) break; if (veil(l[k])) continue; Lift x = Send(b, root, target, l[k], w, sum, flush); if (x != null) { if (g.Count == 0) since = Environment.TickCount; g.Add(x); held += x.F.Size; } if (g.Count >= 64 || held > 32 << 20 || g.Count > 0 && Environment.TickCount - since > 1500) flush(); }
                         flush();
                     }
                     finally { foreach (Lift x in g) x.N.Dispose(); }
@@ -755,7 +779,7 @@ namespace Dm
                     if (!Same(b, root, f, out x.From)) return null; int e; using (SafeFileHandle h = Win.OpenRead(x.From, out e))
                     {
                         if (h.IsInvalid) throw new DmException(Win.Text(e), e); if (!Fs.Get(h, out x.Was)) throw new DmException("The file cannot be read"); long size = x.Was.Size; if (!TargetRoom(size)) { before(); if (!Until(false, "The disk in the new place is almost full. Uploading is paused and continues when there is room.", delegate() { return TargetRoom(size); })) return null; }
-                        x.To = Win.Join(target, f.Rel); ground.Folder(half); x.Tmp = Win.Join(half, Guid.NewGuid().ToString("N") + ".dmtmp"); x.N = ground.New(x.Tmp, size); CloneHooks.Hit("upload"); sum.Clear(); int got; while ((got = Win.Read(h, w.Buf, 0, w.Buf.Length)) > 0) { sum.Add(w.Buf, got); x.N.Write(w.Buf, got); if (got < w.Buf.Length || Stop) break; } if (Stop) return null; Info now; if (x.N.Size != size || !Fs.Get(h, out now) || Changing(x.Was, now)) throw new DmException("The file was changed while it was read"); if (f.Is(CFile.Changed) && (f.Kind == Kind.Ok || size == 0 && f.Size > 0)) { Win.Seek(h, 0); if (w.H.Load(h) != Kind.Ok || w.H.CheckEnd(h) != Kind.Ok) { if (f.Alt.Length > 0) Stay(b, f, "The corrected copy is not a whole image: " + f.Alt); else Refetch(b, f, "The file has been changed on this computer and is not a whole image any more. It is left where it is"); return null; } }
+                        x.To = Win.Join(target, f.Rel); ground.Folder(half); x.Tmp = Win.Join(half, Guid.NewGuid().ToString("N") + ".dmtmp"); x.N = ground.New(x.Tmp, size); CloneHooks.Hit("upload"); sum.Clear(); int got; while ((got = Win.Read(h, w.Buf, 0, w.Buf.Length)) > 0) { sum.Add(w.Buf, got); x.N.Write(w.Buf, got); if (got < w.Buf.Length || Stop) break; } if (Stop) return null; Info now; if (x.N.Size != size || !Fs.Get(h, out now) || Changing(x.Was, now)) throw new DmException("The file was changed while it was read"); if (f.Is(CFile.Changed) && (f.Kind == Kind.Ok || size == 0 && f.Size > 0)) { Win.Seek(h, 0); if (w.H.Load(h) != Kind.Ok || w.H.CheckEnd(h) != Kind.Ok) { if (f.Alt.Length > 0) Stay(b, f, "The corrected copy is not a whole image: " + f.Alt); else Refetch(b, f, "The file has been changed on this computer and is not a whole image any more. It is left where it is"); return null; } if (Anon.Stale(w.H.Str(0x00120063))) { Stay(b, f, State.OldWhy); return null; } }
                         x.Sum = sum.End(); if (!f.Is(CFile.Changed) && !x.Sum.Equals(f.Sum)) { Refetch(b, f, "The file has been damaged on this computer. It is left where it is"); return null; } x.N.Basic(x.Was, true); keep = true; return x;
                     }
                 }
@@ -769,17 +793,18 @@ namespace Dm
         // On the disk, read back and compared, given its name, written down, and only then removed here
         // Uploaded just before a stop or a correction, so nothing says that it is ours. The clone removes nothing in the new place, and two versions there would be a trap
         static bool OtherVersion(string mine, string there, Tray w) { if (w.H.Load(mine) != Kind.Ok) return false; string sop = w.H.Str(0x00080018); return sop.Length > 0 && w.H.Load(there) == Kind.Ok && w.H.Str(0x00080018) == sop; }
-        void Land(CloneBatch b, string root, List<Lift> g, Tray w)
+        // veil: asked before a file gets its name. True = Anonymise has been switched on, the file waits and is written down
+        void Land(CloneBatch b, string root, List<Lift> g, Tray w, Func<CFile, bool> veil)
         {
             bool[] ok = Fs.FlushAll(g.Select(delegate(Lift p) { return new KeyValuePair<Rec, NewFile>(null, p.N); }).ToList()); List<Lift> named = new List<Lift>();
             for (int i = 0; i < g.Count; i++)
             {
-                Lift x = g[i]; try
+                Lift x = g[i]; if (veil(x.F)) { x.N.Dispose(); continue; } try
                 {
                     if (!ok[i]) throw new DmException("The file could not be saved in the new place"); if (Win.Size(x.N.H) != x.Was.Size || !SumOf(x.Tmp, w).Equals(x.Sum)) throw new DmException("The copy in the new place is not the same as the file here");
                     ground.Folder(Win.Parent(x.To)); for (int k = 1; ; k++) { string to = Fs.NumberedPath(x.To, k); if (x.N.TryName(to, false)) { if (k > 1) Log.Enqueue("warn|Another file has this name in the new place. Both are kept: " + to); x.To = to; named.Add(x); break; } if (!Ground.Linked(to) && new FileInfo2(to).Size == x.Was.Size && SumOf(to, w).Equals(x.Sum)) { Fs.FlushPath(to); x.To = to; x.Ok = true; break; } if (x.F.Is(CFile.Fixed) && OtherVersion(x.From, to, w)) throw new DmException("The new place already has another version of this image, from before the correction. Remove it there, then upload again: " + to); }
                 }
-                catch (DmException e) { x.N.Dispose(); if (Win.Look(plan.ToFolder) != 0) { if (!TargetBack(delegate() { })) return; Lift y = Send(b, root, plan.ToFolder, x.F, w, new Summer(), delegate() { }); if (y != null) { List<Lift> one = new List<Lift>(); one.Add(y); Land(b, root, one, w); } } else Stay(b, x.F, e.Message); }
+                catch (DmException e) { x.N.Dispose(); if (Win.Look(plan.ToFolder) != 0) { if (!TargetBack(delegate() { })) return; Lift y = Send(b, root, plan.ToFolder, x.F, w, new Summer(), delegate() { }); if (y != null) { List<Lift> one = new List<Lift>(); one.Add(y); Land(b, root, one, w, veil); } } else Stay(b, x.F, e.Message); }
             }
             CloneHooks.Hit("uploaded"); if (named.Count > 0) { ok = Fs.FlushAll(named.Select(delegate(Lift p) { return new KeyValuePair<Rec, NewFile>(null, p.N); }).ToList()); for (int i = 0; i < named.Count; i++) if (ok[i]) named[i].Ok = true; else Stay(b, named[i].F, "The file could not be saved in the new place"); }
             List<CFile> gone = new List<CFile>(); foreach (Lift x in g) { x.N.Dispose(); if (!x.Ok) continue; Clone.Mark(b, x.F, 'U', x.To.Substring(Win.Join(plan.ToFolder, "").Length), new Key()); Clone.Mark(b, x.F, 'K', "", CFile.Version(x.From, x.Was.Size, x.Was.Written)); Clone.Mark(b, x.F, 'V', "", new Key()); Interlocked.Increment(ref OutFiles); Interlocked.Add(ref OutBytes, x.Was.Size); Info i; if (Fs.Stat(x.From, out i) == 0 && !Changing(i, x.Was)) gone.Add(x.F); else Clone.Mark(b, x.F, 'W', "It was changed here after it was uploaded", new Key()); } if (gone.Count > 0) Remove(b, root, gone);
@@ -798,8 +823,8 @@ namespace Dm
             if (Pacs == null) throw new DmException("Choose the PACS under Send first"); List<Rec> send = new List<Rec>(); Dictionary<Rec, Key> src = new Dictionary<Rec, Key>(); Dictionary<Rec, CFile> of = new Dictionary<Rec, CFile>(); Dictionary<Key, CFile> first = new Dictionary<Key, CFile>(); List<CFile> twins = new List<CFile>(); Dictionary<string, string> aes = Parts(HomeOf(root), cat);
             foreach (CFile f in l)
             {
-                string p; Rec r; if (!Same(b, root, f, out p)) continue; Key ver = CFile.Version(p); if (!recs.TryGetValue(f.Rel, out r)) { Stay(b, f, "The file cannot be read"); continue; } if (r.Kind == Kind.Clash) { Stay(b, f, r.HasCopy ? "It has a copy with a new image ID, and Clone does not upload that copy. Send it from the Send page" : r.Decided ? r.Why : "Another image has the same ID but other content. Only one of them can be in a PACS"); continue; } if (!r.Ok) { Stay(b, f, r.Kind == Kind.NotDicom || r.Kind == Kind.Empty || r.Kind == Kind.Zip ? "This is not an image, so it cannot be sent to a PACS" : "The image is damaged: " + r.Why); continue; }
-                long v; if (r.Dup) { twins.Add(f); continue; } if (Apart.Contains(r.M.Named) && !aes.ContainsKey(r.M.Place)) { Stay(b, f, "The clinic name " + Splits.Text(r.M.Place) + " is split under Clinics, and it is not known which AE title this image needs. Open the batch, split the name there too and link the parts to clinics. Or put the name together again where it is split"); continue; } if (c.Sops.Get(r.Sop, out v) && v != (long)f.Sum.A && !(plan.Dicom)) { Stay(b, f, "Another image with the same ID but other content is already cloned"); continue; } of[r] = f; src[r] = ver; first[r.Sop] = f; send.Add(r);
+                string p; Rec r; if (!Same(b, root, f, out p)) continue; Key ver = CFile.Version(p); if (!recs.TryGetValue(f.Rel, out r)) { Stay(b, f, "The file cannot be read"); continue; } if (r.Kind == Kind.Clash) { Stay(b, f, r.HasCopy ? "It has a copy with a new image ID, and Back up PACS does not upload that copy. Send it from the Send page" : r.Decided ? r.Why : "Another image has the same ID but other content. Only one of them can be in a PACS"); continue; } if (!r.Ok) { Stay(b, f, r.Kind == Kind.NotDicom || r.Kind == Kind.Empty || r.Kind == Kind.Zip ? "This is not an image, so it cannot be sent to a PACS" : "The image is damaged: " + r.Why); continue; }
+                long v; if (r.Dup) { twins.Add(f); continue; } if (Apart.Contains(r.M.Named) && !aes.ContainsKey(r.M.Place)) { Stay(b, f, "The clinic name " + Splits.Text(r.M.Place) + " is split under Clinics, and it is not known which AE title this image needs. Open the batch, split the name there too and link the parts to clinics. Or put the name together again where it is split"); continue; } if (c.Sops.Get(r.Sop, out v) && v != (long)f.Sum.A && !(plan.Dicom)) { Stay(b, f, "Another image with the same ID but other content is already copied"); continue; } of[r] = f; src[r] = ver; first[r.Sop] = f; send.Add(r);
             }
             // The files on this computer are compared with what was fetched before they are sent
             UpSay = "Checking the files"; int next = -1; HashSet<Rec> no = new HashSet<Rec>(); All(Math.Min(8, Speed.Max), delegate(int t) { using (Tray w = new Tray()) { int k; while (Go() && (k = Interlocked.Increment(ref next)) < send.Count) { CFile f = of[send[k]]; if (f.Is(CFile.Changed)) continue; if (!SumOf(Win.Join(root, f.Rel), w).Equals(f.Sum)) { Refetch(b, f, "The file has been damaged on this computer. It is left where it is"); lock (no) no.Add(send[k]); } } } }); if (Stop) return; send.RemoveAll(delegate(Rec r) { return no.Contains(r); });
@@ -810,7 +835,7 @@ namespace Dm
                 UpSay = "Asking what the PACS has already"; foreach (IGrouping<string, Rec> ae in ask.GroupBy(aeOf).ToList()) AskPacs(ae.Key, Groups(ae), of, true, delegate(List<Rec> l2, HashSet<Key> have) { foreach (Rec r in l2) if (have.Contains(r.Sop)) { Stay(b, of[r], r.Sent || of[r].Is(CFile.Asked) ? "An image with this ID has been sent before, and it is not known whether the PACS has this version. Compare them in the PACS" : "The PACS already has an image with this ID. It is not known whether it is the same image, so this one is not sent"); no.Add(r); } else { c.Meet('T', To()); Clone.Mark(b, of[r], 'A', "", src[r]); } },
                     delegate(List<Rec> l2, string why) { foreach (Rec r in l2) { Stay(b, of[r], "The PACS cannot be asked which images it has, so this one is not sent. " + why); no.Add(r); } }); if (Stop) return; send.RemoveAll(delegate(Rec r) { return no.Contains(r); }); while (!c.Sure(null) || !c.Sure(b)) if (!Until(false, c.Problem, delegate() { return c.Sure(null) && c.Sure(b); })) return;
             }
-            if (!Hours(false)) return; CloneHooks.Hit("upload"); Known(b, HomeOf(root)); Sender s = new Sender(Pacs, send, aes, DefaultAe, root, st); if (send.Exists(delegate(Rec r) { return !r.Sent; })) Sub(s, true); st.Safe(); if (Stop) return; CloneHooks.Hit("uploaded"); foreach (Rec r in send) if (r.Sent) Clone.Mark(b, of[r], 'U', r.Kept ? "The PACS had it already" : "Accepted by the PACS", new Key()); else { string why = st.WhyBad(r); Stay(b, of[r], why.Length > 0 ? why : (r.Kept ? State.KeptWhy : "The PACS did not take it")); }
+            if (!Hours(false)) return; CloneHooks.Hit("upload"); Known(b, HomeOf(root)); Dictionary<Rec, string> late = new Dictionary<Rec, string>(); Sender s = new Sender(Pacs, send, aes, DefaultAe, root, st); s.Bar = delegate(Rec r) { string w = Shared != null && Shared.Hiding > 0 && st.Hiding == 0 ? OpenHides : Elsewhere(r, root); if (w.Length > 0) lock (late) late[r] = w; return w; }; if (send.Exists(delegate(Rec r) { return !r.Sent; })) Sub(s, true); st.Safe(); if (Stop) return; CloneHooks.Hit("uploaded"); foreach (Rec r in send) if (r.Sent) Clone.Mark(b, of[r], 'U', r.Kept ? "The PACS had it already" : "Accepted by the PACS", new Key()); else if (late.ContainsKey(r)) { b.Held++; Clone.Mark(b, of[r], 'W', late[r], new Key()); } else { string why = st.WhyBad(r); Stay(b, of[r], why.Length > 0 ? why : (r.Kept ? State.KeptWhy : "The PACS did not take it")); }
             UpSay = "Checking that the PACS has the images"; List<CFile> gone = new List<CFile>(); foreach (IGrouping<string, Rec> ae in send.Where(delegate(Rec r) { return r.Sent; }).GroupBy(aeOf).ToList())
             {
                 // All studies are asked about once. Some PACS need a moment before a new image can be found, so what is missing is asked for again a little later

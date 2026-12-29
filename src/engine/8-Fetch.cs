@@ -11,8 +11,8 @@ namespace Dm
         // Bind: only listen on this address of the computer, "" = all. Also: other servers the images may come from, as "AE title|address" with ; between
         public string Name { get { return Called + " (" + Host + ":" + Port + ")"; } }
     }
-    public sealed class PacsStudy { public string Uid = "", Date = "", Modality = ""; public int Images; }   // Images: 0 = the server does not say
-    public sealed class Picture { public string Sop = "", Cls = "", Series = ""; }
+    public sealed class PacsStudy { public string Uid = "", Date = "", Modality = "", Time = "", PatientId = "", Patient = "", Accession = "", Text = "", Clinic = "", Station = ""; public int Images; }   // Images: 0 = the server does not say
+    public sealed class Picture { public string Sop = "", Cls = "", Series = "", Number = "", Rows = "", Columns = "", Frames = ""; internal bool Twin; }   // the last four only when Fetcher.More is on. Twin: the study has the same ID in another series too
     // One image that is safely on the disk
     public sealed class Got { public string Sop = "", Ts = "", Study = "", Path = ""; public long Size, Time; public Key Sum; }
     // The server cannot be reached or does not talk. It says nothing about the images
@@ -22,6 +22,8 @@ namespace Dm
     public sealed class FetchPace
     {
         public double PerSecond, GbDay; public long DayBytes; public DateTime Day = DateTime.Today; public Func<DateTime, bool> Open; public volatile string Why = ""; DateTime next = Mono.Now; readonly object gate = new object();
+        // What another part of the program has sent to the same PACS
+        public void Add(long bytes) { lock (gate) if (Day == DateTime.Today) DayBytes += bytes; }
         public bool Shut { get { Func<DateTime, bool> o = Open; return o != null && !o(DateTime.UtcNow); } }
         string Now(bool take, long bytes)
         {
@@ -194,10 +196,11 @@ namespace Dm
         void Out() { if (n == 0 || Error.Length > 0) { n = 0; return; } try { sum.Add(b, n); f.Write(b, n); Size += n; } catch (DmException e) { Bad(e); } n = 0; }
         public void Add(byte[] x, int at, int count) { while (count > 0) { int k = Math.Min(count, b.Length - n); Buffer.BlockCopy(x, at, b, n, k); n += k; at += k; count -= k; if (n == b.Length) Out(); } }
         // The beginning of the file: what kind of image it is and in which form
-        public void Top(string cls, string sop, string ts, string from)
+        public void Top(string cls, string sop, string ts, string from) { byte[] a = TopOf(cls, sop, ts, from); Add(a, 0, a.Length); }
+        public static byte[] TopOf(string cls, string sop, string ts, string from)
         {
             MemoryStream g = new MemoryStream(); E(g, 1, "OB", new byte[] { 0, 1 }); E(g, 2, "UI", T(cls, '\0')); E(g, 3, "UI", T(sop, '\0')); E(g, 0x10, "UI", T(ts, '\0')); E(g, 0x12, "UI", T(DicomLine.Impl, '\0')); E(g, 0x13, "SH", T(DicomLine.ImplName, ' ')); if (from.Length > 0) E(g, 0x16, "AE", T(from, ' '));
-            MemoryStream m = new MemoryStream(); m.Write(new byte[128], 0, 128); m.Write(Encoding.ASCII.GetBytes("DICM"), 0, 4); E(m, 0, "UL", BitConverter.GetBytes((int)g.Length)); g.WriteTo(m); byte[] a = m.ToArray(); Add(a, 0, a.Length);
+            MemoryStream m = new MemoryStream(); m.Write(new byte[128], 0, 128); m.Write(Encoding.ASCII.GetBytes("DICM"), 0, 4); E(m, 0, "UL", BitConverter.GetBytes((int)g.Length)); g.WriteTo(m); return m.ToArray();
         }
         static byte[] T(string s, char pad) { return Encoding.ASCII.GetBytes(s.Length % 2 == 1 ? s + pad : s); }
         static void E(MemoryStream m, int el, string vr, byte[] v) { m.WriteByte(2); m.WriteByte(0); m.WriteByte((byte)el); m.WriteByte((byte)(el >> 8)); m.WriteByte((byte)vr[0]); m.WriteByte((byte)vr[1]); if (vr == "OB") { m.WriteByte(0); m.WriteByte(0); m.Write(BitConverter.GetBytes(v.Length), 0, 4); } else { m.WriteByte((byte)v.Length); m.WriteByte((byte)(v.Length >> 8)); } m.Write(v, 0, v.Length); }
@@ -209,6 +212,7 @@ namespace Dm
         public Key Sum { get { return sum.End(); } }
         // Gives it its name. False = the name is taken
         public bool Name(string to) { return f.TryName(to, false); } public long Time { get { Info i; return Fs.Get(f.H, out i) ? (long)i.WtHigh << 32 | i.WtLow : 0; } }
+        public bool Same(string p) { int e; using (SafeFileHandle o = Win.OpenRead(p, out e)) return !o.IsInvalid && Fs.Equal(f.H, o, new byte[1 << 20]); }
         public void Settle() { Win.Flush(f.H); }
         public void Dispose() { if (f != null) f.Dispose(); f = null; bufs.Add(b); }
     }
@@ -248,7 +252,8 @@ namespace Dm
     public sealed class Order
     {
         // Counted: the server has said how many images there are, and its list has that many
-        public PacsStudy Study; public List<Picture> Want; public bool Listed, Counted; internal readonly ConcurrentDictionary<string, string> Why = new ConcurrentDictionary<string, string>(StringComparer.Ordinal); internal readonly ConcurrentDictionary<string, byte> Have = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal); internal long At = Mono.Now.Ticks; public int Rounds;
+        public PacsStudy Study; public List<Picture> Want; public bool Listed, Counted; internal bool Force; internal readonly ConcurrentDictionary<string, string> Why = new ConcurrentDictionary<string, string>(StringComparer.Ordinal); internal readonly ConcurrentDictionary<string, byte> Have = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal); internal long At = Mono.Now.Ticks; public int Rounds; internal HashSet<string> Skip;   // Force: ask for the whole study although everything in the list is here, because the server could not send something the last time. Skip: images that are not wanted, although the server has them
+       
         // What is wrong with the study as a whole, "" when nothing is. Missing: images that the server has but that did not come, with the reason
         public string Error = ""; public readonly List<KeyValuePair<string, string>> Missing = new List<KeyValuePair<string, string>>(); public int Came { get { return Have.Count; } }
         internal List<Picture> Left() { return Want.FindAll(delegate(Picture p) { return !Have.ContainsKey(p.Sop); }); }
@@ -258,13 +263,16 @@ namespace Dm
     public sealed class Fetcher : IDisposable
     {
         readonly Source s; readonly Func<bool> stop; readonly Stack<DicomLine> idle = new Stack<DicomLine>(); readonly ConcurrentDictionary<string, Order> orders = new ConcurrentDictionary<string, Order>(StringComparer.Ordinal); readonly SortedDictionary<string, byte> kinds = new SortedDictionary<string, byte>(StringComparer.Ordinal); Receiver r; readonly object gate = new object(); readonly HashSet<string> came = new HashSet<string>(StringComparer.Ordinal); string dir = ""; long tmp; string mine = "";
+        internal delegate string Catcher(DicomLine w, Msg m, string ts, string from); internal Catcher Into;   // takes the images instead of the folder. "" = it is taken
+        internal Func<bool> Waits;              // we are the ones that wait, so a server that says nothing is not to blame
+        public bool More, Adopt;                // More: ask for everything that can be shown about a study and an image. Adopt: the same file may be there from an earlier try
         public Func<Head, string> Place;        // the name of the file in the folder, from the tags. "" or null = study\image.dcm
         public Action<Order, Got> Saved;        // the image is on the disk. Called before the server is told so. May throw DmException
         public Action<string> Folder = Win.MakeDir;   // makes a folder. May refuse it with DmException
         public Func<string, bool> Known;        // this image is there already
         public Func<long, bool> Room;           // waits until there is space. false = stopped
         public FetchPace Pace = new FetchPace(); public long Files, Bytes; public readonly ConcurrentQueue<string> Log = new ConcurrentQueue<string>();
-        public volatile string Setup = ""; public int LimitSeen = int.MaxValue; public readonly List<string> Cut = new List<string>();   // Cut: what the server did not list completely. Setup: something that IT has to change in the server or the firewall before anything can come
+        public volatile string Setup = ""; public int LimitSeen = int.MaxValue; public readonly List<string> Cut = new List<string>(), Odd = new List<string>();   // Cut: what the server did not list completely. Odd: studies that cannot be fetched, because their ID is missing or not valid. Setup: something that IT has to change in the server or the firewall before anything can come
         public Fetcher(Source s, Func<bool> stop) { this.s = s; this.stop = stop ?? delegate() { return false; }; if (s.Called.Length == 0 || s.Called.Length > 16 || s.Calling.Length == 0 || s.Calling.Length > 16) throw new DmException("An AE title has 1 to 16 characters"); }
 
         // ---- connections
@@ -280,6 +288,9 @@ namespace Dm
             try { DicomLine w = new DicomLine(s, ctx, all); w.Kinds = key; if (mine.Length == 0) mine = w.Mine; return w; } catch (Rejected e) { if (e.Permanent && e.Code != "busy") throw new DmException(e.Message); throw new ServerAway(e.Message, e); } catch (Exception e) { if (e is IOException || e is SocketException || e is System.Security.Authentication.AuthenticationException) throw new ServerAway(Say(e), e); throw; }
         }
         static string Say(Exception e) { return e is SocketException || e.InnerException is SocketException ? Sender.Clean(e).Replace("PACS", "server") : e.Message; }
+        // Closes the connections that have not been used for a while. A PACS that takes few connections needs them for something else
+        internal int Held { get { lock (idle) return idle.Count + closing; } } internal int Closing { get { lock (idle) return closing; } } int closing;   // Held: open without being used. Closing: those of them that are just being closed
+        internal void Tidy(double seconds) { List<DicomLine> old = null; lock (idle) { if (idle.Count == 0) return; DicomLine[] a = idle.ToArray(); if (!Array.Exists(a, delegate(DicomLine w) { return (Mono.Now - w.Used).TotalSeconds >= seconds; })) return; idle.Clear(); old = new List<DicomLine>(); for (int i = a.Length - 1; i >= 0; i--) if ((Mono.Now - a[i].Used).TotalSeconds >= seconds) old.Add(a[i]); else idle.Push(a[i]); closing += old.Count; } ThreadPool.QueueUserWorkItem(delegate(object o) { foreach (DicomLine w in old) { try { w.Release(); } catch (Exception) { } lock (idle) closing--; } }); }
         void Back(DicomLine w) { if (w == null) return; if (w.Broken) { w.Dispose(); return; } lock (idle) if (idle.Count < 32) { idle.Push(w); return; } w.Release(); }
         // Something that is asked again on a new connection when the old one is lost
         T With<T>(Func<DicomLine, T> work, ICollection<string> need, bool alone)
@@ -289,20 +300,31 @@ namespace Dm
         void Pause(int ms) { for (int i = 0; i < ms && !stop(); i += 20) Thread.Sleep(20); }
         // Tries the search. "" = it works
         public string Test() { try { return With<string>(delegate(DicomLine w) { SortedDictionary<uint, string> q = Q("STUDY"); q[0x00080020] = "19000101"; int st = w.Find(q, delegate(Dictionary<uint, string> d) { return false; }, stop); return st == 0 || st == 0xFE00 ? "" : "The server does not answer searches: " + Status(st); }, null, false); } catch (DmException e) { return e.Message; } catch (ServerAway e) { return e.Message; } }
+        // One study, whichever comes first. null = there is none
+        internal PacsStudy Any() { return With<PacsStudy>(delegate(DicomLine w) { PacsStudy one = null; SortedDictionary<uint, string> q = Q("STUDY"); q[0x00080020] = "18000101-22000101"; q[0x00080061] = ""; q[0x0020000D] = ""; q[0x00201208] = ""; w.Find(q, delegate(Dictionary<uint, string> d) { if (V(d, 0x0020000D).Length > 0) { one = new PacsStudy(); Fill(one, d); } return one == null; }, stop); return one; }, null, false); }
         static string Status(int st) { return st < 0 ? "no status" : "status " + st.ToString("X4"); }
 
         // ---- what the server has
         static SortedDictionary<uint, string> Q(string level) { SortedDictionary<uint, string> q = new SortedDictionary<uint, string>(); q[0x00080052] = level; return q; }
         static string V(Dictionary<uint, string> d, uint t) { string v; return d.TryGetValue(t, out v) ? v : ""; } static int Num(string v) { int n; return int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out n) && n > 0 ? n : 0; }
+        static readonly uint[] extra = { 0x00080050, 0x00080080, 0x00081010, 0x00081030, 0x00100010, 0x00100020 };
+        void Fill(PacsStudy x, Dictionary<uint, string> d) { x.Uid = V(d, 0x0020000D); x.Date = V(d, 0x00080020); x.Modality = V(d, 0x00080061); x.Images = Num(V(d, 0x00201208)); if (!More) return; x.Time = V(d, 0x00080030); x.Accession = V(d, 0x00080050); x.Clinic = V(d, 0x00080080); x.Station = V(d, 0x00081010); x.Text = V(d, 0x00081030); x.Patient = V(d, 0x00100010); x.PatientId = V(d, 0x00100020); }
+        // Some servers do not look at the date in a question and answer with everything they have
+        static bool Beyond(string date, string asked) { if (asked.Length == 0 || date.Length != 8) return false; int i = asked.IndexOf('-'); return i < 0 ? date != asked : string.CompareOrdinal(date, asked.Substring(0, i)) < 0 || string.CompareOrdinal(date, asked.Substring(i + 1)) > 0; }
         // One question about studies. False = it was not answered completely
         bool Ask(string date, string time, List<PacsStudy> l) { return Ask(date, time, l, 0); }
         bool Ask(string date, string time, List<PacsStudy> l, int most)
         {
-            for (int i = 0; ; i++) try { l.Clear(); return With<bool>(delegate(DicomLine w) { l.Clear(); SortedDictionary<uint, string> q = Q("STUDY"); q[0x00080020] = date; q[0x00080030] = time; q[0x00080061] = ""; q[0x0020000D] = ""; q[0x00201208] = ""; answers = 0; int st = w.Find(q, delegate(Dictionary<uint, string> d) { answers++; PacsStudy x = new PacsStudy(); x.Uid = V(d, 0x0020000D); if (date.Length == 0 && seen.Contains(K(x.Uid))) return true; x.Date = V(d, 0x00080020); x.Modality = V(d, 0x00080061); x.Images = Num(V(d, 0x00201208)); if (x.Uid.Length > 0) l.Add(x); return most == 0 || l.Count < most; }, stop); return st == 0; }, null, false); }
+            for (int i = 0; ; i++) try { l.Clear(); return With<bool>(delegate(DicomLine w) { l.Clear(); SortedDictionary<uint, string> q = Q("STUDY"); q[0x00080020] = date; q[0x00080030] = time; q[0x00080061] = ""; q[0x0020000D] = ""; q[0x00201208] = ""; if (More) foreach (uint t in extra) q[t] = ""; answers = 0; int st = w.Find(q, delegate(Dictionary<uint, string> d) { answers++; PacsStudy x = new PacsStudy(); Fill(x, d); if (date.Length == 0 && seen.Contains(K(x.Uid))) return true; if (Beyond(x.Date, date)) beyond++; l.Add(x); return most == 0 || l.Count < most; }, stop); return st == 0; }, null, false); }
                 catch (ServerAway e) { if (e.InnerException != null && Sender.TimedOut(e.InnerException) && l.Count > 0) return false; throw; }
         }
-        long answers; int safe = 100; HashSet<Key> seen; static Key K(string uid) { Key k = Key.New(); byte[] b = Encoding.ASCII.GetBytes(uid); k.Add(b, 0, b.Length); return k; } internal static Key KeyOf(string uid) { return K(uid); }
-        void Tell(List<PacsStudy> l, Action<PacsStudy> on) { foreach (PacsStudy x in l) if (seen.Add(K(x.Uid))) on(x); }
+        long answers, beyond; int safe = 100; HashSet<Key> seen; static Key K(string uid) { Key k = Key.New(); byte[] b = Encoding.ASCII.GetBytes(uid); k.Add(b, 0, b.Length); return k; } internal static Key KeyOf(string uid) { return K(uid); }
+        void Tell(List<PacsStudy> l, Action<PacsStudy> on) { foreach (PacsStudy x in l) if (x.Uid.Length == 0) Strange(x); else if (seen.Add(K(x.Uid))) on(x); }
+        // What is said about a part is kept until the part is finished, so that a question that is asked again never says it twice, and never forgets what was said about the parts before it
+        readonly List<string> cutNow = new List<string>(), oddNow = new List<string>(); readonly HashSet<Key> odd = new HashSet<Key>(), oddKeys = new HashSet<Key>();
+        void Short(string s) { if (!cutNow.Contains(s)) cutNow.Add(s); }
+        internal void Strange(PacsStudy x) { Key k = K(x.Uid + "|" + x.Date + "|" + x.Time + "|" + x.PatientId + "|" + x.Accession + "|" + x.Modality); if (odd.Contains(k) || !oddKeys.Add(k)) return; if (oddNow.Count < 5) oddNow.Add((x.Date.Length > 0 ? "from " + x.Date : "without a date") + (x.PatientId.Length > 0 ? ", patient " + x.PatientId : "") + (x.Accession.Length > 0 ? ", accession number " + x.Accession : "")); }
+        void Settle() { foreach (string s in cutNow) if (!Cut.Contains(s)) Cut.Add(s); cutNow.Clear(); int n = oddKeys.Count; if (n == 0) return; Odd.Add(n + (n == 1 ? " study has" : " studies have") + " no valid study ID in the server, so " + (n == 1 ? "it" : "they") + " cannot be fetched: " + string.Join("; ", oddNow) + (n > oddNow.Count ? " and " + (n - oddNow.Count) + " more" : "")); Log.Enqueue("warn|" + Odd[Odd.Count - 1]); odd.UnionWith(oddKeys); oddKeys.Clear(); oddNow.Clear(); }
         static string D(DateTime d) { return d.ToString("yyyyMMdd", CultureInfo.InvariantCulture); }
         // Some servers give only the first hundred or so answers, and not all of them say so. First everything is asked for at once: the number of answers is either all there is or the limit. An answer with that many is asked again in two halves
         int Days(DateTime a, DateTime b, Action<PacsStudy> on)
@@ -314,23 +336,32 @@ namespace Dm
         static string T(int s) { return (s / 3600).ToString("00") + (s / 60 % 60).ToString("00") + (s % 60).ToString("00"); }
         int Times(string day, int from, int to, Action<PacsStudy> on)
         {
-            if (stop()) return 0; List<PacsStudy> l = new List<PacsStudy>(); bool all = Ask(day, T(from) + "-" + T(to - 1) + ".999999", l); if (all && l.Count <= safe && l.Count < LimitSeen) { Tell(l, on); return l.Count; } if (to - from <= 1) { Tell(l, on); if (!all || l.Count >= LimitSeen) Cut.Add("Studies from " + day + " at " + T(from) + ": the server does not list all of them"); return l.Count; }
+            if (stop()) return 0; List<PacsStudy> l = new List<PacsStudy>(); bool all = Ask(day, T(from) + "-" + T(to - 1) + ".999999", l); if (all && l.Count <= safe && l.Count < LimitSeen) { Tell(l, on); return l.Count; } if (to - from <= 1) { Tell(l, on); if (!all || l.Count >= LimitSeen) Short("Studies from " + day + " at " + T(from) + ": the server does not list all of them"); return l.Count; }
             int m = (from + to) / 2, n = Times(day, from, m, on) + Times(day, m, to, on); Tell(l, on); Judge(all, l.Count, n); return Math.Max(n, l.Count);
         }
         // All studies, a month at a time
-        public long Studies(Action<PacsStudy> on, Action<string> now)
+        public long Studies(Action<PacsStudy> on, Action<string> now) { return Studies(on, now, null, null, null); }
+        // did: this part is not needed (a year, a month, before, after or none). ready: a part is finished. had: studies that are known from an earlier time, they are not told again
+        internal long Studies(Action<PacsStudy> on, Action<string> now, Func<string, bool> did, Action<string> ready, HashSet<Key> had)
         {
-            seen = new HashSet<Key>(); Cut.Clear(); long n = 0; Action<PacsStudy> one = delegate(PacsStudy x) { n++; on(x); }; DateTime end = DateTime.Today.AddDays(1), a = new DateTime(1990, 1, 1);
+            seen = had ?? new HashSet<Key>(); cutNow.Clear(); oddKeys.Clear(); oddNow.Clear(); long n = seen.Count; if (did == null) did = delegate(string x) { return false; }; Action<string> tell = ready; ready = delegate(string x) { Settle(); if (tell != null) tell(x); }; Action<PacsStudy> one = delegate(PacsStudy x) { n++; on(x); }; DateTime end = DateTime.Today.AddDays(1), a = new DateTime(1990, 1, 1);
             const int most = 2000; if (now != null) now("the number of answers"); List<PacsStudy> p0 = new List<PacsStudy>(); Ask("18000101-22000101", "", p0, most); int first = p0.Count; if (first >= most) { first = 0; safe = most - 1; } else if (first > 0) { LimitSeen = first; safe = first - 1; }
-            if (now != null) now("before 1990"); Days(new DateTime(1800, 1, 1), a.AddDays(-1), one); while (a <= end && !stop()) { DateTime b = a.Year < 2000 ? a.AddYears(1) : a.AddMonths(1); if (now != null) now(a.ToString(a.Year < 2000 ? "yyyy" : "yyyy-MM", CultureInfo.InvariantCulture)); Days(a, b.AddDays(-1), one); a = b; } if (!stop()) Days(a, new DateTime(2200, 1, 1), one);
+            List<PacsStudy> odd = new List<PacsStudy>(); beyond = 0; if (!stop()) Ask("18010101-18010102", "", odd, 50); if (beyond > 0 && !stop())
+            {
+                if (now != null) now("all studies at once"); Log.Enqueue("info|The server does not look at dates in a question, so all studies are asked for at once"); List<PacsStudy> l = new List<PacsStudy>(); bool all = Ask("", "", l); if (stop()) { seen = null; return n; } Tell(l, one); LimitSeen = int.MaxValue; bool less = !all || first > 0 && l.Count < first;
+                // The number of answers can be a limit that the server does not tell about, and there is no other question that shows it
+                Short(less ? "The server does not look at dates and did not list everything. It listed " + n + " studies. Ask IT how many there are" : "The server does not look at dates, so nothing shows whether it listed everything. It listed " + n + " studies. Compare the number with IT"); if (less) Settle(); else ready("*"); seen = null; return n;
+            }
+            if (!did("before")) { if (now != null) now("before 1990"); Days(new DateTime(1800, 1, 1), a.AddDays(-1), one); if (!stop()) ready("before"); }
+            while (a <= end && !stop()) { DateTime b = a.Year < 2000 ? a.AddYears(1) : a.AddMonths(1); string part = a.ToString(a.Year < 2000 ? "yyyy" : "yyyy-MM", CultureInfo.InvariantCulture); if (!did(part)) { if (now != null) now(part); Days(a, b.AddDays(-1), one); if (!stop()) ready(part); } a = b; } if (!stop() && !did("after")) { Days(a, new DateTime(2200, 1, 1), one); if (!stop()) ready("after"); }
             if (!stop() && first > 0) { if (n <= first && LimitSeen == first) { LimitSeen = int.MaxValue; Cut.Clear(); } else if (n > first) Log.Enqueue("info|The server gives at most " + LimitSeen + " answers to a question. More and smaller questions are used"); }   // the first answer had everything
             // Studies without a date answer to no date at all
-            if (!stop())
+            if (!stop() && !did("none"))
             {
                 if (now != null) now("without a date"); List<PacsStudy> l = new List<PacsStudy>(); long was = n; bool all = false; try { all = Ask("", "", l); } catch (ServerAway) { } if (stop()) { seen = null; return n; } Tell(l, one); if (n > was) Log.Enqueue("info|" + (n - was) + " studies have no date or a wrong one");
-                if (!all || LimitSeen != int.MaxValue || answers < was) { Cut.Add("Studies without a date: the server cannot list them. Ask IT whether there are any"); Log.Enqueue("warn|The server cannot list studies without a date, because the number of answers is limited. Ask IT whether there are any"); }
+                if (!all || LimitSeen != int.MaxValue || answers < was) { Short("Studies without a date: the server cannot list them. Ask IT whether there are any"); Log.Enqueue("warn|The server cannot list studies without a date, because the number of answers is limited. Ask IT whether there are any"); }
             }
-            seen = null; return n;
+            if (!stop()) Settle(); seen = null; return n;
         }
         // All images of a study. whole: the list is known to be complete
         public List<Picture> Pictures(PacsStudy st, out bool whole) { bool counted; return Pictures(st, out whole, out counted); }
@@ -338,11 +369,11 @@ namespace Dm
         {
             bool ok = true, sure = false; List<Picture> l = With<List<Picture>>(delegate(DicomLine w)
             {
-                ok = true; List<Picture> o = new List<Picture>(); HashSet<string> had = new HashSet<string>(StringComparer.Ordinal); List<KeyValuePair<string, int>> series = new List<KeyValuePair<string, int>>(); SortedDictionary<uint, string> q = Q("SERIES"); q[0x0020000D] = st.Uid; q[0x0020000E] = ""; q[0x00201209] = "";
+                ok = true; List<Picture> o = new List<Picture>(); Dictionary<string, Picture> had = new Dictionary<string, Picture>(StringComparer.Ordinal); List<KeyValuePair<string, int>> series = new List<KeyValuePair<string, int>>(); SortedDictionary<uint, string> q = Q("SERIES"); q[0x0020000D] = st.Uid; q[0x0020000E] = ""; q[0x00201209] = "";
                 int c = w.Find(q, delegate(Dictionary<uint, string> d) { string u = V(d, 0x0020000E); if (u.Length > 0) series.Add(new KeyValuePair<string, int>(u, Num(V(d, 0x00201209)))); return true; }, stop); if (c != 0) ok = false; int total = 0; bool counts = true;
                 foreach (KeyValuePair<string, int> x in series)
                 {
-                    if (stop()) { ok = false; break; } int was = o.Count; q = Q("IMAGE"); q[0x00080016] = ""; q[0x00080018] = ""; q[0x0020000D] = st.Uid; q[0x0020000E] = x.Key; c = w.Find(q, delegate(Dictionary<uint, string> d) { Picture p = new Picture(); p.Sop = V(d, 0x00080018); p.Cls = V(d, 0x00080016); p.Series = x.Key; if (p.Sop.Length > 0 && had.Add(p.Sop)) o.Add(p); return true; }, stop); if (c != 0 || o.Count - was < x.Value || x.Value == 0 && o.Count - was >= LimitSeen || o.Count == was) ok = false; if (x.Value == 0) counts = false; total += x.Value;
+                    if (stop()) { ok = false; break; } int was = o.Count; q = Q("IMAGE"); q[0x00080016] = ""; q[0x00080018] = ""; q[0x0020000D] = st.Uid; q[0x0020000E] = x.Key; if (More) { q[0x00200013] = ""; q[0x00280008] = ""; q[0x00280010] = ""; q[0x00280011] = ""; } c = w.Find(q, delegate(Dictionary<uint, string> d) { Picture p = new Picture(); p.Sop = V(d, 0x00080018); p.Cls = V(d, 0x00080016); p.Series = x.Key; if (More) { p.Number = V(d, 0x00200013); p.Frames = V(d, 0x00280008); p.Rows = V(d, 0x00280010); p.Columns = V(d, 0x00280011); } Picture was0; if (p.Sop.Length == 0) return true; if (!had.TryGetValue(p.Sop, out was0)) { had[p.Sop] = p; o.Add(p); } else if (was0.Series != p.Series) { was0.Twin = true; ok = false; } return true; }, stop); if (c != 0 || o.Count - was < x.Value || x.Value == 0 && o.Count - was >= LimitSeen || o.Count == was) ok = false; if (x.Value == 0) counts = false; total += x.Value;
                 }
                 if (series.Count == 0 || series.Count >= LimitSeen || o.Count < st.Images || counts && o.Count < total) ok = false; sure = ok && (st.Images > 0 || counts); return o;
             }, null, false); whole = ok; counted = sure; return l;
@@ -357,49 +388,78 @@ namespace Dm
             foreach (string u in sops) if (!have.Contains(u) && !stop()) { int a = With<int>(delegate(DicomLine w) { SortedDictionary<uint, string> q = Q("IMAGE"); q[0x00080018] = u; q[0x0020000D] = study; q[0x0020000E] = ""; return w.Find(q, delegate(Dictionary<uint, string> d) { if (V(d, 0x00080018) == u) have.Add(u); return true; }, stop); }, null, false); if (before && a != 0) throw new DmException("The PACS does not answer searches for images: " + Status(a)); } return have;
         }
 
+        // What the server has of a study, asked before anything is sent to it. An answer that is no answer is an error. all: nothing is left out
+        internal Dictionary<string, Picture> There(string study, out bool all)
+        {
+            Dictionary<string, Picture> o = new Dictionary<string, Picture>(StringComparer.Ordinal); int n = 0, a = With<int>(delegate(DicomLine w) { n = 0; SortedDictionary<uint, string> q = Q("SERIES"); q[0x0020000D] = study; q[0x0020000E] = ""; return w.Find(q, delegate(Dictionary<uint, string> d) { n++; return true; }, stop); }, null, false); if (a != 0) throw new DmException("The new PACS does not answer searches: " + Status(a)); all = true; if (n == 0) return o;
+            PacsStudy st = new PacsStudy(); st.Uid = study; foreach (Picture p in Pictures(st, out all)) o[p.Sop] = p; if (o.Count == 0 && !all && !stop()) throw new DmException("The new PACS has something of this study, but it does not tell which images"); return o;
+        }
+
         // ---- fetching
         // Images are put in this folder. For C-MOVE this computer listens from now until Dispose
-        public void Begin(string folder) { dir = folder; if (dir.Length > 0) Folder(Win.Join(dir, ".in")); if (!s.Get && r == null) { Receiver x = new Receiver(s, Take); x.Start(); r = x; } }
-        public void End() { if (r != null) { string t; while (r.Log.TryDequeue(out t)) Log.Enqueue(t); r.Dispose(); r = null; } if (dir.Length > 0) Win.DeleteDir(Win.Join(dir, ".in")); }
+        public void Begin(string folder) { dir = folder ?? ""; if (dir.Length > 0) Folder(Win.Join(dir, ".in")); if (!s.Get && r == null) { Receiver x = new Receiver(s, Take); x.Start(); r = x; } }
+        public void End() { if (r != null) { string t; while (r.Log.TryDequeue(out t)) Log.Enqueue(t); r.Dispose(); r = null; } if (dir.Length > 0) { Win.DeleteDir(Win.Join(dir, ".in")); Win.ForgetFolders(); } }
         public bool Listening { get { return r != null; } }
         // One image comes, on our own connection or on one that the server made. "" = it is saved
         string Take(DicomLine w, Msg m, string from)
         {
             if (!m.Data) return "There is no image"; string ts = w.Ts(m.Ctx); bool ok = m.Sop.Length > 0 && m.Sop.Length <= 64 && ts.Length > 0; foreach (char c in m.Sop) if (c != '.' && (c < '0' || c > '9')) ok = false; if (ok && Room != null) ok = Room(1 << 20); if (!ok) { w.Data(null); return "The image cannot be taken"; } if (r != null) { string t; while (r.Log.TryDequeue(out t)) Log.Enqueue(t); }
+            if (Into != null) { string no = Into(w, m, ts, from); if (no == NotAsked) Interlocked.Increment(ref foreign); return no; }
             using (Taker f = new Taker(Win.Join(Win.Join(dir, ".in"), Interlocked.Increment(ref tmp).ToString("x") + "-" + Guid.NewGuid().ToString("N") + ".dmtmp")))
             {
-                f.Top(m.Cls, m.Sop, ts, from); w.Data(f.Add); Head h = new Head(); string e = f.Check(h, m.Sop); Order o; string study = e.Length == 0 ? h.Str(0x0020000D) : ""; if (e.Length > 0) { foreach (Order x in orders.Values) if (x.Want != null && x.Want.Exists(delegate(Picture p) { return p.Sop == m.Sop; })) { x.Why[m.Sop] = e; Touch(x); } return e; }
-                if (!orders.TryGetValue(study, out o)) return "This image was not asked for"; Touch(o); if (o.Have.ContainsKey(m.Sop) || Known != null && Known(m.Sop)) { o.Have[m.Sop] = 1; return ""; }
+                f.Top(m.Cls, m.Sop, ts, from); w.Data(f.Add); Head h = new Head(); string e = f.Check(h, m.Sop); Order o; string study = e.Length == 0 ? h.Str(0x0020000D) : ""; if (e.Length > 0) return Refuse(null, m.Sop, e);
+                if (!orders.TryGetValue(study, out o)) { Interlocked.Increment(ref foreign); return NotAsked; } Touch(o); if (o.Have.ContainsKey(m.Sop) || o.Skip != null && o.Skip.Contains(m.Sop) || Known != null && Known(m.Sop)) { o.Have[m.Sop] = 1; return ""; }
                 if (!Pace.Take(f.Size, stop)) return "Stopped"; if (Room != null && !Room(f.Size)) return "Stopped"; Touch(o);
                 try
                 {
-                    string rel = Place == null ? null : Place(h); if (string.IsNullOrEmpty(rel)) rel = SortJob.Safe(study) + "\\" + SortJob.Safe(m.Sop) + ".dcm"; string to = Win.Join(dir, rel); Folder(Win.Parent(to)); int nr = 1; while (!f.Name(Fs.NumberedPath(to, nr))) if (++nr > 10000) throw new DmException("There is no free name for the file"); f.Settle();
+                    string rel = Place == null ? null : Place(h); if (string.IsNullOrEmpty(rel)) rel = SortJob.Safe(study) + "\\" + SortJob.Safe(m.Sop) + ".dcm"; string to = Win.Join(dir, rel); Folder(Win.Parent(to)); int nr = 1; while (!f.Name(Fs.NumberedPath(to, nr))) if (Adopt && f.Same(Fs.NumberedPath(to, nr))) break; else if (++nr > 10000) throw new DmException("There is no free name for the file"); f.Settle();
                     Got g = new Got(); g.Sop = m.Sop; g.Ts = ts; g.Study = study; g.Path = Fs.NumberedPath(to, nr).Substring(Win.Join(dir, "").Length); g.Size = f.Size; g.Time = f.Time; g.Sum = f.Sum; if (Saved != null) Saved(o, g); o.Have[m.Sop] = 1; string no; o.Why.TryRemove(m.Sop, out no); lock (came) came.Add(m.Cls); Interlocked.Increment(ref Files); Interlocked.Add(ref Bytes, f.Size); return "";
                 }
                 catch (DmException x) { o.Why[m.Sop] = x.Message; return x.Message; }
             }
         }
+        internal const string NotAsked = "This image was not asked for"; long foreign, excused;   // images of other studies that the server sent, and how many of its failures they have explained
+        // For the one who takes the images instead of the folder
+        internal Order Of(string study) { Order o; return orders.TryGetValue(study, out o) ? o : null; }
+        internal void Arrived(Order o, string sop, string kind, long size) { Touch(o); o.Have[sop] = 1; string no; o.Why.TryRemove(sop, out no); lock (came) came.Add(kind); Interlocked.Increment(ref Files); Interlocked.Add(ref Bytes, size); }
+        internal string Refuse(Order o, string sop, string why) { if (o == null) { foreach (Order x in orders.Values) if (x.Want != null && x.Want.Exists(delegate(Picture p) { return p.Sop == sop; })) o = x; if (o == null) { ICollection<Order> all = orders.Values; if (all.Count == 1) foreach (Order x in all) o = x; } } if (o != null) { o.Why[sop] = why; Touch(o); } return why; }
+        internal void TouchAll() { foreach (Order o in orders.Values) Touch(o); }
         static void Touch(Order o) { Interlocked.Exchange(ref o.At, Mono.Now.Ticks); }
         static bool Done(Order o) { return o.Listed && o.Left().Count == 0; }
         // Fetches everything of a study that is not here yet. What did not come is in Missing. Throws ServerAway when the server does not answer
-        public Order Fetch(PacsStudy st)
+        public Order Fetch(PacsStudy st) { Order o = new Order(); o.Study = st; o.Want = Pictures(st, out o.Listed, out o.Counted); return Fetch(o); }
+        // The list of images has been asked for already
+        internal Order Fetch(Order o)
         {
-            if (dir.Length == 0) throw new DmException("There is no folder for the images"); Order o = new Order(); o.Study = st; o.Want = Pictures(st, out o.Listed, out o.Counted); if (Known != null) foreach (Picture p in o.Want) if (Known(p.Sop)) o.Have[p.Sop] = 1; if (stop() || Done(o) && o.Counted) return o;
-            while (!orders.TryAdd(st.Uid, o)) { if (stop()) return o; Thread.Sleep(50); } string why = ""; bool proven = o.Counted;   // the same study can be in the list twice, when images have been added to it
+            if (dir.Length == 0 && Into == null) throw new DmException("There is no folder for the images"); PacsStudy st = o.Study; if (o.Skip != null) foreach (Picture p in o.Want) if (o.Skip.Contains(p.Sop)) o.Have[p.Sop] = 1; o.At = Mono.Now.Ticks; if (Known != null) foreach (Picture p in o.Want) if (Known(p.Sop)) o.Have[p.Sop] = 1; if (stop() || Done(o) && o.Counted && !o.Force) return o;
+            while (!orders.TryAdd(st.Uid, o)) { if (stop()) return o; Thread.Sleep(50); } string why = ""; bool proven = o.Counted; int odd = o.Force ? 1 : 0;   // odd: images that the server could not send and that are not in its list. the same study can be in the list twice, when images have been added to it
             try
             {
                 for (o.Rounds = 0; o.Rounds < 4 && !stop(); o.Rounds++)
                 {
-                    if (o.Rounds > 1) Pause(500 << o.Rounds); List<Picture> left = o.Left(); if (o.Listed && left.Count == 0 && proven) break; bool all = false; int had = o.Have.Count; Msg m = null; ServerAway away = null;
+                    if (o.Rounds > 1) Pause(500 << o.Rounds); List<Picture> left = o.Left(); if (o.Listed && left.Count == 0 && proven && odd == 0) break; bool all = false; long strangers = Interlocked.Read(ref foreign); int had = o.Have.Count; Msg m = null; ServerAway away = null;
                     // Everything at once, or only what is missing when something is here already
-                    if (o.Rounds == 0 && (had == 0 || !proven) || (!o.Listed || !proven) && left.Count == 0) try { all = true; m = Round(o, Q("STUDY"), left, o.Rounds > 0); } catch (ServerAway e) { away = e; }
+                    if (o.Rounds == 0 && (had == 0 || !proven) || (!o.Listed || !proven || odd > 0) && left.Count == 0) try { all = true; m = Round(o, Q("STUDY"), left.Count > 0 ? left : o.Want, o.Rounds > 0); } catch (ServerAway e) { away = e; }
                     else foreach (IGrouping<string, Picture> g in left.GroupBy(delegate(Picture p) { return p.Series; }).ToList()) { List<Picture> l = g.ToList(); for (int i = 0; i < l.Count && !stop() && away == null; i += 50) { List<Picture> some = l.GetRange(i, Math.Min(50, l.Count - i)); SortedDictionary<uint, string> q = Q("IMAGE"); q[0x0020000E] = g.Key; q[0x00080018] = string.Join("\\", some.Select(delegate(Picture p) { return p.Sop; })); try { m = Round(o, q, some, true); } catch (ServerAway e) { away = e; } } }
-                    if (away != null) { if (o.Have.Count == had) { if (o.Rounds > 0) throw away; } why = away.Message; continue; } if (all && m != null && m.Status == 0 && m.Bad <= 0 && (m.Good < 0 || o.Have.Count >= m.Good)) proven = true; if (m == null || Done(o) && (proven || o.Rounds > 0)) break; why = Explain(m, o); if (!o.Listed && m.Status == 0 && m.Bad <= 0) break;
+                    if (away != null) { if (o.Have.Count == had) { if (o.Rounds > 0) throw away; } why = away.Message; continue; } if (all) odd = m == null ? 0 : Unsaid(m, o, strangers); if (all && m != null && m.Status == 0 && m.Bad <= 0 && (m.Good < 0 || o.Have.Count >= m.Good)) proven = true; if (m == null || Done(o) && (proven && odd == 0 || o.Rounds > 0)) break; why = Explain(m, o); if (!o.Listed && m.Status == 0 && m.Bad <= 0) break;
                 }
             }
             finally { Order x; orders.TryRemove(st.Uid, out x); }
-            if (stop()) return o; foreach (Picture p in o.Left()) { string w; o.Missing.Add(new KeyValuePair<string, string>(p.Sop, o.Why.TryGetValue(p.Sop, out w) ? w : (why.Length > 0 ? why : "The server lists the image but did not send it"))); }
-            if (!o.Listed && o.Have.Count < Math.Max(1, st.Images)) o.Error = o.Have.Count + " of " + st.Images + " images came. " + (why.Length > 0 ? why : "The server does not say which are missing"); else if (!proven && o.Missing.Count == 0) o.Error = o.Have.Count + " images came, but the server does not say how many there are, so it is not certain that these are all. " + why; return o;
+            if (stop()) return o; if (o.Why.Count > 0) { HashSet<string> listed = new HashSet<string>(o.Want.Select(delegate(Picture p) { return p.Sop; }), StringComparer.Ordinal); foreach (KeyValuePair<string, string> x in o.Why) if (!listed.Contains(x.Key) && !o.Have.ContainsKey(x.Key)) o.Missing.Add(x); } foreach (Picture p in o.Left()) { string w; o.Missing.Add(new KeyValuePair<string, string>(p.Sop, o.Why.TryGetValue(p.Sop, out w) ? w : (why.Length > 0 ? why : "The server lists the image but did not send it"))); }
+            if (!o.Listed && o.Have.Count < Math.Max(1, st.Images)) o.Error = o.Have.Count + " of " + st.Images + " images came. " + (why.Length > 0 ? why : "The server does not say which are missing"); else if (!proven && o.Missing.Count == 0) o.Error = o.Have.Count + " images came, but the server does not say how many there are, so it is not certain that these are all. " + why; if (odd > 0 && o.Error.Length == 0) o.Error = "The server says that " + odd + (odd == 1 ? " image" : " images") + " could not be sent, but not which. " + (odd == 1 ? "It is" : "They are") + " not in its list of images"; return o;
+        }
+        // The failures that no named image explains. An image of another study that was refused explains one of them
+        int Unsaid(Msg m, Order o, long before)
+        {
+            int named = o.Left().Count; HashSet<string> left = new HashSet<string>(o.Want.Select(delegate(Picture p) { return p.Sop; }), StringComparer.Ordinal); foreach (string s in o.Why.Keys) if (!left.Contains(s) && !o.Have.ContainsKey(s)) named++; int n = m.Bad > 0 ? Math.Max(0, m.Bad - named) : (m.Status != 0 && (m.Status & 0xF000) != 0xB000 && named == 0 ? 1 : 0);
+            for (; n > 0; n--) { long x = Interlocked.Read(ref excused); if (Interlocked.Read(ref foreign) <= Math.Max(x, before) || Interlocked.CompareExchange(ref excused, Math.Max(x, before) + 1, x) != x) break; } return n;
+        }
+        // Only these images, at most 50 of one series. What did not come is in Missing with the reason. Throws ServerAway when the server does not answer
+        public Order Only(string study, List<Picture> want)
+        {
+            if (dir.Length == 0) throw new DmException("There is no folder for the images"); Order o = new Order(); o.Study = new PacsStudy(); o.Study.Uid = study; o.Want = want; o.Listed = o.Counted = true; if (!orders.TryAdd(study, o)) throw new DmException("The study is being fetched already"); string why = "";
+            try { SortedDictionary<uint, string> q = Q("IMAGE"); q[0x0020000E] = want[0].Series; q[0x00080018] = string.Join("\\", want.Select(delegate(Picture p) { return p.Sop; })); Msg m = Round(o, q, want, true); if (m != null) why = Explain(m, o); } finally { Order x; orders.TryRemove(study, out x); }
+            foreach (Picture p in o.Left()) { string w; o.Missing.Add(new KeyValuePair<string, string>(p.Sop, o.Why.TryGetValue(p.Sop, out w) ? w : why.Length > 0 ? why : "The server did not send it")); } return o;
         }
         Msg Round(Order o, SortedDictionary<uint, string> q, List<Picture> want, bool alone)
         {
@@ -417,11 +477,30 @@ namespace Dm
             catch (IOException e) { throw new ServerAway(Say(e), e); } catch (SocketException e) { throw new ServerAway(Say(e), e); } catch (ObjectDisposedException e) { throw new ServerAway("The connection was closed", e); }
             finally { if (!good) w.Broken = true; Back(w); }
         }
-        bool Busy() { return Pace.Why.Length > 0; }
+        bool Busy() { return Pace.Why.Length > 0 || Waits != null && Waits(); }
+        // Asks the server to send a study, or some images of it, to another server. alive: is asked when the server has been quiet for long. False = give up. Returns its last answer
+        internal Msg Push(string study, List<Picture> some, string dest, Func<bool> alive, Action<Msg> told)
+        {
+            SortedDictionary<uint, string> q = Q(some == null ? "STUDY" : "IMAGE"); q[0x0020000D] = study; if (some != null) { q[0x0020000E] = some[0].Series; q[0x00080018] = string.Join("\\", some.Select(delegate(Picture p) { return p.Sop; })); } DicomLine w = Rent(null, false); bool good = false; DateTime at = Mono.Now; try
+            {
+                int asked = w.Ask(DicomLine.MoveUid, 0x21, dest, q); bool end = false; while (true)
+                {
+                    while (!w.Ready(200)) { double quiet = (Mono.Now - at).TotalSeconds; if (stop() && !end) { end = true; w.Cancel(asked); at = Mono.Now; quiet = 0; } if (end && quiet > 3) return null; if (!end && quiet > s.Timeout) { if (alive == null || !alive()) throw new IOException("The server stopped answering"); at = Mono.Now; } }
+                    Msg m = w.Next(); if (m == null) throw new IOException("The server closed the connection"); at = Mono.Now; if (m.Data) w.Data(null); if (m.Field != 0x8021) continue; if (m.Status == 0xFF00) { if (told != null) told(m); continue; } good = true; return m;
+                }
+            }
+            catch (IOException e) { throw new ServerAway(Say(e), e); } catch (SocketException e) { throw new ServerAway(Say(e), e); } catch (ObjectDisposedException e) { throw new ServerAway("The connection was closed", e); }
+            finally { if (!good) w.Broken = true; Back(w); }
+        }
+        // The clinic and the station of a study, when the list of studies does not say. "" = the server does not tell
+        internal void Clinic(PacsStudy st)
+        {
+            With<bool>(delegate(DicomLine w) { SortedDictionary<uint, string> q = Q("SERIES"); q[0x0020000D] = st.Uid; q[0x0020000E] = ""; q[0x00080080] = ""; q[0x00081010] = ""; w.Find(q, delegate(Dictionary<uint, string> d) { if (st.Clinic.Length == 0) st.Clinic = V(d, 0x00080080); if (st.Station.Length == 0) st.Station = V(d, 0x00081010); return true; }, stop); return true; }, null, false);
+        }
         // Why the server did not send everything, in words that help the one who has to fix it
         string Explain(Msg m, Order o)
         {
-            string here = "AE title " + s.Calling + ", address " + (s.Bind.Length > 0 ? s.Bind : mine) + ", port " + s.Listen; if (s.Get) return m.Status == 0 && m.Bad <= 0 ? "" : (m.Bad > 0 ? "The server could not send " + m.Bad + " images (" : "The server did not send the images (") + Status(m.Status) + (m.Text.Length > 0 ? ", " + m.Text : "") + ")";
+            string here = "AE title " + s.Calling + ", address " + (s.Bind.Length > 0 ? s.Bind : mine) + ", port " + s.Listen; if (s.Get) return m.Status == 0 && m.Bad <= 0 ? "" : (m.Bad > 0 ? "The server could not send " + m.Bad + (m.Bad == 1 ? " image (" : " images (") : "The server did not send the images (") + Status(m.Status) + (m.Text.Length > 0 ? ", " + m.Text : "") + ")";
             if (m.Status == 0xA801) return Setup = "The server does not know where to send the images. IT must add this program to the server: " + here;
             if (r != null && r.Refused > 0 && o.Have.Count == 0) return Setup = r.Last + ". IT must register this program in the server with " + here;
             if (r != null && r.Came == 0 && (m.Bad > 0 || m.Status != 0)) return Setup = "The server could not reach this computer. IT must check that the server has " + here + ", and that the firewall of this computer lets " + s.Host + " connect to port " + s.Listen;

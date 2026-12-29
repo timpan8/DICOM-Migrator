@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  DICOM Migrator 0.10.0 - scan, correct, sort and send DICOM files to a PACS.
+  DICOM Migrator 0.11.0 - scan, correct, sort and send DICOM files to a PACS.
 .DESCRIPTION
   This one file is the whole program. Right-click it and choose "Run with PowerShell", or run
     powershell -ExecutionPolicy Bypass -File .\DICOM-Migrator.ps1
@@ -10,11 +10,11 @@
   A settings file on a disk or in a shared folder, or its https address. It is read at this start. The same can be chosen for every start under Settings, Program.
 #>
 [CmdletBinding()]
-param([switch]$Child, [string]$DataDir = '', [string]$Settings = '', [switch]$Test, [switch]$Wait)
+param([switch]$Child, [string]$DataDir = '', [string]$Settings = '', [switch]$Test, [switch]$Wait, [switch]$FromWindows, [switch]$FromCrash, [int]$WatchFor = 0)   # FromWindows: started by Windows. FromCrash: after a crash. WatchFor: waits for that process to end
 $ErrorActionPreference = 'Stop'
-$AppVersion = '0.10.0'
+$AppVersion = '0.11.0'
 $ScriptPath = $PSCommandPath
-# ---- SETTINGS AS CODE. The text from Settings, Import and export, takes the place of the next line. It is used on a computer that has no settings yet
+# ---- SETTINGS AS CODE. The text from Settings, Back up settings, takes the place of the next line. It is used on a computer that has no settings yet
 $Preset = ''
 # A locked down PowerShell cannot show a message box, so the text is shown in a console window
 if ("$($ExecutionContext.SessionState.LanguageMode)" -ne 'FullLanguage') {
@@ -34,7 +34,7 @@ $cfg = @{
     hours = $false; hourFrom = '18:00'; hourTo = '06:00'; hourWeek = $true
     mode = ''; dicom = ''; win = ''; max = $false; work = ''; theme = 0; files = 0; conn = 0; low = $false; ps7 = $false; full = $false; one = $false
     ae = 'MIGRATOR'; rae = ''; tls = $false; thumb = ''; timeout = 60; retries = 3; share = 0; nodes = @(); links = @(); aes = @(); off = @(); clinicTag = $true; nameOff = @(); anon = @('name', 'id', 'birth', 'owner', 'vet', 'acc', 'note', 'private', 'clinic'); anonKey = $false; verTags = $false; menu = @('Files', 'Pacs')
-    copies = ''; sorted = ''; unpacked = ''; moved = ''; repaired = ''; rpend = '.dcm'; pictures = ''; pics = ''; levels = @('Clinic', 'Study date', 'Patient ID'); sortname = 'sop'; sorts = @(); sortdate = 0; sortsame = 0; target = 'pacs'; pacs = ''; known = @(); team = ''; teamdir = ''; teamsend = $true; teamat = @(); teamjob = 0; clDay = ''
+    copies = ''; sorted = ''; unpacked = ''; moved = ''; repaired = ''; rpend = '.dcm'; pictures = ''; pics = ''; levels = @('Clinic', 'Study date', 'Patient ID'); sortname = 'sop'; sorts = @(); sortdate = 0; sortsame = 0; target = 'pacs'; pacs = ''; rlDay = ''; known = @(); team = ''; teamdir = ''; teamsend = $true; teamat = @(); teamjob = 0; clDay = ''; auto = @(); crash = $false
     sqlon = $false; sqlkind = 1; sqlfile = ''; sqltags = $false; sqlsrv = ''; sqldb = 'DicomMigrator'; sqlauth = 0; sqluser = ''; sqlenc = $true; sqltrust = $false
     like = 1; likeRings = $true; likeShort = $true; likeTypos = $true; oneName = 'All files'; clueCols = @('Date', 'Address', 'Station', 'Device', 'Serial', 'Vet', 'Folder')
 }
@@ -73,23 +73,38 @@ function Find-Pwsh {
     foreach ($p in "$env:ProgramFiles\PowerShell\7\pwsh.exe", "$env:LOCALAPPDATA\Microsoft\WindowsApps\pwsh.exe") { if (Test-Path -LiteralPath $p) { $script:pwshAt = $p; return $p } }
     $c = Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $script:pwshAt = $c.Source }; $script:pwshAt
 }
-function New-Start([switch]$Admin, [switch]$Wait, [switch]$Plain) {
+function New-Start([switch]$Admin, [switch]$Wait, [switch]$Plain, [string]$More = '') {
     # A 32-bit PowerShell runs out of memory with large archives
     $exe = "$env:SystemRoot\$(if ([IntPtr]::Size -eq 4 -and [Environment]::Is64BitOperatingSystem) { 'Sysnative' } else { 'System32' })\WindowsPowerShell\v1.0\powershell.exe"; if ($cfg.ps7 -and -not $Plain) { $p = Find-Pwsh; if ($p) { $exe = $p } }
-    $d = $DataDir; if ($d.EndsWith('\')) { $d += '\' }; $i = New-Object Diagnostics.ProcessStartInfo; $i.FileName = $exe; $i.Arguments = '-NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Child -DataDir "{1}"{2}{3}' -f $ScriptPath, $d, $(if ($SharedArg) { ' -Settings "{0}"' -f $(if ($SharedArg.EndsWith('\')) { "$SharedArg\" } else { $SharedArg }) }), $(if ($Wait) { ' -Wait' })
+    $d = $DataDir; if ($d.EndsWith('\')) { $d += '\' }; $i = New-Object Diagnostics.ProcessStartInfo; $i.FileName = $exe; $i.Arguments = '-NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Child -DataDir "{1}"{2}{3}' -f $ScriptPath, $d, $(if ($SharedArg) { ' -Settings "{0}"' -f $(if ($SharedArg.EndsWith('\')) { "$SharedArg\" } else { $SharedArg }) }), "$(if ($Wait) { ' -Wait' })$More"
     $i.UseShellExecute = $true; $i.WindowStyle = 'Hidden'; $i.WorkingDirectory = $env:SystemRoot; if ($Admin) { $i.Verb = 'runas' }; $i
 }
+# ---------------------------------------------------------------- the process that starts the program again after a crash. It has no window. The program takes the file away when it is closed, so a file that is left means that it was not
+if ($WatchFor) {
+    # The process number in the file: -1 when there is no file, 0 when it cannot be read just now
+    function Read-Left { if (-not @('', '.tmp', '.bak' | Where-Object { [IO.File]::Exists($f + $_) }).Count) { return -1 }; try { [int]([IO.File]::ReadAllText($f) | ConvertFrom-Json).pid } catch { 0 } }
+    try { [Diagnostics.Process]::GetProcessById($WatchFor).WaitForExit() } catch { }; Start-Sleep -Milliseconds 1500; $f = [IO.Path]::Combine($DataDir, 'running.json')   # signing out ends this process too
+    # Just after a crash the file can be held by another program, or be between its old and its new text. It is read again for a while before the answer is no
+    $was = 0; for ($i = 0; $i -lt 50 -and -not $was; $i++) { $was = Read-Left; if (-not $was) { Start-Sleep -Milliseconds 200 } }; if ($was -ne $WatchFor) { exit }
+    $c = [IO.Path]::Combine($DataDir, 'crashes.txt'); $now = [DateTime]::UtcNow; $l = @(try { [IO.File]::ReadAllLines($c) } catch { }) + $now.ToString('o'); $l = @($l | Where-Object { $d = [DateTime]::MinValue; [DateTime]::TryParse($_, [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind', [ref]$d) -and $d -le $now -and ($now - $d).TotalHours -lt 24 }); $ten = @($l | Where-Object { ($now - [DateTime]::Parse($_, [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind')).TotalMinutes -lt 10 }).Count; $ok = $false; for ($i = 0; $i -lt 50 -and -not $ok; $i++) { try { [IO.File]::WriteAllLines($c, [string[]]$l); $ok = $true } catch { Start-Sleep -Milliseconds 200 } }; if (-not $ok) { exit }
+    if ($ten -ge 3 -or $l.Count -ge 6) {   # quickly, or slowly but again and again
+        $g = if ($cfg.logdir -and [IO.Directory]::Exists($cfg.logdir)) { $cfg.logdir } else { [IO.Path]::Combine($DataDir, 'log') }; $t = ''; try { $x = @([IO.Directory]::GetFiles($g, '*.log') | Sort-Object { [IO.File]::GetLastWriteTimeUtc($_) })[-1]; $s = New-Object IO.StreamReader([IO.File]::Open($x, 'Open', 'Read', 'ReadWrite, Delete')); $t = @($s.ReadToEnd().TrimEnd() -split "`r?`n" | Select-Object -Last 4 | ForEach-Object { if ($_.Length -gt 220) { $_.Substring(0, 220) + '...' } else { $_ } }) -join "`n"; $s.Dispose() } catch { }
+        try { [IO.File]::Delete($c) } catch { }; Stop-WithMessage "DICOM Migrator has ended by itself $(if ($ten -ge 3) { "$ten times in 10 minutes" } else { "$($l.Count) times in a day" }), so it is not started again now. What it had saved is still there. Open it yourself to go on.`n`nThe last lines of the log in ${g}:`n`n$t"
+    }
+    # Somebody can be faster and open it first. That copy takes the file away, also when it is closed again soon, so the file is asked every time and not only the lock
+    for ($i = 0; $i -lt 50; $i++) { $mine = Lock-Data 0; $was = Read-Left; if ($was -and $was -ne $WatchFor) { exit }; if ($mine) { Unlock-Data; [void][Diagnostics.Process]::Start((New-Start -More ' -FromCrash')); exit }; Start-Sleep -Milliseconds 200 }; exit
+}
 if (-not $Child -and -not $Test) {
-    if (Lock-Data 0) { Unlock-Data } else {   # it is already open: bring that window to the front
+    if (Lock-Data 0) { Unlock-Data } elseif ($FromWindows) { exit } else {   # it is already open: bring that window to the front
         try { [IO.File]::WriteAllText($ShowFile, '') } catch { }; for ($i = 0; $i -lt 20 -and [IO.File]::Exists($ShowFile); $i++) { Start-Sleep -Milliseconds 200 }
         if ([IO.File]::Exists($ShowFile)) { try { [IO.File]::Delete($ShowFile) } catch { }; Stop-WithMessage 'DICOM Migrator is already open. If you cannot see its window, end PowerShell in Task Manager and start again.' }; exit
     }
-    $p = [Diagnostics.Process]::Start((New-Start))
+    $p = [Diagnostics.Process]::Start((New-Start -More $(if ($FromWindows) { ' -FromWindows' })))
     # A company policy can stop the second start without a word
     if ('Undefined', 'Bypass', 'Unrestricted' -notcontains "$(Get-ExecutionPolicy -Scope MachinePolicy)" -or $cfg.ps7) { if ($p -and $p.WaitForExit(3000) -and $p.ExitCode) { if ($cfg.ps7) { $cfg.ps7 = $false; $p = [Diagnostics.Process]::Start((New-Start -Plain)) } else { Stop-WithMessage 'A company policy stops DICOM-Migrator.ps1 from running. Ask IT to allow it.' } } }
     exit
 }
-if (-not (Lock-Data $(if ($Wait) { 20 } else { 2 }))) { Stop-WithMessage "DICOM Migrator is already open, or your account may not write in $DataDir." }
+if (-not (Lock-Data $(if ($Wait) { 20 } else { 2 }))) { if ($FromWindows -or $FromCrash) { exit }; Stop-WithMessage "DICOM Migrator is already open, or your account may not write in $DataDir." }
 try { [IO.File]::Delete($ShowFile) } catch { }
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
@@ -484,6 +499,8 @@ namespace Dm
         // For a file that is already in memory
         public Kind Load(byte[] all, int n) { B = all; Clear(); N = n; FileLen = n; try { Kind k = Parse(); return Kind = need == 0 ? k : Kind.CutOff; } catch (Exception) { Count = 0; Why = Strange; return Kind = Kind.Damaged; } }
 
+        // For the beginning of an image that is still coming, so its length is not known. Ok = all tags before the pixels are there
+        internal Kind LoadPart(byte[] all, int n) { B = all; Clear(); N = n; FileLen = 1L << 50; try { Kind k = Parse(); return Kind = need == 0 && PixelPos > 0 ? k : Kind.CutOff; } catch (Exception) { Count = 0; Why = Strange; return Kind = Kind.Damaged; } }
         Kind Bad(Kind k, string w) { Why = w; return k; }
         static bool Plain(string t) { return t == "1.2.840.10008.1.2" || t == "1.2.840.10008.1.2.1" || t == "1.2.840.10008.1.2.2"; }
         static bool Up(byte c) { return c >= 65 && c <= 90; }
@@ -941,8 +958,10 @@ namespace Dm
         public void Save()
         {
             string t = Win.Join(Home, "catalog.tmp"); foreach (Rec r in Files) if (r.M != null) r.M.Id = -1; Alike a = new Alike(); foreach (Meta m in Metas) m.Tight(a);
-            try { using (Book w = new Book(t)) { w.Head(Root, Scanned, Full); w.Expect(Files.Count); w.Add(Files); w.End(Files.Count); w.Flush(true); } Win.Move(t, Win.Join(Home, Name), true); } catch (Exception) { Win.Delete(t); throw; }
+            try { using (Book w = new Book(t)) { w.Head(Root, Scanned, Full); w.Expect(Files.Count); w.Add(Files); w.End(Files.Count); w.Flush(true); } Win.Move(t, Win.Join(Home, Name), true); } catch (Exception) { Win.Delete(t); throw; } Waits.Save(this);
         }
+        // Which DICOM folder something was saved for. "" = not known
+        internal static string RootOf(string home) { try { using (FileStream f = new FileStream(Win.Join(home, Name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { byte[] b = null; int n; f.Position = 4; if (Pen.Next(f, ref b, out n) && b[0] == 1) return Pack.Get(b, 1); } } catch (Exception) { } return ""; }
         public static Catalog Load(string home)
         {
             string p = Win.Join(home, Name); if (!File.Exists(p)) return null; Catalog c = new Catalog(); c.Home = home;
@@ -1089,6 +1108,10 @@ namespace Dm
         }
         // What one reading thread uses again and again
         sealed class Desk { public readonly Head H = new Head(); public byte[] Big; public char[] Path = new char[600]; public Folder Dir; public int N; public char[] Of(Rec r) { if (r.D != Dir) { string s = Win.Lp(Win.Join(r.D.Path, "")); if (Path.Length < s.Length + 260) Path = new char[s.Length + 600]; s.CopyTo(0, Path, 0, s.Length); N = s.Length; Dir = r.D; } int e = Pack.Chars(r.D.Names, r.At - 1, ref Path, N); Path[e] = '\0'; return Path; } }
+        // One file outside a scan, for Auto send. bench: what one thread uses again and again
+        internal object Bench() { return new Desk(); } internal bool Check(Rec r, object bench) { return ReadOne(r, (Desk)bench); }
+        // About the file that was looked at last. Hollow: it says how large the image is, but there is no image at all. Listing: the list of contents from a disc (DICOMDIR)
+        internal static bool Hollow(object bench) { Head h = ((Desk)bench).H; return h.PixelPos < 0 && Any(h, 0x00280010) && Any(h, 0x00280011); } static bool Any(Head h, uint tag) { int i = h.Find(tag); return i >= 0 && h.E[i].Len >= 2 && (h.B[h.E[i].Val] | h.B[h.E[i].Val + 1]) != 0; } internal static bool Listing(object bench) { return ((Desk)bench).H.Str(0x00020002) == "1.2.840.10008.1.3.10"; }
         // False: the job was stopped before the answer was certain
         bool ReadOne(Rec r, Desk d)
         {
@@ -1426,7 +1449,7 @@ namespace Dm
             HashSet<uint> groups = new HashSet<uint>(); foreach (KeyValuePair<uint, string> k in put) { groups.Add(k.Key >> 16); if (h.Find(k.Key) < 0) add[k.Key] = k.Value; } foreach (uint t in gone) groups.Add(t >> 16); if (raw != null) foreach (uint t in raw.Keys) groups.Add(t >> 16); int end = BodyStart(h); HashSet<uint> done = new HashSet<uint>();
             using (MemoryStream s = new MemoryStream(end + 512))
             {
-                int from = 0; if (h.HasMeta && !h.Deflated && h.DataStart >= 132 && IsAnon(all)) { byte[] m = Meta2(h.B, h.DataStart); s.Write(m, 0, m.Length); from = h.DataStart; }
+                int from = 0; if (!h.Deflated && h.DataStart > 0 && IsAnon(all)) { byte[] m = Meta2(h.B, h.HasMeta ? 132 : 0, h.DataStart); s.Write(m, 0, m.Length); from = h.DataStart; }
                 for (int i = 0; i < h.Count; i++)
                 {
                     El e = h.E[i]; if (e.Tag >> 16 < 8 && e.Pos < h.DataStart) continue; if (e.Pos >= end) break;
@@ -1441,11 +1464,11 @@ namespace Dm
         }
         // An anonymised file gets an empty beginning, and a file header without what programs may have written there themselves. Gives how much of the old file is done
         static bool IsAnon(List<Change> ch) { return ch != null && ch.Exists(delegate(Change c) { return c.By != null && c.By.Set == "anon"; }); }
-        static byte[] Meta2(byte[] b, int end)
+        static byte[] Meta2(byte[] b, int top, int end)
         {
-            MemoryStream m = new MemoryStream(); int len = -1, p = 132;
-            while (p + 8 <= end) { int e = b[p + 2] | b[p + 3] << 8; string vr = Encoding.ASCII.GetString(b, p + 4, 2); bool wide = vr == "OB" || vr == "UN" || vr == "OW" || vr == "SQ" || vr == "UT"; long n = wide ? 12L + BitConverter.ToUInt32(b, p + 8) : 8L + BitConverter.ToUInt16(b, p + 6); if (p + n > end) throw new DmException("The file header is damaged"); if (e == 0 && n == 12) len = (int)m.Length + 8; if (e < 0x13) m.Write(b, p, (int)n); p += (int)n; }
-            byte[] o = m.ToArray(); if (len >= 0) { uint n = (uint)(o.Length - len - 4); for (int i = 0; i < 4; i++) o[len + i] = (byte)(n >> 8 * i); } byte[] all = new byte[132 + o.Length]; Buffer.BlockCopy(b, 128, all, 128, 4); Buffer.BlockCopy(o, 0, all, 132, o.Length); return all;
+            MemoryStream m = new MemoryStream(); int len = -1, p = top;
+            while (p + 8 <= end) { int e = b[p + 2] | b[p + 3] << 8; string vr = Encoding.ASCII.GetString(b, p + 4, 2); bool wide = vr == "OB" || vr == "UN" || vr == "OW" || vr == "SQ" || vr == "UT"; long n = wide ? 12L + BitConverter.ToUInt32(b, p + 8) : 8L + BitConverter.ToUInt16(b, p + 6); if (p + n > end) throw new DmException("The file header is damaged"); if (e == 0 && n == 12) len = (int)m.Length + 8; if (e < 4 || e == 0x10 || e == 0x12) m.Write(b, p, (int)n); p += (int)n; }
+            byte[] o = m.ToArray(); if (len >= 0) { uint n = (uint)(o.Length - len - 4); for (int i = 0; i < 4; i++) o[len + i] = (byte)(n >> 8 * i); } byte[] all = new byte[top + o.Length]; if (top > 0) Buffer.BlockCopy(b, 128, all, 128, 4); Buffer.BlockCopy(o, 0, all, top, o.Length); return all;
         }
         static void New(Stream s, Head h, uint t, string v, Encoding enc) { string vr = Tags.Vr(t); if (vr == "UN") vr = "LO"; WriteEl(s, t, vr, Bytes(v, vr, enc), h.Explicit, h.Big); }
         public static int BodyStart(Head h) { return h.Count > 0 && h.E[h.Count - 1].Tag >> 16 == 0x7FE0 ? h.E[h.Count - 1].Pos : (h.Count > 0 ? h.E[h.Count - 1].End : h.DataStart); }
@@ -1463,7 +1486,7 @@ namespace Dm
             while (p + 12 <= raw.Length && raw[p] == 2 && raw[p + 1] == 0) { string vr = Encoding.ASCII.GetString(raw, p + 4, 2); long n = vr == "OB" || vr == "UN" || vr == "OW" || vr == "SQ" || vr == "UT" ? 12L + BitConverter.ToUInt32(raw, p + 8) : 8L + BitConverter.ToUInt16(raw, p + 6); if (p + n > raw.Length) throw new DmException("The file header is damaged"); p += (int)n; }
             MemoryStream all = new MemoryStream(); all.Write(head, 0, head.Length); byte[] b = new byte[1 << 16]; long at = 0; int g;
             using (DeflateStream d = new DeflateStream(new MemoryStream(raw, p, raw.Length - p), CompressionMode.Decompress)) while ((g = d.Read(b, 0, b.Length)) > 0) { for (int i = 0; i < g && at + i < h.N && at + i < body; i++) if (b[i] != h.B[at + i]) throw new DmException("The compressed file cannot be changed"); int skip = (int)Math.Max(0, Math.Min(g, body - at)); all.Write(b, skip, g - skip); at += g; if (all.Length > 1 << 30) throw new DmException("The compressed file is too large to change"); }
-            want = all.ToArray(); MemoryStream o = new MemoryStream(); if (anon && p > 132) { byte[] m = Meta2(raw, p); o.Write(m, 0, m.Length); } else o.Write(raw, 0, p); using (DeflateStream d = new DeflateStream(o, CompressionMode.Compress, true)) d.Write(want, 0, want.Length); if ((o.Length & 1) == 1) o.WriteByte(0); return o.ToArray();
+            want = all.ToArray(); MemoryStream o = new MemoryStream(); if (anon && p > 0) { byte[] m = Meta2(raw, raw[0] == 2 && raw[1] == 0 && !(raw[128] == 0x44 && raw[129] == 0x49 && raw[130] == 0x43 && raw[131] == 0x4D) ? 0 : 132, p); o.Write(m, 0, m.Length); } else o.Write(raw, 0, p); using (DeflateStream d = new DeflateStream(o, CompressionMode.Compress, true)) d.Write(want, 0, want.Length); if ((o.Length & 1) == 1) o.WriteByte(0); return o.ToArray();
         }
         // Head + the rest of the source from body, to a new file that has no name yet. Then it is read back and checked
         internal static void Fill(NewFile n, SafeFileHandle src, Head h, byte[] head, long body, List<Change> check, Tray w)
@@ -1954,6 +1977,21 @@ namespace Dm
             }
             if (skip == 0) skip = Math.Max(0, top - texts.Count);
         }
+        // Goes through a file that may belong to someone else, and changes nothing. False = something in it cannot be read. length: how far it was read
+        internal static bool Look(string file, Line on, out long length)
+        {
+            length = 0; byte[] b = null; int n; Dictionary<int, string> t = new Dictionary<int, string>(); using (FileStream s = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16)) while (s.Position < s.Length)
+                {
+                    long at = s.Position; if (!Pen.Next(s, ref b, out n)) { s.Position = at; byte[] z = new byte[1 << 16]; int k; while ((k = s.Read(z, 0, z.Length)) > 0) for (int i = 0; i < k; i++) if (z[i] != 0) return false; return true; }
+                    for (int p = 0; p < n; )
+                    {
+                        char op = (char)b[p++]; if (op == 'T') { int id = (int)Pen.GetVar(b, ref p); t[id] = Pack.Get(b, p); p = Pack.Next(b, p); continue; } if (op == 'I') { on(op, new Key(), "", "", 0, 0, 0); continue; } if ("SDKBRUECMONQGWVZXY".IndexOf(op) < 0) return false;
+                        Key x = Pen.GetKey(b, ref p); string text = ""; if (HasText(op) && !t.TryGetValue((int)Pen.GetVar(b, ref p), out text)) text = ""; long v = HasNumber(op) ? (long)Pen.Get(b, ref p) : 0, w = HasTwo(op) ? (long)Pen.Get(b, ref p) : 0; if (HasPath(op)) p = Pack.Next(b, p); on(op, x, text, "", at, v, w);
+                    }
+                    length = s.Position;
+                }
+            return true;
+        }
         // The last word of another status file about the list of corrections. Does not change that file
         public static bool Peek(string file, out Key id, out long n)
         {
@@ -2036,6 +2074,7 @@ namespace Dm
         // Images that have a corrected copy
         public int EditedCount { get { return edited.Count; } }
         // Images in the catalogue that wait for a correction. Those whose file is away are remembered, but not counted
+        internal int NeedVer { get { return Volatile.Read(ref needVer); } }   // another number when an image has been held or let go
         public int NeedCount { get { return Volatile.Read(ref needHere); } }
         // Corrected images that the PACS did not take because it already had the ID
         public int KeptCount { get { return old; } }
@@ -2094,9 +2133,9 @@ namespace Dm
         static bool Skip(Rec r) { return r.Dup || r.Kind == Kind.Clash; }   // another file speaks for this ID
         // ---- anonymise. 0 = off. 1 = it is chosen, but the copies are not saved: no image is sent. 2 = the copies are saved: an image without a copy is not sent, and the sender reads in every copy that it is anonymised with these choices (Veil).
         // It is a file of its own in the folder of the archive, so that everything that sends sees it, also after a crash and for files of a later scan. A file that cannot be understood holds all images
-        volatile int hiding; volatile string veil = ""; readonly string hideFile; public const string HideName = "anonymise.txt", HideWhy = "Anonymise is on, and the image has no anonymised copy", BareWhy = "Anonymise is on, and the copy is not anonymised with the choices that are saved";
+        volatile int hiding; volatile string veil = ""; readonly string hideFile; public const string HideName = "anonymise.txt", HideWhy = "Anonymise is on, and the image has no anonymised copy", BareWhy = "Anonymise is on, and the copy is not anonymised with the choices that are saved", OldWhy = "The anonymised copy was made by an older version, which could leave a name in it";
         public int Hiding { get { return hiding; } } internal string Veil { get { return veil; } set { veil = value ?? ""; } }
-        internal static int HidingAt(string home, out string mark) { mark = ""; string[] l; try { string f = Win.Join(home, HideName); if (!Win.Exists(f)) return 0; l = File.ReadAllLines(f); } catch (Exception) { return 1; } if (l.Length != 3 || l[0] != "1" || l[2] != "end" || !l[1].StartsWith("copies\t", StringComparison.Ordinal) || l[1].Length < 8) return 1; mark = l[1].Substring(7); return 2; }
+        internal static int HidingAt(string home, out string mark) { mark = ""; string[] l; try { string f = Win.Join(home, HideName); if (!Win.Exists(f)) return 0; l = File.ReadAllLines(f); } catch (Exception) { return 1; } if (l.Length != 3 || l[0] != "1" || l[2] != "end" || !l[1].StartsWith("copies\t", StringComparison.Ordinal) || !Anon.Now(l[1].Substring(7))) return 1; mark = l[1].Substring(7); return 2; }   // copies that an older version made are not clean enough, so they have to be saved again
         // It is on in memory before it is on the disk, and off on the disk before it is off in memory. Call Cover afterwards, so the lists show it. mark: Anon.Mark of the choices
         public void Hide(int level, string mark)
         {
@@ -2227,6 +2266,9 @@ namespace Dm
         // A correction is needed but not done: the image must not be sent. Mark all images and call Safe before the first file is changed
         public void Need(Rec r, string why) { lock (gate) { if (closed || Skip(r)) return; why = Line(why); long i; if (needs.Get(r.Sop, out i) && texts[(int)i] == why) { Wait(r, true); return; } Want(r, why); } }
         public void NeedDone(Rec r) { lock (gate) { if (closed || Skip(r)) return; if (needs.Has(r.Sop)) { Do('Q', r.Sop, "", 0); elog.Add('Q', r.Sop, "", "", 0, true); } Wait(r, false); } }
+        // For an image that comes from a PACS and not from the files (PACS to PACS). "", or why the one here is another version of it
+        internal bool Aparts { get { lock (gate) return needs.Count + edited.Count + overs.Count > 0; } }
+        internal string Apart(Key sop) { lock (gate) { if (needs.Count > 0 && needs.Has(sop)) return "This image is in the DICOM folder that is open, and it is held there. The one in the old PACS is not corrected"; return edited.Count > 0 && edited.Has(sop) || overs.Count > 0 && overs.Has(sop) ? "This image is in the DICOM folder that is open, and it is corrected there. Send it from there. The one in the old PACS is not corrected" : ""; } }
         public string WhyNeed(Rec r) { string w = Reason(r); return w.Length > 0 || !Holds(r) ? w : HideWhy; }
         // The same without anonymising, which is not kept for each image. For code that writes the reason back
         internal string Reason(Rec r) { long i; lock (gate) return needs.Get(r.Sop, out i) ? texts[(int)i] : ""; }
@@ -2380,7 +2422,7 @@ namespace Dm
             do
             {
                 int k = Math.Min(max, n); n -= k; byte f = (byte)(last && n == 0 ? 2 : 0); int at = off - 12 - sn;
-                if (k >= 32768 && at >= 0) { Head12(b, off - 12, k, id, f); if (sn > 0) { Buffer.BlockCopy(st, 0, b, at, sn); sn = 0; } Raw(b, at, off + k - at); }
+                if (k >= 32768 && at >= 0) { byte[] was = null; if (Keep) { was = new byte[off - at]; Buffer.BlockCopy(b, at, was, 0, was.Length); } try { Head12(b, off - 12, k, id, f); if (sn > 0) { Buffer.BlockCopy(st, 0, b, at, sn); sn = 0; } Raw(b, at, off + k - at); } finally { if (was != null) Buffer.BlockCopy(was, 0, b, at, was.Length); } }
                 else { Room(k + 12); Head12(st, sn, k, id, f); Buffer.BlockCopy(b, off, st, sn + 12, k); sn += k + 12; }
                 off += k;
             } while (n > 0);
@@ -2402,6 +2444,11 @@ namespace Dm
             Flush(); Used = Mono.Now; wait = (int)Math.Min(3600000, waits + all / 10000); return m;   // very large images take time to save
         }
 
+        // Keep: the image is the same in memory after it has been sent, so that it can be sent again
+        internal bool Keep; byte going;
+        // An image that is sent while it still comes from somewhere else. Every part but the last has an even number of bytes, and 12 free bytes in front of it
+        internal ushort Begin(Loaded l) { going = ctx[l.Pair]; ushort m = Command(going, 1, l.Cls, l.Sop, true); Data(going, l.B, l.Start, l.N - l.Start, false); return m; }
+        internal void Part(byte[] b, int off, int n, bool last, long all) { Data(going, b, off, n, last); if (!last) return; Flush(); Used = Mono.Now; wait = (int)Math.Min(3600000, waits + all / 10000); }
         // How long an answer may take. The first conversation has a shorter limit
         internal void Limit(int ms) { wait = waits = ms; s.SendTimeout = ms; }
 
@@ -2462,7 +2509,7 @@ namespace Dm
     sealed class Loaded
     {
         public const int Front = 1024; const int Whole = 8 << 20, Part = 2 << 20;
-        public Work W; public byte[] B; public int Start, N; public string Error = "", Cls = "", Ts = "", Sop = "", Pair = ""; public SafeFileHandle Rest; public long RestLen; public bool Retry, Disk, Cutoff, Need, Spoiled, Bare; public string Veil = ""; public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false);
+        public Work W; public byte[] B; public int Start, N; public string Error = "", Cls = "", Ts = "", Sop = "", Pair = ""; public SafeFileHandle Rest; public long RestLen; public bool Retry, Disk, Cutoff, Need, Spoiled, Bare, Copy; public string Veil = "", Bar = ""; public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false);
         readonly Head H = new Head(); static readonly byte[] none = new byte[0]; bool pad; long pixels; uint pixelLen; Ahead a1, a2;
         sealed class Ahead { public byte[] B; public int N; public string Error; public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false); }
                 // CHECKSUM OF A CORRECTED COPY. Known: State has a checksum of the file, Should: what it is. It covers the bytes of the file from the first to the last, before anything is changed or converted.
@@ -2485,7 +2532,7 @@ namespace Dm
                 Ts = H.Ts; Start = H.DataStart; if (H.Deflated) { Ts = Assoc.Deflated; int p = 132; while (p + 12 < N && B[p] == 2 && B[p + 1] == 0) { bool lg = B[p + 4] == 79 || B[p + 4] == 85 && B[p + 5] == 78; p += lg ? 12 + BitConverter.ToInt32(B, p + 8) : 8 + (B[p + 6] | B[p + 7] << 8); if (p < 0) break; } Start = p; }
                 if (Start < 0 || Start >= N) { Error = "The file header is too large"; return; }
                 Cls = H.Str(0x00080016); Sop = H.Str(0x00080018); pixels = H.Deflated ? -1 : H.PixelPos; pixelLen = H.PixelLen; if (Cls.Length == 0 || Sop.Length == 0) { Error = "The image has no type or ID"; return; }
-                if (!Scanner.SopOf(H).Equals(want)) { Error = "The file has changed since the scan"; return; } if (Veil.Length > 0 && H.Str(0x00120063) != Veil) { Bare = true; Error = State.BareWhy; return; }
+                if (!Scanner.SopOf(H).Equals(want)) { Error = "The file has changed since the scan"; return; } if (Veil.Length > 0 && H.Str(0x00120063) != Veil) { Bare = true; Error = State.BareWhy; return; } if (Copy && Veil.Length == 0 && Anon.Stale(H.Str(0x00120063))) { Bare = true; Error = State.OldWhy; return; }
                 RestLen = len - N; if (big && (N - Start & 1) == 1) { N--; RestLen++; } if (big) { Win.Seek(f, N); Rest = f; f = null; }
                 if (!H.Deflated && pixelLen == 0xFFFFFFFF && pixels > 0) { frag = true; ended = false; have = 0; skip = Math.Max(0, pixels - N); if (pixels < N && !Walk(B, (int)pixels, N - (int)pixels) || !big && !ended) { Cutoff = true; Error = "The image is cut off or damaged: its end is missing"; if (Known) Spoil(); return; } }
                 if (Known && big) { sum.Reset(); sum.Add(B, 0, N); }
@@ -2496,6 +2543,8 @@ namespace Dm
             catch (Exception) { Error = "The file is damaged"; }
             finally { H.B = none; if (f != null) f.Dispose(); if (Error.Length > 0) Free(); }
         }
+        // An image that is already in memory, read by h. b: a whole file with at least 16 free bytes after n, start: where the tags begin
+        internal void Hold(byte[] b, int start, int n, Head h, string cls, string sop, string ts) { Error = ""; Cutoff = frag = Retry = Disk = Pressed = Need = Spoiled = Known = false; Rest = null; RestLen = 0; B = b; Start = start; N = n; Cls = cls; Sop = sop; Ts = ts; Pair = cls + "|" + ts; pixels = h.Deflated ? -1 : h.PixelPos; pixelLen = h.PixelLen; pad = (n - start & 1) == 1; if (pad) B[N++] = 0; }
         // Size and time when the file was opened. A file that is written to while it is sent would become a mix of two images
         [DllImport("kernel32", SetLastError = true)] static extern bool GetFileInformationByHandle(SafeFileHandle h, [Out] byte[] b);
         long size0, time0; readonly byte[] info = new byte[52];
@@ -2543,9 +2592,12 @@ namespace Dm
             pad = (N - Start + RestLen & 1) == 1; if (pad && Rest == null) B[N++] = 0;
         }
         // For a PACS that only takes the simplest format: the tags are written again without their types. The pixels are not touched
-        public bool Simplify()
+        public bool Simplify() { return Simplify(false); }
+        // part: the rest of the image has not come yet. The one who sends it checks that nothing follows the pixels
+        internal long Pixels { get { return pixels < 0 || pixelLen == 0xFFFFFFFF ? -1 : pixels + pixelLen - Start; } }
+        internal bool Simplify(bool part)
         {
-            if (Ts != Assoc.ExplicitVr || pixels <= Start || pixels > N || pixelLen == 0xFFFFFFFF) return false; long after = N + RestLen + (Rest != null && pad ? 1 : 0) - pixels; if (after != pixelLen && after != (long)pixelLen + (pixelLen & 1)) return false;
+            if (Ts != Assoc.ExplicitVr || pixels <= Start || pixels > N || pixelLen == 0xFFFFFFFF) return false; long after = N + RestLen + (Rest != null && pad ? 1 : 0) - pixels; if (!part && after != pixelLen && after != (long)pixelLen + (pixelLen & 1)) return false;
             using (MemoryStream o = new MemoryStream()) { if (!Plain(o, Start, (int)pixels, 0) || o.Length > pixels) return false; Start = (int)(pixels - o.Length); Buffer.BlockCopy(o.GetBuffer(), 0, B, Start, (int)o.Length); } Ts = Assoc.ImplicitVr; Pair = Cls + "|" + Ts; return true;
         }
         static void Out(MemoryStream o, byte[] b, int tag, uint len) { o.Write(b, tag, 4); o.Write(BitConverter.GetBytes(len), 0, 4); }
@@ -2622,6 +2674,50 @@ namespace Dm
         public volatile bool Trouble; internal double Taken; internal double Tokens = 1; internal DateTime TokenAt = Mono.Now; internal readonly Dictionary<string, DateTime> AeNo = new Dictionary<string, DateTime>(); internal readonly HashSet<string> BadAe = new HashSet<string>(), GoodAe = new HashSet<string>(), Plain = new HashSet<string>(); internal readonly Dictionary<string, bool> Takes = new Dictionary<string, bool>(); internal Flow Flow; internal volatile int Cap = int.MaxValue; internal DateTime CapAt, CapNo; internal double CapWait = 3; internal int CapStep = 1; internal bool Idle, WasDown; internal volatile bool NoWindow, WindowOk;
         internal int Fails, Streak, Patience = 50, Flying; internal long FlyBytes, lastS, lastB; internal double Backoff; internal DateTime Starved, LastOk, BadSince, DownSince, Reached, ProbeAt; internal bool Full; internal readonly Dictionary<int, long> Codes = new Dictionary<int, long>(); internal string AnyAe = "";
         public static Node Make(string host, int port, double weight, double perSecond, double gbDay, long dayBytes) { Node n = new Node(); n.Host = host; n.Port = port; n.Weight = weight; n.MaxPerSecond = perSecond; n.MaxGbDay = gbDay; n.DayBytes = dayBytes; return n; }
+    }
+    // One common count of the connections to each server, for everything that shares the user's limit (Auto send and PACS to PACS). A place is taken before a connection is opened and given back when it is closed,
+    // so the limit cannot be passed however late anybody hears about a change. Share only says who may have how many, and who has too many closes what is too much
+    public sealed class Seats
+    {
+        static readonly Dictionary<string, Seats> all = new Dictionary<string, Seats>(StringComparer.OrdinalIgnoreCase); public static volatile int Most = -1;   // the user's limit now, 0 = none. -1: what each of them was started with
+        public static volatile int TurnMs = 3000; public static volatile ConcurrentQueue<string> Trace; static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        internal readonly List<Seat> L = new List<Seat>(); internal string Name; internal int Open;
+        public static Seat Join(string host, int port, string who, int most, bool rest) { string k = host.Trim() + ":" + port; Seats s; lock (all) if (!all.TryGetValue(k, out s)) { s = new Seats(); s.Name = k; all[k] = s; } Seat x = new Seat(); x.S = s; x.Who = who; x.Own = most; x.Rest = rest; lock (s.L) s.L.Add(x); return x; }
+        public static int OpenAt(string host, int port) { Seats s; lock (all) if (!all.TryGetValue(host + ":" + port, out s)) return 0; lock (s.L) return s.Open; }
+        // The user's limit now, for somebody that was started with own. 0 = none
+        public static int Now(int own) { int m = Most; return m >= 0 ? m : Math.Max(0, own); }
+        internal static void Note(Seat x, string what) { ConcurrentQueue<string> q = Trace; if (q != null) q.Enqueue(clock.ElapsedMilliseconds + "|" + x.S.Name + "|" + x.Who + "|" + what + "|" + x.Open + "|" + x.S.Open); }
+        internal int Limit() { int m = Most; if (m >= 0) return m; m = 0; foreach (Seat x in L) if (x.Own > 0 && (m == 0 || x.Own < m)) m = x.Own; return m; }
+        internal int Share(Seat s)
+        {
+            int most = Limit(), n = 0, at = -1; if (most <= 0) return int.MaxValue; foreach (Seat x in L) if (x.Wants && !x.Gone) { if (x == s) at = n; n++; } if (at < 0) return n > 0 ? 0 : most; if (n == 1) return most;
+            if (most >= n) { int part = most / n; return s.Rest ? most - part * (n - 1) : part; }
+            // Fewer places than those who want one: they take turns, so that nobody waits for ever
+            long slot = clock.ElapsedMilliseconds / Math.Max(1, TurnMs); return (at + n - (int)(slot * most % n)) % n < most ? 1 : 0;
+        }
+    }
+    // What one job has at one server. Wants: it has something to send now. Rest: gets what is left when the limit cannot be divided evenly
+    public sealed class Seat
+    {
+        internal Seats S; public string Who; public int Own, Open; public bool Rest, Gone; volatile bool wants; int told = -1; public bool Wants { get { return wants; } set { if (wants == value) return; lock (S.L) { wants = value; Seats.Note(this, value ? "wants" : "rests"); } } }
+        public int Share { get { lock (S.L) { int n = S.Share(this); if (n != told) { told = n; Seats.Note(this, "share " + (n == int.MaxValue ? "all" : n.ToString())); } return n; } } }
+        bool Fits() { int m = S.Limit(); return m <= 0 || S.Open < m && Open < S.Share(this); }
+        public bool May { get { lock (S.L) return Fits(); } }
+        public bool Enter() { lock (S.L) { if (Gone || !Fits()) return false; Open++; S.Open++; Seats.Note(this, "open"); return true; } }
+        public void Leave() { lock (S.L) { if (Open == 0) return; Open--; S.Open--; Seats.Note(this, "close"); if (Gone && Open == 0) S.L.Remove(this); } }
+        // For Auto send, whose connections are opened by the ordinary sending: places are taken before it is told that it may use them, and given back when it has no more connections than it may have.
+        // A connection that is just being opened is not in open yet, so it is half a second before a place is given back. Returns how many it may have now
+        int calm = -1; internal int Hold(int open)
+        {
+            lock (S.L)
+            {
+                int most = S.Limit(), was = Open, may; if (most <= 0) { S.Open += open - Open; Open = open; calm = -1; return int.MaxValue; } may = Share; if (Open <= may) { calm = -1; while (Open < may && S.Open < most) { Open++; S.Open++; } }
+                else if (open >= Open) calm = -1; else if (calm < 0) calm = Environment.TickCount & int.MaxValue; else if ((Environment.TickCount & int.MaxValue) - calm > 500) { int keep = Math.Max(may, open); S.Open += keep - Open; Open = keep; calm = -1; }
+                if (Open != was) Seats.Note(this, "holds"); return Math.Min(may, Open);
+            }
+        }
+        // The job is over. What is still open counts until it is closed
+        public void Quit() { lock (S.L) { if (Gone) return; Gone = true; wants = false; Seats.Note(this, "gone"); if (Open == 0) S.L.Remove(this); } }
     }
     public sealed class Target { public string Calling = "", Thumb = ""; public bool Tls; public int Timeout = 60, Retries = 3, Connections = 0; public double MaxPerSecond; public string Share = "auto"; public List<Node> Nodes = new List<Node>(); internal Action<Loaded> Press; internal string PressTs = ""; public int Window = 16, RetrySeconds = 30; public double EndMinutes = 10; }
     // Share: auto, even, weight, reserve. Window: images on their way on one connection, only if the PACS offers it. EndMinutes: how long the very last images may be refused before they are given up
@@ -2719,8 +2815,10 @@ namespace Dm
             Now = Total == 0 ? "There is nothing to send" : ""; Prepared = true;
         }
         bool Needs(Rec r) { return r.Need || state.Holds(r); }
+        internal HashSet<Rec> Copies;   // On a computer that helps: which files are corrected copies. The images there are not marked as changed
+        public Func<Rec, string> Bar;   // "" or why this image must not be sent, for reasons outside its own folder. Asked just before it is read
         // The copy was made before anonymising was chosen, or with other choices. The next correction makes it again
-        void Bare(Work w, Node n) { if (w.R.Changed != w.Was) { Back(w, n); return; } Keep(w, n, State.BareWhy); state.Need(w.R, State.BareWhy); }
+        void Bare(Work w, Node n, string why) { if (w.R.Changed != w.Was) { Back(w, n); return; } Keep(w, n, why); state.Need(w.R, why); }
         // The corrected copy is not there. The original has the old values, so it is never sent instead. The image is marked in the lists, so the next correction makes the copy again, also after a restart.
         // When the whole drive or share is away the copies are most likely fine: nothing is marked. Wait for it for CopyWait seconds, then go on with the other images and hold these, with the reason
         void Miss(Work w, Node n, string why)
@@ -2825,6 +2923,8 @@ namespace Dm
         bool Ending() { if (t.Nodes.Count < 2) return false; int c = 0; foreach (Node n in t.Nodes) c += n.Open; lock (gate) return fresh + waiting < 2 * c; }
 
         // ---- what happened to an image. Every image that Next has handed out ends in exactly one of Confirm, Lose, Back and Hold
+        // For Auto send, null otherwise: images that the PACS saved with a remark
+        internal ConcurrentDictionary<Rec, KeyValuePair<int, string>> Remarks;
         void Confirm(Work w, Node n, int st, string note)
         {
             // It is saved in the PACS whatever happens here, so it is never sent again
@@ -2963,7 +3063,7 @@ namespace Dm
             catch (NoDicom e) { if (w == 1 || n.WindowOk || TimedOut(e.InnerException)) throw; a = new Assoc(n.Host, n.Port, t.Tls, t.Thumb, t.Calling, ae, p, ms, 1); n.NoWindow = true; }
             a.Limit(t.Timeout * 1000); if (t.PressTs.Length > 0) lock (n.Takes) foreach (string x in p) if (a.Asked(x)) n.Takes[x] = a.Accepts(x); lock (gate) { n.GoodAe.Add(ae); n.AeNo.Remove(ae); n.AnyAe = ae; } return a;
         }
-        void Begin(Loaded l, Work w, Node n) { l.W = w; l.Ready.Reset(); ThreadPool.UnsafeQueueUserWorkItem(delegate(object o) { try { string p; l.Need = false; if (Needs(w.R)) { l.Need = true; l.Error = "Needs a correction"; return; } w.Was = w.R.Changed; try { p = state.PathOf(w.R, root); } catch (DmException e) { l.Need = true; l.Error = e.Message; return; } l.Should = state.SumOf(w.R); l.Known = l.Should != 0; l.Veil = state.Veil; l.Read(p, w.R.Sop); if (l.Error.Length == 0 && t.Press != null) { l.Takes = delegate(string ts) { bool yes; lock (n.Takes) return n.Takes.TryGetValue(l.Cls + "|" + ts, out yes) && yes; }; t.Press(l); } } catch (Exception e) { l.Error = e.Message; l.Retry = l.Disk = false; } finally { l.Ready.Set(); } }, null); }
+        void Begin(Loaded l, Work w, Node n) { l.W = w; l.Ready.Reset(); ThreadPool.UnsafeQueueUserWorkItem(delegate(object o) { try { string p; l.Need = false; l.Bar = ""; if (Needs(w.R)) { l.Need = true; l.Error = "Needs a correction"; return; } if (Bar != null && (l.Bar = Bar(w.R)).Length > 0) { l.Need = true; l.Error = l.Bar; return; } w.Was = w.R.Changed; try { p = state.PathOf(w.R, root); } catch (DmException e) { l.Need = true; l.Error = e.Message; return; } l.Should = state.SumOf(w.R); l.Known = l.Should != 0; l.Veil = state.Veil; l.Copy = w.Was || Copies != null && Copies.Contains(w.R); l.Read(p, w.R.Sop); if (l.Error.Length == 0 && t.Press != null) { l.Takes = delegate(string ts) { bool yes; lock (n.Takes) return n.Takes.TryGetValue(l.Cls + "|" + ts, out yes) && yes; }; t.Press(l); } } catch (Exception e) { l.Error = e.Message; l.Retry = l.Disk = false; } finally { l.Ready.Set(); } }, null); }
         static bool Network(Exception e) { return e is SocketException || e is IOException || e is ObjectDisposedException || e is System.Security.Authentication.AuthenticationException; }
 
         void Worker(Node n, int idx, Lane lane)
@@ -2972,7 +3072,7 @@ namespace Dm
             Action<bool> close = delegate(bool nice) { if (a != null) { if (nice) a.Release(); else a.Abort(); a = null; lane.A = null; } if (open) { open = false; lock (gate) n.Open--; } };
             Action give = delegate() { while (line.Count > 0) { Loaded l = line.Dequeue(); l.Ready.Wait(); l.Free(); Back(l.W, n); l.W = null; spare.Push(l); } };
             // One answer. The connection is useless if it belongs to nothing that was sent
-            Action answer = delegate() { int id; string text; int st = a.Stored(out id, out text), k = outs.FindIndex(delegate(Flight f) { return f.Id == id; }); if (k < 0) throw new IOException("The PACS answered about an image that was not sent"); Work w = outs[k].W; outs.RemoveAt(k); served++; if (st != 0 && st != 0x0111 && (st < 0xB000 || st >= 0xC000) && !w.Maybe) Answered(w); if (st == 0 || st == 0x0111 || st >= 0xB000 && st < 0xC000) { Confirm(w, n, st, st == 0 ? note : note + " " + st.ToString("X4")); if (st != 0 && (st != 0x0111 || w.R.Sent)) Say("st" + st, "warn", (st == 0x0111 ? "The PACS already has the image (0111) and keeps what it has: " : "The PACS saved the image with a remark (" + st.ToString("X4") + (text.Length > 0 ? ", " + text : "") + "): ") + w.R.Path, 1); } else Refused(w, n, st, text); };
+            Action answer = delegate() { int id; string text; int st = a.Stored(out id, out text), k = outs.FindIndex(delegate(Flight f) { return f.Id == id; }); if (k < 0) throw new IOException("The PACS answered about an image that was not sent"); Work w = outs[k].W; outs.RemoveAt(k); served++; if (st != 0 && st != 0x0111 && (st < 0xB000 || st >= 0xC000) && !w.Maybe) Answered(w); if (st == 0 || st == 0x0111 || st >= 0xB000 && st < 0xC000) { if (st >= 0xB000 && Remarks != null) Remarks[w.R] = new KeyValuePair<int, string>(st, text); Confirm(w, n, st, st == 0 ? note : note + " " + st.ToString("X4")); if (st != 0 && (st != 0x0111 || w.R.Sent)) Say("st" + st, "warn", (st == 0x0111 ? "The PACS already has the image (0111) and keeps what it has: " : "The PACS saved the image with a remark (" + st.ToString("X4") + (text.Length > 0 ? ", " + text : "") + "): ") + w.R.Path, 1); } else Refused(w, n, st, text); };
             Action<Exception> broken = delegate(Exception e) { bool had = a != null; close(false); string why = Clean(e); Flight[] left = outs.ToArray(); outs.Clear(); foreach (Flight f in left) if (Stop) Back(f.W, n); else Cut(f.W, n, why); if (!Stop) Broken(n, e, had, served > 0); if (!Stop && served == 0) Thread.Sleep(Math.Min(1000, 100 * Math.Max(1, n.Fails))); served = 0; };
             try
             {
@@ -2993,7 +3093,7 @@ namespace Dm
                     }
                     empty = 0; Loaded cur = line.Peek(); Work me = cur.W;
                     try { while (outs.Count > 0 && !cur.Ready.IsSet) if (a.Ready) answer(); else cur.Ready.Wait(1); } catch (Exception e) { broken(e); continue; }
-                    cur.Ready.Wait(); if (cur.Error.Length > 0) { line.Dequeue(); if (cur.Bare) Bare(me, n); else if (cur.Need) { if (Needs(me.R)) Keep(me, n, ""); else Miss(me, n, cur.Error); } else BadFile(me, n, cur, cur.Error, cur.Retry); cur.W = null; spare.Push(cur); continue; }
+                    cur.Ready.Wait(); if (cur.Error.Length > 0) { line.Dequeue(); if (cur.Bare) Bare(me, n, cur.Error); else if (cur.Need) { if (Needs(me.R)) Keep(me, n, ""); else if (cur.Bar.Length > 0) Keep(me, n, cur.Bar); else Miss(me, n, cur.Error); } else BadFile(me, n, cur, cur.Error, cur.Retry); cur.W = null; spare.Push(cur); continue; }
                     bool sending = false; try
                     {
                         string simple = cur.Ts == Assoc.ExplicitVr ? cur.Cls + "|" + Assoc.ImplicitVr : null; bool plain = false; if (simple != null) lock (n.Plain) plain = n.Plain.Contains(simple); string pair = plain ? simple : cur.Pair;
@@ -3008,6 +3108,9 @@ namespace Dm
                         if (plain && cur.Pair != simple && !cur.Simplify()) { line.Dequeue(); Unfit(me, n, "The PACS does not accept the image format " + cur.Ts); cur.Free(); cur.W = null; spare.Push(cur); continue; }
                         // An image that has broken a connection is sent alone
                         bool alone = probe || me.Cuts > 0; int max = alone ? 1 : a.Window; while (outs.Count > 0 && (outs.Count >= max || a.Ready)) answer();
+                        // It has been in the memory for a while. Meanwhile it can have been held, corrected or anonymised, so that is asked once more
+                        string bar = ""; bool wait = Needs(me.R), other = !wait && (cur.Veil != state.Veil || me.R.Changed != me.Was); if (!wait && !other && Bar != null) bar = Bar(me.R);
+                        if (wait || other || bar.Length > 0) { line.Dequeue(); cur.Free(); cur.W = null; spare.Push(cur); if (other) Back(me, n); else Keep(me, n, bar); continue; }
                         if (State.Corrected(me.R)) { if (!Mark()) { stuck = true; line.Dequeue(); cur.Free(); cur.W = null; spare.Push(cur); Back(me, n); continue; } Leaves(me, cur.Should); }
                         sending = true; Flight f = new Flight(); f.W = me; f.Id = a.Store(cur); line.Dequeue(); outs.Add(f); sending = false; cur.Free(); cur.W = null; spare.Push(cur); if (max == 1) answer();
                     }
@@ -3946,7 +4049,7 @@ namespace Dm
 
     public sealed class LogRow { public string T { get; set; } public string L { get; set; } public string X { get; set; } public string Word { get { return L == "error" ? "Error" : (L == "warn" ? "Warning" : "Info"); } }
         // The part of the program that wrote it, from the first words
-        static readonly string[][] steps = { new string[] { "Scan", "Scan", "Reading the clinic", "Opening" }, new string[] { "Send", "Sending", "Send again", "Trial round", "Images that", "The PACS kept" }, new string[] { "Verify", "Compared", "Comparing with", "Report" }, new string[] { "Tags", "Saving copies", "Overwriting", "Test run", "Finishing corr", "Starting over", "Tags" }, new string[] { "PACS", "PACS", "New address", "Another PACS", "Changed after", "AE title" }, new string[] { "Export", "Export", "Reading tags", "Saving the list" }, new string[] { "Clone", "Clon", "Batch", "Fetch" }, new string[] { "Program", "DICOM Migrator", "Closed", "Access", "Settings", "The settings", "Several computers", "Update", "Log" } };
+        static readonly string[][] steps = { new string[] { "Scan", "Scan", "Reading the clinic", "Opening" }, new string[] { "Send", "Sending", "Send again", "Trial round", "Images that", "The PACS kept" }, new string[] { "Verify sent images", "Compared", "Comparing with", "Report" }, new string[] { "Tags", "Saving copies", "Overwriting", "Test run", "Finishing corr", "Starting over", "Tags" }, new string[] { "PACS", "PACS", "New address", "Another PACS", "Changed after", "AE title" }, new string[] { "Export", "Export", "Reading tags", "Saving the list" }, new string[] { "Back up PACS", "Back up PACS", "Backing up", "Clon", "Batch", "Fetch" }, new string[] { "Program", "DICOM Migrator", "Closed", "Access", "Settings", "The settings", "Several computers", "Update", "Log" } };
         public static string[] Steps { get { string[] s = new string[steps.Length + 1]; for (int i = 0; i < steps.Length; i++) s[i] = steps[i][0]; s[steps.Length] = "Files"; return s; } }
         public string Step { get { foreach (string[] s in steps) for (int i = 1; i < s.Length; i++) if (X.StartsWith(s[i], StringComparison.Ordinal)) return s[0]; return "Files"; } } }
     // The log: the last lines in the window and one file for every month
@@ -4083,7 +4186,7 @@ namespace Dm
         public static Fixes Add(Fixes old, List<Rule> rules, Dictionary<string, string> clinic, string saved) { return Add(old, rules, clinic, null, saved, null); }
         // The secret that the codes of anonymised images are made from. Joined: patients with different IDs that the user has said yes to make one of
         public string Secret = ""; public readonly HashSet<string> Joined = new HashSet<string>(StringComparer.Ordinal);
-        public List<Rule> Last { get { return Rules.FindAll(delegate(Rule r) { return r.Set == "anon"; }); } } public string[] Kinds { get { return Anon.Kinds(Rules); } } public string Mark { get { return Anon.Mark(Rules); } }
+        public List<Rule> Last { get { return Rules.FindAll(delegate(Rule r) { return r.Set == "anon"; }); } } public string[] Kinds { get { return Anon.Kinds(Rules); } } public string Mark { get { return Anon.Mark(Rules); } } public bool Old { get { return Kinds.Length > 0 && Mark.Length == 0; } }   // Old: an older version of the program anonymised, and this one removes more
         static bool Uses(List<Rule> l, uint tag) { return l.Exists(delegate(Rule x) { return x.IfTag == tag || x.From == tag; }); }
         // drop: names of clinics that keep the name they have. anon: how to anonymise, empty = not at all, null = as before
         public static Fixes Add(Fixes old, List<Rule> rules, Dictionary<string, string> clinic, IEnumerable<string> drop, string saved, string[] anon)
@@ -4336,9 +4439,19 @@ namespace Dm
         // data: where the status is saved. names: the clinic names whose images will be sent, null when only the connection is tested
         public long Held; public State St; public string Study;   // Study: only this one
         public PreCheck(string root, string data, Target t, string[] aes, Catalog cat, ICollection<string> names, bool onlyFailed, Dictionary<string, string> ae, Dictionary<string, string> rename) { failed = onlyFailed; this.ae = ae; this.rename = rename; this.root = root; this.data = data; this.t = t; this.aes = aes; this.cat = cat; this.names = names; Title = "Checking"; }
+        // What is held or corrected in the other DICOM folders. Send works with the open folder, so it is only told. Homes: where that is saved, Open: the folder for the open one
+        public string Homes = "", Open = ""; public long Away; FolderHolds away; string awayBad = "";
+        void Look() { try { away = FolderHolds.Of(Homes, Open, false, delegate() { return Stop; }); } catch (Exception e) { awayBad = e.Message; } }
+        void Tell()
+        {
+            if (awayBad.Length > 0) { Add("Other DICOM folders", awayBad, "warn"); return; } if (away == null || away.Count == 0) return; List<string> l = new List<string>();
+            foreach (Rec r in cat.For(names)) { if (Stop) return; if (!r.Ok || r.Dup || r.Sent || failed && !r.Error || r.Need || Study != null && !Home.InStudy(r, Study)) continue; string w = away.Where(r.Sop); if (w.Length == 0 || away.Corrected(r.Sop) && St != null && r.Changed && St.SumOf(r) != 0 && St.SumOf(r) == away.Sum(r.Sop)) continue; Away++; if (!l.Contains(w)) l.Add(w); }
+            if (Away > 0) Add("Other DICOM folders", Away.ToString("N0", CultureInfo.InvariantCulture) + (Away == 1 ? " image is" : " images are") + " held or corrected in another DICOM folder: " + string.Join(", ", l.Take(3).ToArray()) + (l.Count > 3 ? " and " + (l.Count - 3) + " more" : "") + ". " + (Away == 1 ? "It is" : "They are") + " sent as in this folder", "warn");
+        }
         void Add(string a, string b, string l) { lock (Checks) Checks.Add(new Check(a, b, l)); }
         protected override void Run()
         {
+            Thread side = null; if (cat != null && names != null && Homes.Length > 0) { side = new Thread(Look); side.IsBackground = true; side.Start(); }
             Dictionary<string, long> per = new Dictionary<string, long>(StringComparer.Ordinal); int broken = cat == null ? 0 : cat.Broken; if (cat != null) pairs = cat.Pairs(); if (cat != null && names != null) foreach (Rec r in cat.For(names)) if (r.Ok && !r.Dup && !r.Sent && (!failed || r.Error) && (Study == null || Home.InStudy(r, Study))) { if (St != null && St.NeedCount > 0 && !string.IsNullOrEmpty(St.WhyNeed(r))) { Held++; continue; } Left++; LeftBytes += r.Size; string a; string name = r.M == null ? "" : r.M.Place; if (ae != null) { if (!ae.TryGetValue(name, out a)) a = "?"; long k; per.TryGetValue(a, out k); per[a] = k + 1; } if (rename != null && !r.Changed && rename.ContainsKey(name)) Uncorrected++; }
             if (per.Count > 0) { List<string> w = per.OrderByDescending(delegate(KeyValuePair<string, long> k) { return k.Value; }).Take(4).Select(delegate(KeyValuePair<string, long> k) { return k.Key + " gets " + k.Value.ToString("N0", CultureInfo.InvariantCulture) + (k.Value == 1 ? " image" : " images"); }).ToList(); if (per.Count > 4) w.Add((per.Count - 4) + " more AE titles get the rest"); Who = string.Join(", ", w) + "."; }
             string e = root.Length == 0 ? "" : Win.Access(root, false); if (root.Length > 0) Add("DICOM folder", e.Length == 0 ? "Can be read" : e + ". Check that the disk or share is connected", e.Length == 0 ? "ok" : "bad");
@@ -4349,6 +4462,7 @@ namespace Dm
                 bool down = worst != null && worst.Text != "AE title"; if (down) Interlocked.Increment(ref bad); res[i] = down ? worst.Detail : (no.Count > 0 ? worst.Detail : "Ready"); if (down) Add("PACS " + n.Address, worst.Detail, t.Nodes.Count > 1 ? "warn" : "bad"); else if (no.Count > 0) Add("PACS " + n.Address, worst.Detail + (no.Count > 1 ? " and " + (no.Count - 1) + " more" : ""), no.Count == aes.Length ? "bad" : "warn"); else Add("PACS " + n.Address, "Answers and accepts " + (aes.Length == 1 ? "the AE title" : "all AE titles (" + aes.Length + ")"), "ok");
             }); NodeState.AddRange(res); if (bad == t.Nodes.Count && bad > 1) Add("PACS", "No server answers", "bad");
             Add("Files", broken > 0 ? (broken == 1 ? "1 broken file is" : broken.ToString("N0", CultureInfo.InvariantCulture) + " broken files are") + " left out" : "No broken files", broken > 0 ? "warn" : "ok"); Add("Computer", "Does not fall asleep. Windows Update can still restart it", (LeftBytes + Left * 2e5) / 5e7 > 86400 ? "warn" : "ok");
+            if (side != null) { side.Join(); if (!Stop) Tell(); }
         }
     }
 
@@ -4370,7 +4484,7 @@ namespace Dm
         public static string Cure(string why)
         {
             string w = why.ToLowerInvariant(); Func<string, bool> has = delegate(string x) { return w.Contains(x); };
-            if (has("send again")) return ""; if (has("corrected copy") || has("changed copy")) return "Choose Finish corrections. Then send again.";
+            if (has("send again")) return ""; if (has("by an older version")) return "Save the copies again under Change tags with Anonymise on, or choose Remove the copies there."; if (has("corrected copy") || has("changed copy")) return "Choose Finish corrections. Then send again.";
             if (has("out of space") || has("a700") || has("out of resources")) return "Free some space in the PACS, then send again."; if (has("ae title")) return "Add the AE title in the PACS, or change it in the list, then send again.";
             if (has("not found") || has("cannot be opened") || has("access denied") || has("in use") || has("disk")) return "Check the disk or share with the files, then send again."; if (has("does not accept") || has("does not support") || has("no server can") || has("not supported")) return "The PACS cannot store this kind of image. Ask the supplier of the PACS.";
             if (has("already has")) return "Nothing to do if it is the same image."; if (has("answer") || has("connect") || has("network") || has("time") || has("abort")) return "Check that the PACS is running, then send again."; if (has("changed since") || has("cut off") || has("damaged")) return "Scan the files again."; return "Send again. If it does not help, ask the supplier of the PACS.";
@@ -4586,7 +4700,7 @@ namespace Dm
     // Some whole studies that one computer sends
     class Load
     {
-        public string Id = ""; public Rec[] R; public bool[] Told; public bool ToEnd; public volatile bool Cancel, Started; public State St; public Dictionary<string, string> Ae; public string DefaultAe = "", Root = ""; public ManualResetEventSlim Ready;   // Ready: set when the files have been looked at
+        public string Id = ""; public Rec[] R; public bool[] Told; public bool ToEnd; public volatile bool Cancel, Started; public State St; public Dictionary<string, string> Ae; public string DefaultAe = "", Root = ""; public HashSet<Rec> Copies; public ManualResetEventSlim Ready;   // Ready: set when the files have been looked at
         public static double Work(Rec r) { return r.Size + 1e5; }   // a small image takes time too
     }
 
@@ -4594,7 +4708,8 @@ namespace Dm
     sealed class Runner
     {
         readonly Target basis; readonly Func<bool> hold; readonly Func<bool, Load> next; readonly Func<bool> more; readonly Action<Load, int, char, string> tell; readonly Action<Load> end; readonly Action<string> log; readonly Thread th; readonly int[] start; readonly long[] sent, bytes; readonly object sums = new object(); volatile Sender cur; volatile Grant grant, force; double active, work;
-        public volatile bool Stop; public volatile string Wait = ""; public double Rate, MbRate, Speed; public long Sent, Failed; public Target Now { get { Sender s = cur; return s == null ? null : s.Target; } }
+        public volatile bool Stop, Calm; public volatile string Wait = ""; public double Rate, MbRate, Speed;   // Calm: it has been told to hold, and no image is on its way
+        public long Sent, Failed; public Target Now { get { Sender s = cur; return s == null ? null : s.Target; } }
         // hold: nothing new may be sent now. next(true) only gives batches that are cancelled. tell: H = held, it must not be sent as it is, S = sent, K = the PACS already had the UID (0111) and keeps what it has, P (only in the messages) = the same, but this computer was started again and may have sent it itself, N = the corrected copy is damaged and must be made again, F = refused by the PACS, D = cut off or damaged, C = changed since the scan, X = another problem on this computer, R = tried but not finished
         public Runner(Target basis, Func<bool> hold, Func<bool, Load> next, Func<bool> more, Action<Load, int, char, string> tell, Action<Load> end, Action<string> log)
         {
@@ -4623,7 +4738,7 @@ namespace Dm
         {
             while (!Stop)
             {
-                Load l = null; try { Limits(null); l = next(hold()); } catch (Exception e) { log("error|" + e); Thread.Sleep(1000); } if (l == null) { Rate = MbRate = 0; Wait = ""; Thread.Sleep(40); continue; }
+                Load l = null; try { Limits(null); bool h = hold(); if (!h) Calm = false; l = next(h); if (l != null) Calm = false; else if (h) Calm = true; } catch (Exception e) { log("error|" + e); Thread.Sleep(1000); } if (l == null) { Rate = MbRate = 0; Wait = ""; Thread.Sleep(40); continue; }
                 try { One(l); } catch (Exception e) { log("error|" + e); Wait = e.Message; for (int i = 0; i < 40 && !Stop; i++) Thread.Sleep(50); } try { end(l); } catch (Exception e) { log("error|" + e); }
             }
             Rate = MbRate = 0;
@@ -4648,19 +4763,19 @@ namespace Dm
         void One(Load l)
         {
             l.Started = true; while (l.Ready != null && !l.Ready.Wait(100)) if (Stop || l.Cancel) return; Harvest(l); if (Stop || l.Cancel || !Open(l).Any()) return; work = active = 0;
-            Target t = Copy(); Limits(t); Sender s = new Sender(t, Open(l), l.Ae, l.DefaultAe, l.Root, l.St); lock (sums) cur = s; string line; bool cut = false; long at = Wire.Ms, seen = at, idle = 0; s.Paused = hold(); s.Start();
+            Target t = Copy(); Limits(t); Sender s = new Sender(t, Open(l), l.Ae, l.DefaultAe, l.Root, l.St); s.Copies = l.Copies; lock (sums) cur = s; string line; bool cut = false; long at = Wire.Ms, seen = at, idle = 0; int still = 0; s.Paused = hold(); s.Start();
             while (s.Running)
             {
                 Thread.Sleep(50); bool rest = hold(); long now = Wire.Ms, d = Math.Min(1000, now - at); at = now; s.Paused = rest; if (Stop || l.Cancel) s.Stop = true; Limits(t); Wait = s.Wait; Rate = s.Rate; MbRate = s.MbRate; if (!rest && s.Wait.Length == 0) active += d; while (s.Log.TryDequeue(out line)) log(line); if (now - seen >= 400) { seen = now; Harvest(l); }
                 // Only images that the PACS has refused are left, and they wait for another try. The rest of the job should not wait for them, so they are taken last of all
-                int fly = 0; bool ill = false; foreach (Node n in t.Nodes) { fly += n.Flying; if (n.Down || n.Trouble) ill = true; } if (l.ToEnd || s.Stop || rest || ill || !s.Prepared || s.Wait.Length > 0 || fly > 0 || s.Done >= s.Total || Limited(t) || !Refused(t)) { idle = 0; continue; }
+                int fly = 0; bool ill = false; foreach (Node n in t.Nodes) { fly += n.Flying; if (n.Down || n.Trouble) ill = true; } if (rest && fly == 0) still++; else still = 0; Calm = still >= 3; if (l.ToEnd || s.Stop || rest || ill || !s.Prepared || s.Wait.Length > 0 || fly > 0 || s.Done >= s.Total || Limited(t) || !Refused(t)) { idle = 0; continue; }
                 idle += d; double slow = t.MaxPerSecond > 0 ? t.MaxPerSecond : 1e9; foreach (Node n in t.Nodes) if (n.MaxPerSecond > 0) slow = Math.Min(slow, n.MaxPerSecond); if (idle > Math.Max(1500, 4000 / slow) && more()) { cut = true; s.Stop = true; }
             }
             while (s.Log.TryDequeue(out line)) log(line); Harvest(l); lock (sums) { for (int i = 0; i < start.Length; i++) { Node n = t.Nodes[i]; if (n.Flow != null) start[i] = n.Flow.Target; sent[i] += n.Sent; bytes[i] += n.Bytes; } cur = null; }
             if (work > 0 && active > 200) { double v = work * 1000 / active; Speed = Speed == 0 ? v : 0.4 * Speed + 0.6 * v; }
             if (s.Error.Length > 0) { Wait = s.Error; for (int i = 0; i < 40 && !Stop; i++) Thread.Sleep(50); } else if (cut) for (int i = 0; i < l.R.Length; i++) if (l.R[i] != null && !l.Told[i]) { l.Told[i] = true; tell(l, i, 'R', ""); }
             // The Sender is ready by itself and still has no answer for them: it holds them, they must not be sent as they are
-            if (s.Error.Length == 0 && !cut && !s.Stop && s.Prepared && s.Done >= s.Total) for (int i = 0; i < l.R.Length; i++) { Rec r = l.R[i]; if (r == null || l.Told[i]) continue; string why = "It needs a correction"; if (!r.Need) try { l.St.PathOf(r, l.Root); why = "It was not sent, for an unknown reason"; } catch (Exception e) { why = e.Message; } l.Told[i] = true; tell(l, i, 'H', why); }
+            if (s.Error.Length == 0 && !cut && !s.Stop && s.Prepared && s.Done >= s.Total) for (int i = 0; i < l.R.Length; i++) { Rec r = l.R[i]; if (r == null || l.Told[i]) continue; string why = r.Need ? l.St.WhyNeed(r) : ""; if (why.Length == 0) why = "It needs a correction"; if (!r.Need) try { l.St.PathOf(r, l.Root); why = "It was not sent, for an unknown reason"; } catch (Exception e) { why = e.Message; } l.Told[i] = true; tell(l, i, 'H', why); }
         }
     }
 
@@ -4669,11 +4784,12 @@ namespace Dm
     {
         public event System.ComponentModel.PropertyChangedEventHandler PropertyChanged; public void Tell() { System.ComponentModel.PropertyChangedEventHandler h = PropertyChanged; if (h != null) h(this, new System.ComponentModel.PropertyChangedEventArgs("")); }   // Tell: called by the window, on its own thread. A table does not see changes that are told from another thread
         public string Name { get; internal set; } public bool IsMain { get; internal set; } public string Version { get; internal set; }
-        // Ready, Working, Paused, Cannot read the files, Cannot reach the PACS, Waits for an answer, No contact, Another version
+        // Ready, Working, Pausing, Paused, Cannot read the files, Cannot reach the PACS, Waits for an answer, No contact, Another version
         public string Status { get; internal set; } public string Problem { get; internal set; } public double Rate { get; internal set; } public double MbRate { get; internal set; } public long Done { get; internal set; } public long DoneBytes { get; internal set; } public long Failed { get; internal set; } public int Connections { get; internal set; } public string Speed { get { return Status != "Working" ? "" : Rate.ToString("0", CultureInfo.InvariantCulture) + " images/s, " + MbRate.ToString("0", CultureInfo.InvariantCulture) + " MB/s"; } }
         public Computer() { Name = Version = Problem = ""; Status = "Ready"; }
         // Only for the main computer
-        internal string Id = "", Run = "", Dir = "", Why = ""; internal long Beat = -1, RestTo, GoAt; internal double Silent, Fast; internal bool Lost, Left, Known, Files, Pacs, Yes, Held, Tested, GoNow = true; internal int BadRuns, GoBeat, Places; internal Grant Last, Echo; internal readonly List<Grant> Given = new List<Grant>(); internal HashSet<string> Begun = new HashSet<string>(), Hands = new HashSet<string>();   // Hands: the batches it has read, Begun: of them, those it has started with
+        internal string Id = "", Run = "", Dir = "", Why = ""; internal long Beat = -1, RestTo, GoAt, Heard, RestBeat; internal bool Calm, Resting; internal bool Still { get { return Lost || Left || !Known || Why == "version" || Calm && Heard >= RestBeat; } }   // Still: after Pause it has said that nothing is on its way. One that is lost has stopped by itself long ago
+        internal double Silent, Fast; internal bool Lost, Left, Known, Files, Pacs, Yes, Held, Tested, GoNow = true; internal int BadRuns, GoBeat, Places; internal Grant Last, Echo; internal readonly List<Grant> Given = new List<Grant>(); internal HashSet<string> Begun = new HashSet<string>(), Hands = new HashSet<string>();   // Hands: the batches it has read, Begun: of them, those it has started with
         internal long[] Bytes = new long[0], Sent = new long[0], Base = new long[0]; internal double[] Rates = new double[0], Mb = new double[0]; internal int[] Open = new int[0]; internal string[] Down = new string[0];
         internal bool Fit { get { return IsMain || Known && !Lost && !Left && Files && Pacs && Yes && Why != "version" && Wire.Ms >= RestTo; } }
         // The most this computer may use right now, whatever it has heard so far
@@ -4764,12 +4880,12 @@ namespace Dm
                 string run = s.Str(16); long beat = s.Num(long.MaxValue); if (run == c.Run && beat == c.Beat) { Quiet(c, d); return; }
                 int bits = s.Int(255); string why = Wire.Plain(s.Str(2000), 300); double rate = s.Real(), mb = s.Real(), fast = s.Real(); int places = s.Int(255), conns = s.Int(100000); Grant echo = s.Byte() == 1 ? Grant.Read(s) : null; int n = s.Int(60); bool same = k.Target != null && n == k.Target.Nodes.Count;
                 long[] se = new long[n], by = new long[n]; double[] ra = new double[n], m2 = new double[n]; int[] op = new int[n]; string[] dn = new string[n]; for (int i = 0; i < n; i++) { se[i] = s.Num(long.MaxValue / 1000); by[i] = s.Num(long.MaxValue / 1000); ra[i] = s.Real(); m2[i] = s.Real(); op[i] = s.Int(100000); dn[i] = Wire.Plain(s.Str(1000), 200); }
-                HashSet<string> begun = new HashSet<string>(), has = new HashSet<string>(); int q = s.Int(16); while (q-- > 0) { string id = s.Str(18); has.Add(id); if (s.Byte() == 1) begun.Add(id); }
+                HashSet<string> begun = new HashSet<string>(), has = new HashSet<string>(); int q = s.Int(16); while (q-- > 0) { string id = s.Str(18); has.Add(id); if (s.Byte() == 1) begun.Add(id); } long heard = s.Num(long.MaxValue);
                 // Only now, when the whole message has been understood, is anything in it used
                 bool fresh = !c.Known, back = c.Lost; lock (Gate)
                 {
                     if (run != c.Run) { c.Given.Clear(); c.Last = null; c.GoNow = true; if (c.Bytes.Length > 0) { if (spent.Length != c.Bytes.Length) spent = new long[c.Bytes.Length]; for (int i = 0; i < spent.Length; i++) spent[i] += c.Bytes[i] - c.Base[i]; } c.Size(0); }
-                    c.Version = s.Version; c.Name = name; c.Run = run; c.Beat = beat; c.Silent = 0; c.Lost = false; c.Known = true; c.Files = (bits & 1) != 0; c.Pacs = (bits & 2) != 0; c.Yes = (bits & 4) != 0; if ((bits & 8) != 0 && !c.Left) Say("info|" + name + " has left"); c.Left = (bits & 8) != 0; c.Held = (bits & 16) != 0; c.Tested = (bits & 32) != 0; c.Why = why; c.Rate = rate; c.MbRate = mb; c.Fast = fast; c.Places = places; c.Connections = conns; c.Begun = begun; c.Hands = has; c.Echo = same && echo != null && echo.Per.Length == n ? echo : null;
+                    c.Version = s.Version; c.Name = name; c.Run = run; c.Beat = beat; c.Silent = 0; c.Lost = false; c.Known = true; c.Files = (bits & 1) != 0; c.Pacs = (bits & 2) != 0; c.Yes = (bits & 4) != 0; if ((bits & 8) != 0 && !c.Left) Say("info|" + name + " has left"); c.Left = (bits & 8) != 0; c.Held = (bits & 16) != 0; c.Tested = (bits & 32) != 0; c.Calm = (bits & 64) != 0; c.Heard = heard - 1; c.Why = why; c.Rate = rate; c.MbRate = mb; c.Fast = fast; c.Places = places; c.Connections = conns; c.Begun = begun; c.Hands = has; c.Echo = same && echo != null && echo.Per.Length == n ? echo : null;
                     if (same) { bool first = c.Bytes.Length != n; c.Size(n); for (int i = 0; i < n; i++) { c.Sent[i] = se[i]; c.Bytes[i] = by[i]; if (first && fresh) c.Base[i] = by[i]; c.Rates[i] = ra[i]; c.Mb[i] = m2[i]; c.Open[i] = op[i]; c.Down[i] = dn[i]; } } if (echo != null && echo.Epoch == Epoch) c.Given.RemoveAll(delegate(Grant g) { return g.No <= echo.No; });
                 }
                 if (fresh) Say("info|" + name + " has joined"); else if (back) Say("info|" + name + " is back");
@@ -4779,13 +4895,13 @@ namespace Dm
         internal long Spent(int i) { lock (Gate) return i < spent.Length ? spent[i] : 0; } internal void NewDay() { lock (Gate) { spent = new long[0]; foreach (Computer c in all.Concat(new Computer[] { Me })) c.Base = (long[])c.Bytes.Clone(); } }
         void Go(Computer c, TeamSend j)
         {
-            long now = Wire.Ms; if (!c.GoNow && now - c.GoAt < 1000) return; c.GoNow = false; Pen p = Wire.Begin('G', Version); p.Str(Epoch); p.Var((ulong)++c.GoBeat); p.Byte((ruling ? 1 : 0) | (j != null && j.Paused ? 2 : 0)); List<KeyValuePair<string, int>> open = j == null ? new List<KeyValuePair<string, int>>() : j.GoOf(c); p.Var((ulong)open.Count); foreach (KeyValuePair<string, int> s in open) { p.Str(s.Key); p.Byte(s.Value); } Grant g = c.Last; p.Byte(g == null ? 0 : 1); if (g != null) g.Write(p);
+            long now = Wire.Ms; bool rest = j != null && j.Paused; if (!c.GoNow && rest == c.Resting && now - c.GoAt < 1000) return; c.GoNow = false; Pen p = Wire.Begin('G', Version); p.Str(Epoch); p.Var((ulong)++c.GoBeat); if (rest && !c.Resting) lock (Gate) c.RestBeat = c.GoBeat; c.Resting = rest; p.Byte((ruling ? 1 : 0) | (rest ? 2 : 0)); List<KeyValuePair<string, int>> open = j == null ? new List<KeyValuePair<string, int>>() : j.GoOf(c); p.Var((ulong)open.Count); foreach (KeyValuePair<string, int> s in open) { p.Str(s.Key); p.Byte(s.Value); } Grant g = c.Last; p.Byte(g == null ? 0 : 1); if (g != null) g.Write(p);
             try { Wire.Post(Win.Join(c.Dir, "go.dat"), p); } catch (Exception) { c.GoNow = true; throw; } c.GoAt = now;
         }
         void Show()
         {
             TeamSend j = Job; if (j == null) { Me.Rate = Me.MbRate = 0; Me.Status = "Ready"; Me.Problem = ""; Me.Connections = 0; }
-            foreach (Computer c in Others) { bool work = j != null && j.OpenOf(c).Length > 0; c.Status = c.Lost ? "No contact" : (c.Why == "version" ? "Another version" : (!c.Yes && c.Tested ? "Waits for an answer" : (c.Tested && !c.Files ? "Cannot read the files" : (c.Tested && !c.Pacs ? "Cannot reach the PACS" : (j != null && j.Paused || c.Held ? "Paused" : (work ? "Working" : "Ready")))))); c.Problem = c.Lost ? "It has not answered for a while. The others do its work" : (c.Why == "version" ? "It has version " + c.Version + " and this computer has " + Version + ". Use the same DICOM-Migrator.ps1 on both" : c.Why); }
+            foreach (Computer c in Others) { bool work = j != null && j.OpenOf(c).Length > 0; c.Status = c.Lost ? "No contact" : (c.Why == "version" ? "Another version" : (!c.Yes && c.Tested ? "Waits for an answer" : (c.Tested && !c.Files ? "Cannot read the files" : (c.Tested && !c.Pacs ? "Cannot reach the PACS" : (j != null && j.Paused ? (c.Resting && c.Still ? "Paused" : "Pausing") : (c.Held ? "Paused" : (work ? "Working" : "Ready"))))))); c.Problem = c.Lost ? "It has not answered for a while. The others do its work" : (c.Why == "version" ? "It has version " + c.Version + " and this computer has " + Version + ". Use the same DICOM-Migrator.ps1 on both" : c.Why); }
         }
         // Answers that come after the job is done are not needed any more
         Key doneJob; volatile bool tidy; long tidyAt; internal void Done(Key job) { doneJob = job; tidy = true; } internal void Begins() { tidy = false; }
@@ -4824,7 +4940,7 @@ namespace Dm
         sealed class Piece { public Rec[] R; public string Avoid = ""; public bool Main; public double Work; public Computer Stay; }   // Stay: this computer has sent a part of the study, so it sends the rest too, as long as it can. Avoid: this computer has already failed with them. Main: only the main computer can read them
         // Soft: asked for back, but only if it has not begun. Forced: it has begun but cannot go on. Sums: the checksums of the corrected copies that it was given
         // V: 0 nothing yet, 1 sent, 2 failed, 3 not finished, 4 failed here and is tried by another, 5 moved
-        sealed class Batch : Load { public Computer To; public byte[] V; public int[] Cut; public long Moved, Pos, PostedAt, Again; public double Work1; public bool Posted, Lost, Needs, Soft, Forced; public ulong[] Sums; public byte[] Msg; public int MsgN, Good, Odd; public string Why = ""; public Sheet Sheet; }
+        sealed class Batch : Load { public Computer To; public byte[] V; public int[] Cut; public long Moved, Pos, PostedAt, Again; public double Work1; public bool Posted, Lost, Needs, Soft, Forced; public ulong[] Sums; public byte[] Msg; public int MsgN, Good, Odd; public string Why = ""; public Sheet Sheet; public string Cover = ""; }
         readonly Team team; readonly Target t; IEnumerable<Rec> files; readonly Dictionary<string, string> ae; readonly string defaultAe, root; readonly State state; readonly object gate;
         Rec[] recs = new Rec[0]; Unit[] units = new Unit[0]; int at; double free; readonly LinkedList<Piece> back = new LinkedList<Piece>(), last = new LinkedList<Piece>(); readonly Dictionary<string, Batch> live = new Dictionary<string, Batch>(), old = new Dictionary<string, Batch>(); readonly List<Batch> trash = new List<Batch>(); readonly HashSet<Rec> held = new HashSet<Rec>(), dual = new HashSet<Rec>(), counted = new HashSet<Rec>(), once = new HashSet<Rec>();   // dual: more than one computer may answer about it. once: has failed once
         int number, bad, grants; Runner own; Key job; long shareAt; DateTime day = DateTime.Today; long[] used; volatile bool ending, clean;
@@ -4863,12 +4979,14 @@ namespace Dm
         bool Finished() { lock (gate) return at >= units.Length && back.Count == 0 && last.Count == 0 && live.Count == 0; }
         bool Waits() { lock (gate) return trash.Count > 0 || live.Values.Any(delegate(Batch b) { return b.Posted && !b.To.Lost; }); }
         internal bool Has(Computer c) { lock (gate) return live.Values.Concat(old.Values).Concat(trash).Any(delegate(Batch b) { return b.To == c; }); }
+        // Paused, but some computer has not said yet that nothing is on its way
+        public bool Settling { get { if (!Paused || !Running) return false; Runner o = own; return o != null && !o.Calm || team.Others.Any(delegate(Computer c) { return !(c.Lost || c.Left || !c.Known || c.Why == "version") && !(c.Resting && c.Still); }); } }
         // The numbers of all computers together, once a second
         void Sum()
         {
             double r = 0, m = 0; Computer me = team.Me; lock (gate)
             {
-                if (own != null) { Target x = own.Now; me.Rate = own.Rate; me.MbRate = own.MbRate; me.Connections = 0; me.Status = Paused ? "Paused" : (x != null ? "Working" : "Ready"); me.Problem = own.Wait; me.Fast = own.Speed; for (int i = 0; i < t.Nodes.Count; i++) { Node n = x == null ? null : x.Nodes[i]; me.Sent[i] = own.SentOf(i); me.Bytes[i] = own.BytesOf(i); me.Rates[i] = n == null ? 0 : n.Rate; me.Mb[i] = n == null ? 0 : n.MbRate; me.Open[i] = n == null ? 0 : n.Open; me.Connections += me.Open[i]; me.Down[i] = n == null ? "" : (n.Down ? "!" : "") + n.Message; } }
+                if (own != null) { Target x = own.Now; me.Rate = own.Rate; me.MbRate = own.MbRate; me.Connections = 0; me.Status = Paused ? (own.Calm ? "Paused" : "Pausing") : (x != null ? "Working" : "Ready"); me.Problem = own.Wait; me.Fast = own.Speed; for (int i = 0; i < t.Nodes.Count; i++) { Node n = x == null ? null : x.Nodes[i]; me.Sent[i] = own.SentOf(i); me.Bytes[i] = own.BytesOf(i); me.Rates[i] = n == null ? 0 : n.Rate; me.Mb[i] = n == null ? 0 : n.MbRate; me.Open[i] = n == null ? 0 : n.Open; me.Connections += me.Open[i]; me.Down[i] = n == null ? "" : (n.Down ? "!" : "") + n.Message; } }
                 else { me.Status = "Ready"; me.Problem = "This computer does not send"; }
                 List<Computer> l = team.Others.Where(delegate(Computer c) { return c.Known && !c.Lost && !c.Left && c.Bytes.Length == t.Nodes.Count; }).ToList(); if (own != null) l.Add(me); foreach (Computer c in l) { r += c.Rate; m += c.MbRate; }
                 for (int i = 0; i < t.Nodes.Count; i++)
@@ -4910,8 +5028,11 @@ namespace Dm
                 for (int from = stop; from < u.End; from += Wire.MostImages) { List<Rec> x = new List<Rec>(); for (int i = from; i < Math.Min(u.End, from + Wire.MostImages); i++) { Rec r = recs[i]; recs[i] = null; if (held.Contains(r)) continue; free -= Load.Work(r); if (!r.Sent) x.Add(r); } Put(back, x, "", false, c); } units[at++] = null;
             }
             if (l.Count == 0) { end = true; while (work < want && Take(last, c, want, ref work, l, cut)) { } } if (l.Count == 0) return null;
-            Batch b = new Batch(); b.Id = team.Epoch + "-" + ++number; b.To = c; b.R = l.ToArray(); b.Told = new bool[l.Count]; b.V = new byte[l.Count]; b.Cut = cut.ToArray(); b.ToEnd = end; b.Work1 = work; b.Moved = Wire.Ms; b.St = state; b.Ae = ae; b.DefaultAe = defaultAe; b.Root = root; foreach (Rec r in b.R) if (r.Error || r.Is(Rec.Keeps)) r.Change(16 | Rec.Keeps, 0); live[b.Id] = b; if (Trace != null) Note("give", b, (end ? " tail" : "") + Parts(b, false)); return b;
+            Batch b = new Batch(); b.Id = team.Epoch + "-" + ++number; b.To = c; b.R = l.ToArray(); b.Told = new bool[l.Count]; b.V = new byte[l.Count]; b.Cut = cut.ToArray(); b.ToEnd = end; b.Work1 = work; b.Moved = Wire.Ms; b.St = state; b.Cover = Cover(); b.Ae = ae; b.DefaultAe = defaultAe; b.Root = root; foreach (Rec r in b.R) if (r.Error || r.Is(Rec.Keeps)) r.Change(16 | Rec.Keeps, 0); live[b.Id] = b; if (Trace != null) Note("give", b, (end ? " tail" : "") + Parts(b, false)); return b;
         }
+        int needSeen = -1; bool Holding(Batch b) { for (int i = 0; i < b.R.Length; i++) { Rec r = b.R[i]; if (r != null && b.V[i] == 0 && !r.Sent && Needs(r)) return true; } return false; }
+        // How Anonymise stands. A batch that was made when it stood in another way is taken back, also when it has been begun
+        string Cover() { int h = state.Hiding; return h == 2 ? "2" + state.Veil : h == 1 ? "1" : "0"; }
         Load Mine(bool hold) { if (hold) return null; lock (gate) return team.Me.Last == null || !Can(team.Me) ? null : Give(team.Me); }
         bool First(Rec r) { return !dual.Contains(r) || counted.Add(r); }
         // Corrected images, with their checksum, that a computer was given and did not answer about. It may have sent them. When the PACS then says that it already has the image, that can be this version or an older one, and nobody can tell
@@ -4936,6 +5057,7 @@ namespace Dm
             if (what == 'K') { if (!r.Sent) { if (b.Lost && b.V[i] != 0) return; if (!c.IsMain || doubt) state.Kept(r, doubt); } if (!r.Sent) { if (b.V[i] == 0) { b.V[i] = 2; c.Failed++; b.Good++; once.Remove(r); if (Handled(r, false)) { Kept++; no[r] = what; } doubt = State.IsDoubt(state.WhyBad(r)); if (doubt && Final(r) && unsure.Add(r)) Unsure++; Tell(b, r, state.WhyBad(r) + (doubt ? Look : "")); } return; } if (First1(r)) Already++; }
             if (what == 'S' || what == 'K') { if (!r.Sent) state.Sent(r, c.Name); b.V[i] = 1; b.Good++; once.Remove(r); c.Done++; c.DoneBytes += r.Size; if (no.TryGetValue(r, out what)) { no.Remove(r); Count(what, -1); Interlocked.Decrement(ref Failed); Interlocked.Add(ref Bytes, r.Size); } else Handled(r, true); return; }
             if (b.Lost || b.V[i] != 0) return; if (r.Sent) { b.V[i] = 1; Handled(r, true); return; } if (what == 'R') { b.V[i] = 3; return; } if (what == 'H') { b.V[i] = 2; Hold(r, why); return; }
+            if (what == 'N' && (why == State.OldWhy || why == State.BareWhy)) { b.V[i] = 2; state.Need(r, why); Hold(r, why); return; }   // the copy is not anonymised as it should be. It waits, as it does when the main computer sends
             c.Failed++; if (!c.IsMain && what == 'X') { b.Odd++; b.Why = why; if (once.Add(r)) { b.V[i] = 4; return; } }
             b.V[i] = 2; once.Remove(r); if (!c.IsMain) { if (what == 'N') why = Loaded.SpoiledWhy; state.Bad(r, why); if (what == 'N') state.Need(r, why); Tell(b, r, why); } if (Handled(r, false)) { Count(what, 1); no[r] = what; }
         }
@@ -5027,6 +5149,7 @@ namespace Dm
                 // First one for everybody, then the next one in advance
                 if (!Paused) for (int most = 1; most <= 2; most++) foreach (Computer c in team.Others.OrderByDescending(delegate(Computer x) { return x.Fast; })) if (c.Fit && Can(c) && live.Values.Count(delegate(Batch b) { return b.To == c; }) < most) Give(c);
                 foreach (Batch b in live.Values) if (b.Soft && b.To.Begun.Contains(b.Id)) { b.Cancel = b.Soft = false; b.Moved = Wire.Ms; b.To.GoNow = true; if (Trace != null) Note("keeps", b, ""); }
+                string cover = Cover(); int nv = state.NeedVer; bool look = nv != needSeen; needSeen = nv; foreach (Batch b in live.Values.ToArray()) if (!b.To.IsMain && (b.Cover != cover || look && Holding(b))) { if (!b.Posted) End(b, false); else if (!b.Cancel || b.Soft) { b.Cancel = true; b.Soft = false; b.To.GoNow = true; if (Trace != null) Note("take back", b, " held"); } }
                 Recall(); long ms = Wire.Ms; foreach (Batch b in live.Values.ToArray())
                 {
                     // It answers, but does not have the batch: the file was damaged, or the end of the answers was
@@ -5036,7 +5159,7 @@ namespace Dm
             }
             foreach (Batch b in post)
             {
-                if (b.Msg == null) { Build(b, k); if (b.Msg == null) { lock (gate) End(b, false); continue; } }
+                if (b.Msg == null) { Build(b, k); if (b.Msg == null) { lock (gate) End(b, false); continue; } } if (!b.Posted && b.Cover != Cover()) { lock (gate) End(b, false); continue; }
                 try { Wire.Post(Of(b, 'b'), b.Msg, b.MsgN); } catch (Exception) { if (Win.Look(team.Dir) != 0) throw; continue; } lock (gate) { b.Again = Wire.Ms; if (!b.Posted) { b.Posted = true; b.PostedAt = b.Again; } } b.To.GoNow = true;
             }
         }
@@ -5112,7 +5235,7 @@ namespace Dm
                     if (r == null || !r.Ok || r.Dup) continue; Answer y; if (sent.TryGetValue(r.Sop, out y) && y.Size == r.Size && y.Time == r.Time && y.Copy == r.Changed && y.Sum == state.SumOf(r)) { state.Sent(r, "team"); Handled(r, true); continue; }
                     long z; if (!where.Get(r.Sop, out z)) continue; Batch b = l[(int)(z >> 32)]; int k = (int)z; Sheet x = b.Sheet; if (x.Sizes[k] != r.Size || x.Times[k] != r.Time || r.Changed != (x.Kinds[k] == 2) || x.Aes[x.Metas[k]] != AeOf(r.M)) continue; b.R[k] = r; if (x.Sums[k] != 0) { if (b.Sums == null) b.Sums = new ulong[b.R.Length]; b.Sums[k] = x.Sums[k]; } if (x.Maybe[k]) maybe.Add(Tuple.Create(r, x.Sums[k])); b.Work1 += Load.Work(r); held.Add(r); dual.Add(r); free -= Load.Work(r); if (r.Error) r.Set(16, false);
                 }
-                foreach (Batch b in l) { live[b.Id] = b; List<int> cut = new List<int>(); string was = null; for (int i = 0; i < b.R.Length; i++) { string st = b.Sheet.Kinds[i] == 0 ? was : b.Sheet.Studies[b.Sheet.Metas[i]]; if (i == 0 || st != was) { cut.Add(i); was = st; } } b.Cut = cut.ToArray(); b.Sheet = null; b.Cancel = b.R.All(delegate(Rec r) { return r == null; }) || needs.Count > 0 && b.Needs; }
+                foreach (Batch b in l) { live[b.Id] = b; b.Cover = (b.Sheet.Veil.Length > 0 ? "2" : "0") + b.Sheet.Veil; List<int> cut = new List<int>(); string was = null; for (int i = 0; i < b.R.Length; i++) { string st = b.Sheet.Kinds[i] == 0 ? was : b.Sheet.Studies[b.Sheet.Metas[i]]; if (i == 0 || st != was) { cut.Add(i); was = st; } } b.Cut = cut.ToArray(); b.Sheet = null; b.Cancel = b.R.All(delegate(Rec r) { return r == null; }) || needs.Count > 0 && b.Needs; }
             }
             if (l.Count > 0) Log.Enqueue("info|Continues with " + l.Count + " batches that the other computers had when this program was closed");
         }
@@ -5178,10 +5301,12 @@ namespace Dm
                 while (!Stop) { long now = Wire.Ms, d = Math.Min(2000, now - at); at = now; trouble = Round(d, trouble); for (int i = 0; i < 8 && !Stop; i++) Thread.Sleep(50); }
                 // Leaves in order: what has been sent is told first
                 lock (gate) foreach (Hand h in hands) h.L.Cancel = true; long till = Wire.Ms + 30000; while (Wire.Ms < till && (hands.Count > 0 || trouble.Length > 0 && done.Count > 0)) { trouble = Round(0, trouble); Thread.Sleep(100); } if (runner != null) { runner.Stop = true; while (runner.Alive && Wire.Ms < till) Thread.Sleep(20); }
-                if (trouble.Length == 0 && Win.Exists(own)) try { for (int i = 0; i < 100 && Mine('r').Count > 0; i++) { Tell(true); Thread.Sleep(100); } if (Mine('r').Count == 0) Team.Empty(own); else Tell(true); } catch (Exception) { }
+                if (trouble.Length == 0 && Win.Exists(own)) try { for (int i = 0; i < 100 && Mine('r').Count > 0; i++) { Tell(true); Thread.Sleep(100); } if (Mine('r').Count == 0) Vacate(); else Tell(true); } catch (Exception) { }
             }
             finally { if (runner != null) runner.Stop = true; idLock.Dispose(); me.Status = "Ready"; me.Rate = me.MbRate = 0; }
         }
+        // The main computer may read or write a file in the folder just then. A folder that stays looks like a computer that has not left, so if it cannot be taken away the main computer is told, and takes it away itself
+        void Vacate() { for (int i = 0; i < 20 && Win.Exists(own); i++) { if (i > 0) Thread.Sleep(100); Team.Empty(own); } if (Win.Exists(own)) Tell(true); }
         string Round(long d, string was)
         {
             string bad = ""; try { Tick(d); Interlocked.Exchange(ref contact, Wire.Ms); } catch (Exception e) { bad = e is DmException || e is IOException || e is UnauthorizedAccessException ? e.Message : e.ToString(); if (was.Length == 0) Log.Enqueue("warn|The team folder cannot be used: " + bad + ". Continues when it is back"); } if (was.Length > 0 && bad.Length == 0) Log.Enqueue("info|The team folder can be used again"); Show(bad); return bad;
@@ -5249,7 +5374,7 @@ namespace Dm
             if (!x.Job.Equals(card.Job)) return; Hand h = new Hand(); h.Id = batch; h.Kinds = x.Kinds; h.Sums = x.Sums; h.Local = Win.Join(Win.Join(home, "work"), batch); Load l = new Load(); l.Id = batch; l.ToEnd = x.ToEnd; l.Root = to[0].Length > 0 ? to[0] : to.First(delegate(string p) { return p.Length > 0; }); l.Ae = new Dictionary<string, string>(StringComparer.Ordinal); int n = x.Kinds.Length; l.R = new Rec[n]; l.Told = new bool[n];
             // The clinic name is not in the message. The AE title takes its place, so the sender finds it in the usual way
             Meta[] m = new Meta[x.Aes.Length]; for (int i = 0; i < m.Length; i++) { string[] v = new string[Meta.T.Length]; for (int k = 0; k < v.Length; k++) v[k] = Meta.T[k] == 0x00020010 ? x.Formats[i] : (Meta.T[k] == 0x00080016 ? x.Classes[i] : (Meta.T[k] == 0x00080080 ? x.Aes[i] : (Meta.T[k] == 0x0020000D ? x.Studies[i] : ""))); m[i] = new Meta(); m[i].V = v; l.Ae[x.Aes[i]] = x.Aes[i]; }
-            string[] full = new string[x.Dirs.Length]; for (int i = 0; i < full.Length; i++) full[i] = x.Dirs[i].Length > 0 ? Win.Join(to[x.Place[i]], x.Dirs[i]) : to[x.Place[i]]; List<Rec> recs = new List<Rec>(n); for (int i = 0; i < n; i++) { if (x.Kinds[i] == 0) continue; Rec r = new Rec(); r.Dir = full[x.DirOf[i]]; r.Name = x.Names[i]; r.Size = x.Sizes[i]; r.Time = x.Times[i]; r.Sop = x.Keys[i]; r.M = m[x.Metas[i]]; l.R[i] = r; recs.Add(r); }
+            string[] full = new string[x.Dirs.Length]; for (int i = 0; i < full.Length; i++) full[i] = x.Dirs[i].Length > 0 ? Win.Join(to[x.Place[i]], x.Dirs[i]) : to[x.Place[i]]; List<Rec> recs = new List<Rec>(n); for (int i = 0; i < n; i++) { if (x.Kinds[i] == 0) continue; Rec r = new Rec(); r.Dir = full[x.DirOf[i]]; r.Name = x.Names[i]; r.Size = x.Sizes[i]; r.Time = x.Times[i]; r.Sop = x.Keys[i]; r.M = m[x.Metas[i]]; l.R[i] = r; recs.Add(r); if ((x.Kinds[i] & 3) == 2) { if (l.Copies == null) l.Copies = new HashSet<Rec>(); l.Copies.Add(r); } }
             bool again = h.Again = Directory.Exists(h.Local); l.St = new State(h.Local, "x"); l.St.Veil = x.Veil; if (again) { Catalog c = new Catalog(); c.Files = recs; l.St.Apply(c); }   // what this computer had sent before it was closed
             for (int i = 0; i < n; i++) if (x.Sums[i] != 0 && l.St.SumOf(l.R[i]) != x.Sums[i]) l.St.Overwritten(l.R[i], l.R[i].Size, l.R[i].Time, x.Sums[i]);   // so the Sender here compares the file with the checksum
             h.L = l; h.O = new Out(Win.Join(own, "r-" + batch + ".dat"), version, x.Job, batch); l.Ready = new ManualResetEventSlim(false); lock (gate) hands.Add(h); ThreadPool.QueueUserWorkItem(delegate(object q) { try { Look(h); } catch (Exception e) { Log.Enqueue("error|" + e); } finally { l.Ready.Set(); } });
@@ -5267,15 +5392,15 @@ namespace Dm
         // How this computer is doing. The number that grows shows that it is alive
         void Tell(bool leaving)
         {
-            Runner r = runner; Pen p = Wire.Begin('C', version); p.Str(me.Name); p.Str(run); p.Var((ulong)++beat); p.Byte((files ? 1 : 0) | (pacs ? 2 : 0) | (yes ? 4 : 0) | (leaving ? 8 : 0) | (Paused ? 16 : 0) | (tested || !yes && Question.Length > 0 ? 32 : 0)); p.Str(Wire.Plain(Trouble(), 300)); Wire.Real(p, r == null ? 0 : r.Rate); Wire.Real(p, r == null ? 0 : r.MbRate); Wire.Real(p, r == null ? 0 : r.Speed); p.Byte(places); Target t = r == null ? null : r.Now; int c = 0; if (t != null) foreach (Node n in t.Nodes) c += n.Open; p.Var((ulong)c);
+            Runner r = runner; Pen p = Wire.Begin('C', version); p.Str(me.Name); p.Str(run); p.Var((ulong)++beat); p.Byte((files ? 1 : 0) | (pacs ? 2 : 0) | (yes ? 4 : 0) | (leaving ? 8 : 0) | (Paused ? 16 : 0) | (tested || !yes && Question.Length > 0 ? 32 : 0) | (Rest() && (r == null || r.Calm) ? 64 : 0)); p.Str(Wire.Plain(Trouble(), 300)); Wire.Real(p, r == null ? 0 : r.Rate); Wire.Real(p, r == null ? 0 : r.MbRate); Wire.Real(p, r == null ? 0 : r.Speed); p.Byte(places); Target t = r == null ? null : r.Now; int c = 0; if (t != null) foreach (Node n in t.Nodes) c += n.Open; p.Var((ulong)c);
             Grant g = r == null ? null : r.Force; p.Byte(g == null ? 0 : 1); if (g != null) g.Write(p); int k = r == null ? 0 : r.Count; p.Var((ulong)k); for (int i = 0; i < k; i++) { Node n = t == null ? null : t.Nodes[i]; p.Var((ulong)r.SentOf(i)); p.Var((ulong)r.BytesOf(i)); Wire.Real(p, n == null ? 0 : n.Rate); Wire.Real(p, n == null ? 0 : n.MbRate); p.Var((ulong)(n == null ? 0 : n.Open)); p.Str(n == null ? "" : Wire.Plain((n.Down ? "!" : "") + n.Message, 200)); }
-            lock (gate) { p.Var((ulong)hands.Count); foreach (Hand h in hands) { p.Str(h.Id); p.Byte(h.L.Started ? 1 : 0); } } Wire.Post(Win.Join(own, "me.dat"), p); meAt = Wire.Ms;
+            lock (gate) { p.Var((ulong)hands.Count); foreach (Hand h in hands) { p.Str(h.Id); p.Byte(h.L.Started ? 1 : 0); } } p.Var((ulong)(goBeat + 1)); Wire.Post(Win.Join(own, "me.dat"), p); meAt = Wire.Ms;
         }
     }
 }
 namespace Dm
 {
-    // What the user chose on the page "Convert to images"
+    // What the user chose on the page "DICOM to image/video"
     public sealed class ConvertOptions
     {
         public string Image = "jpg", Film = "mp4", Layout = "tree"; public int Max; public bool Burn, Csv; public uint[] Tags = new uint[0]; public int Quality = 90;   // Film: mp4 or frames. Layout: tree, patient or one. Max: longest side, 0 = as the original
@@ -6404,8 +6529,8 @@ namespace Dm
         // Bind: only listen on this address of the computer, "" = all. Also: other servers the images may come from, as "AE title|address" with ; between
         public string Name { get { return Called + " (" + Host + ":" + Port + ")"; } }
     }
-    public sealed class PacsStudy { public string Uid = "", Date = "", Modality = ""; public int Images; }   // Images: 0 = the server does not say
-    public sealed class Picture { public string Sop = "", Cls = "", Series = ""; }
+    public sealed class PacsStudy { public string Uid = "", Date = "", Modality = "", Time = "", PatientId = "", Patient = "", Accession = "", Text = "", Clinic = "", Station = ""; public int Images; }   // Images: 0 = the server does not say
+    public sealed class Picture { public string Sop = "", Cls = "", Series = "", Number = "", Rows = "", Columns = "", Frames = ""; internal bool Twin; }   // the last four only when Fetcher.More is on. Twin: the study has the same ID in another series too
     // One image that is safely on the disk
     public sealed class Got { public string Sop = "", Ts = "", Study = "", Path = ""; public long Size, Time; public Key Sum; }
     // The server cannot be reached or does not talk. It says nothing about the images
@@ -6415,6 +6540,8 @@ namespace Dm
     public sealed class FetchPace
     {
         public double PerSecond, GbDay; public long DayBytes; public DateTime Day = DateTime.Today; public Func<DateTime, bool> Open; public volatile string Why = ""; DateTime next = Mono.Now; readonly object gate = new object();
+        // What another part of the program has sent to the same PACS
+        public void Add(long bytes) { lock (gate) if (Day == DateTime.Today) DayBytes += bytes; }
         public bool Shut { get { Func<DateTime, bool> o = Open; return o != null && !o(DateTime.UtcNow); } }
         string Now(bool take, long bytes)
         {
@@ -6587,10 +6714,11 @@ namespace Dm
         void Out() { if (n == 0 || Error.Length > 0) { n = 0; return; } try { sum.Add(b, n); f.Write(b, n); Size += n; } catch (DmException e) { Bad(e); } n = 0; }
         public void Add(byte[] x, int at, int count) { while (count > 0) { int k = Math.Min(count, b.Length - n); Buffer.BlockCopy(x, at, b, n, k); n += k; at += k; count -= k; if (n == b.Length) Out(); } }
         // The beginning of the file: what kind of image it is and in which form
-        public void Top(string cls, string sop, string ts, string from)
+        public void Top(string cls, string sop, string ts, string from) { byte[] a = TopOf(cls, sop, ts, from); Add(a, 0, a.Length); }
+        public static byte[] TopOf(string cls, string sop, string ts, string from)
         {
             MemoryStream g = new MemoryStream(); E(g, 1, "OB", new byte[] { 0, 1 }); E(g, 2, "UI", T(cls, '\0')); E(g, 3, "UI", T(sop, '\0')); E(g, 0x10, "UI", T(ts, '\0')); E(g, 0x12, "UI", T(DicomLine.Impl, '\0')); E(g, 0x13, "SH", T(DicomLine.ImplName, ' ')); if (from.Length > 0) E(g, 0x16, "AE", T(from, ' '));
-            MemoryStream m = new MemoryStream(); m.Write(new byte[128], 0, 128); m.Write(Encoding.ASCII.GetBytes("DICM"), 0, 4); E(m, 0, "UL", BitConverter.GetBytes((int)g.Length)); g.WriteTo(m); byte[] a = m.ToArray(); Add(a, 0, a.Length);
+            MemoryStream m = new MemoryStream(); m.Write(new byte[128], 0, 128); m.Write(Encoding.ASCII.GetBytes("DICM"), 0, 4); E(m, 0, "UL", BitConverter.GetBytes((int)g.Length)); g.WriteTo(m); return m.ToArray();
         }
         static byte[] T(string s, char pad) { return Encoding.ASCII.GetBytes(s.Length % 2 == 1 ? s + pad : s); }
         static void E(MemoryStream m, int el, string vr, byte[] v) { m.WriteByte(2); m.WriteByte(0); m.WriteByte((byte)el); m.WriteByte((byte)(el >> 8)); m.WriteByte((byte)vr[0]); m.WriteByte((byte)vr[1]); if (vr == "OB") { m.WriteByte(0); m.WriteByte(0); m.Write(BitConverter.GetBytes(v.Length), 0, 4); } else { m.WriteByte((byte)v.Length); m.WriteByte((byte)(v.Length >> 8)); } m.Write(v, 0, v.Length); }
@@ -6602,6 +6730,7 @@ namespace Dm
         public Key Sum { get { return sum.End(); } }
         // Gives it its name. False = the name is taken
         public bool Name(string to) { return f.TryName(to, false); } public long Time { get { Info i; return Fs.Get(f.H, out i) ? (long)i.WtHigh << 32 | i.WtLow : 0; } }
+        public bool Same(string p) { int e; using (SafeFileHandle o = Win.OpenRead(p, out e)) return !o.IsInvalid && Fs.Equal(f.H, o, new byte[1 << 20]); }
         public void Settle() { Win.Flush(f.H); }
         public void Dispose() { if (f != null) f.Dispose(); f = null; bufs.Add(b); }
     }
@@ -6641,7 +6770,8 @@ namespace Dm
     public sealed class Order
     {
         // Counted: the server has said how many images there are, and its list has that many
-        public PacsStudy Study; public List<Picture> Want; public bool Listed, Counted; internal readonly ConcurrentDictionary<string, string> Why = new ConcurrentDictionary<string, string>(StringComparer.Ordinal); internal readonly ConcurrentDictionary<string, byte> Have = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal); internal long At = Mono.Now.Ticks; public int Rounds;
+        public PacsStudy Study; public List<Picture> Want; public bool Listed, Counted; internal bool Force; internal readonly ConcurrentDictionary<string, string> Why = new ConcurrentDictionary<string, string>(StringComparer.Ordinal); internal readonly ConcurrentDictionary<string, byte> Have = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal); internal long At = Mono.Now.Ticks; public int Rounds; internal HashSet<string> Skip;   // Force: ask for the whole study although everything in the list is here, because the server could not send something the last time. Skip: images that are not wanted, although the server has them
+       
         // What is wrong with the study as a whole, "" when nothing is. Missing: images that the server has but that did not come, with the reason
         public string Error = ""; public readonly List<KeyValuePair<string, string>> Missing = new List<KeyValuePair<string, string>>(); public int Came { get { return Have.Count; } }
         internal List<Picture> Left() { return Want.FindAll(delegate(Picture p) { return !Have.ContainsKey(p.Sop); }); }
@@ -6651,13 +6781,16 @@ namespace Dm
     public sealed class Fetcher : IDisposable
     {
         readonly Source s; readonly Func<bool> stop; readonly Stack<DicomLine> idle = new Stack<DicomLine>(); readonly ConcurrentDictionary<string, Order> orders = new ConcurrentDictionary<string, Order>(StringComparer.Ordinal); readonly SortedDictionary<string, byte> kinds = new SortedDictionary<string, byte>(StringComparer.Ordinal); Receiver r; readonly object gate = new object(); readonly HashSet<string> came = new HashSet<string>(StringComparer.Ordinal); string dir = ""; long tmp; string mine = "";
+        internal delegate string Catcher(DicomLine w, Msg m, string ts, string from); internal Catcher Into;   // takes the images instead of the folder. "" = it is taken
+        internal Func<bool> Waits;              // we are the ones that wait, so a server that says nothing is not to blame
+        public bool More, Adopt;                // More: ask for everything that can be shown about a study and an image. Adopt: the same file may be there from an earlier try
         public Func<Head, string> Place;        // the name of the file in the folder, from the tags. "" or null = study\image.dcm
         public Action<Order, Got> Saved;        // the image is on the disk. Called before the server is told so. May throw DmException
         public Action<string> Folder = Win.MakeDir;   // makes a folder. May refuse it with DmException
         public Func<string, bool> Known;        // this image is there already
         public Func<long, bool> Room;           // waits until there is space. false = stopped
         public FetchPace Pace = new FetchPace(); public long Files, Bytes; public readonly ConcurrentQueue<string> Log = new ConcurrentQueue<string>();
-        public volatile string Setup = ""; public int LimitSeen = int.MaxValue; public readonly List<string> Cut = new List<string>();   // Cut: what the server did not list completely. Setup: something that IT has to change in the server or the firewall before anything can come
+        public volatile string Setup = ""; public int LimitSeen = int.MaxValue; public readonly List<string> Cut = new List<string>(), Odd = new List<string>();   // Cut: what the server did not list completely. Odd: studies that cannot be fetched, because their ID is missing or not valid. Setup: something that IT has to change in the server or the firewall before anything can come
         public Fetcher(Source s, Func<bool> stop) { this.s = s; this.stop = stop ?? delegate() { return false; }; if (s.Called.Length == 0 || s.Called.Length > 16 || s.Calling.Length == 0 || s.Calling.Length > 16) throw new DmException("An AE title has 1 to 16 characters"); }
 
         // ---- connections
@@ -6673,6 +6806,9 @@ namespace Dm
             try { DicomLine w = new DicomLine(s, ctx, all); w.Kinds = key; if (mine.Length == 0) mine = w.Mine; return w; } catch (Rejected e) { if (e.Permanent && e.Code != "busy") throw new DmException(e.Message); throw new ServerAway(e.Message, e); } catch (Exception e) { if (e is IOException || e is SocketException || e is System.Security.Authentication.AuthenticationException) throw new ServerAway(Say(e), e); throw; }
         }
         static string Say(Exception e) { return e is SocketException || e.InnerException is SocketException ? Sender.Clean(e).Replace("PACS", "server") : e.Message; }
+        // Closes the connections that have not been used for a while. A PACS that takes few connections needs them for something else
+        internal int Held { get { lock (idle) return idle.Count + closing; } } internal int Closing { get { lock (idle) return closing; } } int closing;   // Held: open without being used. Closing: those of them that are just being closed
+        internal void Tidy(double seconds) { List<DicomLine> old = null; lock (idle) { if (idle.Count == 0) return; DicomLine[] a = idle.ToArray(); if (!Array.Exists(a, delegate(DicomLine w) { return (Mono.Now - w.Used).TotalSeconds >= seconds; })) return; idle.Clear(); old = new List<DicomLine>(); for (int i = a.Length - 1; i >= 0; i--) if ((Mono.Now - a[i].Used).TotalSeconds >= seconds) old.Add(a[i]); else idle.Push(a[i]); closing += old.Count; } ThreadPool.QueueUserWorkItem(delegate(object o) { foreach (DicomLine w in old) { try { w.Release(); } catch (Exception) { } lock (idle) closing--; } }); }
         void Back(DicomLine w) { if (w == null) return; if (w.Broken) { w.Dispose(); return; } lock (idle) if (idle.Count < 32) { idle.Push(w); return; } w.Release(); }
         // Something that is asked again on a new connection when the old one is lost
         T With<T>(Func<DicomLine, T> work, ICollection<string> need, bool alone)
@@ -6682,20 +6818,31 @@ namespace Dm
         void Pause(int ms) { for (int i = 0; i < ms && !stop(); i += 20) Thread.Sleep(20); }
         // Tries the search. "" = it works
         public string Test() { try { return With<string>(delegate(DicomLine w) { SortedDictionary<uint, string> q = Q("STUDY"); q[0x00080020] = "19000101"; int st = w.Find(q, delegate(Dictionary<uint, string> d) { return false; }, stop); return st == 0 || st == 0xFE00 ? "" : "The server does not answer searches: " + Status(st); }, null, false); } catch (DmException e) { return e.Message; } catch (ServerAway e) { return e.Message; } }
+        // One study, whichever comes first. null = there is none
+        internal PacsStudy Any() { return With<PacsStudy>(delegate(DicomLine w) { PacsStudy one = null; SortedDictionary<uint, string> q = Q("STUDY"); q[0x00080020] = "18000101-22000101"; q[0x00080061] = ""; q[0x0020000D] = ""; q[0x00201208] = ""; w.Find(q, delegate(Dictionary<uint, string> d) { if (V(d, 0x0020000D).Length > 0) { one = new PacsStudy(); Fill(one, d); } return one == null; }, stop); return one; }, null, false); }
         static string Status(int st) { return st < 0 ? "no status" : "status " + st.ToString("X4"); }
 
         // ---- what the server has
         static SortedDictionary<uint, string> Q(string level) { SortedDictionary<uint, string> q = new SortedDictionary<uint, string>(); q[0x00080052] = level; return q; }
         static string V(Dictionary<uint, string> d, uint t) { string v; return d.TryGetValue(t, out v) ? v : ""; } static int Num(string v) { int n; return int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out n) && n > 0 ? n : 0; }
+        static readonly uint[] extra = { 0x00080050, 0x00080080, 0x00081010, 0x00081030, 0x00100010, 0x00100020 };
+        void Fill(PacsStudy x, Dictionary<uint, string> d) { x.Uid = V(d, 0x0020000D); x.Date = V(d, 0x00080020); x.Modality = V(d, 0x00080061); x.Images = Num(V(d, 0x00201208)); if (!More) return; x.Time = V(d, 0x00080030); x.Accession = V(d, 0x00080050); x.Clinic = V(d, 0x00080080); x.Station = V(d, 0x00081010); x.Text = V(d, 0x00081030); x.Patient = V(d, 0x00100010); x.PatientId = V(d, 0x00100020); }
+        // Some servers do not look at the date in a question and answer with everything they have
+        static bool Beyond(string date, string asked) { if (asked.Length == 0 || date.Length != 8) return false; int i = asked.IndexOf('-'); return i < 0 ? date != asked : string.CompareOrdinal(date, asked.Substring(0, i)) < 0 || string.CompareOrdinal(date, asked.Substring(i + 1)) > 0; }
         // One question about studies. False = it was not answered completely
         bool Ask(string date, string time, List<PacsStudy> l) { return Ask(date, time, l, 0); }
         bool Ask(string date, string time, List<PacsStudy> l, int most)
         {
-            for (int i = 0; ; i++) try { l.Clear(); return With<bool>(delegate(DicomLine w) { l.Clear(); SortedDictionary<uint, string> q = Q("STUDY"); q[0x00080020] = date; q[0x00080030] = time; q[0x00080061] = ""; q[0x0020000D] = ""; q[0x00201208] = ""; answers = 0; int st = w.Find(q, delegate(Dictionary<uint, string> d) { answers++; PacsStudy x = new PacsStudy(); x.Uid = V(d, 0x0020000D); if (date.Length == 0 && seen.Contains(K(x.Uid))) return true; x.Date = V(d, 0x00080020); x.Modality = V(d, 0x00080061); x.Images = Num(V(d, 0x00201208)); if (x.Uid.Length > 0) l.Add(x); return most == 0 || l.Count < most; }, stop); return st == 0; }, null, false); }
+            for (int i = 0; ; i++) try { l.Clear(); return With<bool>(delegate(DicomLine w) { l.Clear(); SortedDictionary<uint, string> q = Q("STUDY"); q[0x00080020] = date; q[0x00080030] = time; q[0x00080061] = ""; q[0x0020000D] = ""; q[0x00201208] = ""; if (More) foreach (uint t in extra) q[t] = ""; answers = 0; int st = w.Find(q, delegate(Dictionary<uint, string> d) { answers++; PacsStudy x = new PacsStudy(); Fill(x, d); if (date.Length == 0 && seen.Contains(K(x.Uid))) return true; if (Beyond(x.Date, date)) beyond++; l.Add(x); return most == 0 || l.Count < most; }, stop); return st == 0; }, null, false); }
                 catch (ServerAway e) { if (e.InnerException != null && Sender.TimedOut(e.InnerException) && l.Count > 0) return false; throw; }
         }
-        long answers; int safe = 100; HashSet<Key> seen; static Key K(string uid) { Key k = Key.New(); byte[] b = Encoding.ASCII.GetBytes(uid); k.Add(b, 0, b.Length); return k; } internal static Key KeyOf(string uid) { return K(uid); }
-        void Tell(List<PacsStudy> l, Action<PacsStudy> on) { foreach (PacsStudy x in l) if (seen.Add(K(x.Uid))) on(x); }
+        long answers, beyond; int safe = 100; HashSet<Key> seen; static Key K(string uid) { Key k = Key.New(); byte[] b = Encoding.ASCII.GetBytes(uid); k.Add(b, 0, b.Length); return k; } internal static Key KeyOf(string uid) { return K(uid); }
+        void Tell(List<PacsStudy> l, Action<PacsStudy> on) { foreach (PacsStudy x in l) if (x.Uid.Length == 0) Strange(x); else if (seen.Add(K(x.Uid))) on(x); }
+        // What is said about a part is kept until the part is finished, so that a question that is asked again never says it twice, and never forgets what was said about the parts before it
+        readonly List<string> cutNow = new List<string>(), oddNow = new List<string>(); readonly HashSet<Key> odd = new HashSet<Key>(), oddKeys = new HashSet<Key>();
+        void Short(string s) { if (!cutNow.Contains(s)) cutNow.Add(s); }
+        internal void Strange(PacsStudy x) { Key k = K(x.Uid + "|" + x.Date + "|" + x.Time + "|" + x.PatientId + "|" + x.Accession + "|" + x.Modality); if (odd.Contains(k) || !oddKeys.Add(k)) return; if (oddNow.Count < 5) oddNow.Add((x.Date.Length > 0 ? "from " + x.Date : "without a date") + (x.PatientId.Length > 0 ? ", patient " + x.PatientId : "") + (x.Accession.Length > 0 ? ", accession number " + x.Accession : "")); }
+        void Settle() { foreach (string s in cutNow) if (!Cut.Contains(s)) Cut.Add(s); cutNow.Clear(); int n = oddKeys.Count; if (n == 0) return; Odd.Add(n + (n == 1 ? " study has" : " studies have") + " no valid study ID in the server, so " + (n == 1 ? "it" : "they") + " cannot be fetched: " + string.Join("; ", oddNow) + (n > oddNow.Count ? " and " + (n - oddNow.Count) + " more" : "")); Log.Enqueue("warn|" + Odd[Odd.Count - 1]); odd.UnionWith(oddKeys); oddKeys.Clear(); oddNow.Clear(); }
         static string D(DateTime d) { return d.ToString("yyyyMMdd", CultureInfo.InvariantCulture); }
         // Some servers give only the first hundred or so answers, and not all of them say so. First everything is asked for at once: the number of answers is either all there is or the limit. An answer with that many is asked again in two halves
         int Days(DateTime a, DateTime b, Action<PacsStudy> on)
@@ -6707,23 +6854,32 @@ namespace Dm
         static string T(int s) { return (s / 3600).ToString("00") + (s / 60 % 60).ToString("00") + (s % 60).ToString("00"); }
         int Times(string day, int from, int to, Action<PacsStudy> on)
         {
-            if (stop()) return 0; List<PacsStudy> l = new List<PacsStudy>(); bool all = Ask(day, T(from) + "-" + T(to - 1) + ".999999", l); if (all && l.Count <= safe && l.Count < LimitSeen) { Tell(l, on); return l.Count; } if (to - from <= 1) { Tell(l, on); if (!all || l.Count >= LimitSeen) Cut.Add("Studies from " + day + " at " + T(from) + ": the server does not list all of them"); return l.Count; }
+            if (stop()) return 0; List<PacsStudy> l = new List<PacsStudy>(); bool all = Ask(day, T(from) + "-" + T(to - 1) + ".999999", l); if (all && l.Count <= safe && l.Count < LimitSeen) { Tell(l, on); return l.Count; } if (to - from <= 1) { Tell(l, on); if (!all || l.Count >= LimitSeen) Short("Studies from " + day + " at " + T(from) + ": the server does not list all of them"); return l.Count; }
             int m = (from + to) / 2, n = Times(day, from, m, on) + Times(day, m, to, on); Tell(l, on); Judge(all, l.Count, n); return Math.Max(n, l.Count);
         }
         // All studies, a month at a time
-        public long Studies(Action<PacsStudy> on, Action<string> now)
+        public long Studies(Action<PacsStudy> on, Action<string> now) { return Studies(on, now, null, null, null); }
+        // did: this part is not needed (a year, a month, before, after or none). ready: a part is finished. had: studies that are known from an earlier time, they are not told again
+        internal long Studies(Action<PacsStudy> on, Action<string> now, Func<string, bool> did, Action<string> ready, HashSet<Key> had)
         {
-            seen = new HashSet<Key>(); Cut.Clear(); long n = 0; Action<PacsStudy> one = delegate(PacsStudy x) { n++; on(x); }; DateTime end = DateTime.Today.AddDays(1), a = new DateTime(1990, 1, 1);
+            seen = had ?? new HashSet<Key>(); cutNow.Clear(); oddKeys.Clear(); oddNow.Clear(); long n = seen.Count; if (did == null) did = delegate(string x) { return false; }; Action<string> tell = ready; ready = delegate(string x) { Settle(); if (tell != null) tell(x); }; Action<PacsStudy> one = delegate(PacsStudy x) { n++; on(x); }; DateTime end = DateTime.Today.AddDays(1), a = new DateTime(1990, 1, 1);
             const int most = 2000; if (now != null) now("the number of answers"); List<PacsStudy> p0 = new List<PacsStudy>(); Ask("18000101-22000101", "", p0, most); int first = p0.Count; if (first >= most) { first = 0; safe = most - 1; } else if (first > 0) { LimitSeen = first; safe = first - 1; }
-            if (now != null) now("before 1990"); Days(new DateTime(1800, 1, 1), a.AddDays(-1), one); while (a <= end && !stop()) { DateTime b = a.Year < 2000 ? a.AddYears(1) : a.AddMonths(1); if (now != null) now(a.ToString(a.Year < 2000 ? "yyyy" : "yyyy-MM", CultureInfo.InvariantCulture)); Days(a, b.AddDays(-1), one); a = b; } if (!stop()) Days(a, new DateTime(2200, 1, 1), one);
+            List<PacsStudy> odd = new List<PacsStudy>(); beyond = 0; if (!stop()) Ask("18010101-18010102", "", odd, 50); if (beyond > 0 && !stop())
+            {
+                if (now != null) now("all studies at once"); Log.Enqueue("info|The server does not look at dates in a question, so all studies are asked for at once"); List<PacsStudy> l = new List<PacsStudy>(); bool all = Ask("", "", l); if (stop()) { seen = null; return n; } Tell(l, one); LimitSeen = int.MaxValue; bool less = !all || first > 0 && l.Count < first;
+                // The number of answers can be a limit that the server does not tell about, and there is no other question that shows it
+                Short(less ? "The server does not look at dates and did not list everything. It listed " + n + " studies. Ask IT how many there are" : "The server does not look at dates, so nothing shows whether it listed everything. It listed " + n + " studies. Compare the number with IT"); if (less) Settle(); else ready("*"); seen = null; return n;
+            }
+            if (!did("before")) { if (now != null) now("before 1990"); Days(new DateTime(1800, 1, 1), a.AddDays(-1), one); if (!stop()) ready("before"); }
+            while (a <= end && !stop()) { DateTime b = a.Year < 2000 ? a.AddYears(1) : a.AddMonths(1); string part = a.ToString(a.Year < 2000 ? "yyyy" : "yyyy-MM", CultureInfo.InvariantCulture); if (!did(part)) { if (now != null) now(part); Days(a, b.AddDays(-1), one); if (!stop()) ready(part); } a = b; } if (!stop() && !did("after")) { Days(a, new DateTime(2200, 1, 1), one); if (!stop()) ready("after"); }
             if (!stop() && first > 0) { if (n <= first && LimitSeen == first) { LimitSeen = int.MaxValue; Cut.Clear(); } else if (n > first) Log.Enqueue("info|The server gives at most " + LimitSeen + " answers to a question. More and smaller questions are used"); }   // the first answer had everything
             // Studies without a date answer to no date at all
-            if (!stop())
+            if (!stop() && !did("none"))
             {
                 if (now != null) now("without a date"); List<PacsStudy> l = new List<PacsStudy>(); long was = n; bool all = false; try { all = Ask("", "", l); } catch (ServerAway) { } if (stop()) { seen = null; return n; } Tell(l, one); if (n > was) Log.Enqueue("info|" + (n - was) + " studies have no date or a wrong one");
-                if (!all || LimitSeen != int.MaxValue || answers < was) { Cut.Add("Studies without a date: the server cannot list them. Ask IT whether there are any"); Log.Enqueue("warn|The server cannot list studies without a date, because the number of answers is limited. Ask IT whether there are any"); }
+                if (!all || LimitSeen != int.MaxValue || answers < was) { Short("Studies without a date: the server cannot list them. Ask IT whether there are any"); Log.Enqueue("warn|The server cannot list studies without a date, because the number of answers is limited. Ask IT whether there are any"); }
             }
-            seen = null; return n;
+            if (!stop()) Settle(); seen = null; return n;
         }
         // All images of a study. whole: the list is known to be complete
         public List<Picture> Pictures(PacsStudy st, out bool whole) { bool counted; return Pictures(st, out whole, out counted); }
@@ -6731,11 +6887,11 @@ namespace Dm
         {
             bool ok = true, sure = false; List<Picture> l = With<List<Picture>>(delegate(DicomLine w)
             {
-                ok = true; List<Picture> o = new List<Picture>(); HashSet<string> had = new HashSet<string>(StringComparer.Ordinal); List<KeyValuePair<string, int>> series = new List<KeyValuePair<string, int>>(); SortedDictionary<uint, string> q = Q("SERIES"); q[0x0020000D] = st.Uid; q[0x0020000E] = ""; q[0x00201209] = "";
+                ok = true; List<Picture> o = new List<Picture>(); Dictionary<string, Picture> had = new Dictionary<string, Picture>(StringComparer.Ordinal); List<KeyValuePair<string, int>> series = new List<KeyValuePair<string, int>>(); SortedDictionary<uint, string> q = Q("SERIES"); q[0x0020000D] = st.Uid; q[0x0020000E] = ""; q[0x00201209] = "";
                 int c = w.Find(q, delegate(Dictionary<uint, string> d) { string u = V(d, 0x0020000E); if (u.Length > 0) series.Add(new KeyValuePair<string, int>(u, Num(V(d, 0x00201209)))); return true; }, stop); if (c != 0) ok = false; int total = 0; bool counts = true;
                 foreach (KeyValuePair<string, int> x in series)
                 {
-                    if (stop()) { ok = false; break; } int was = o.Count; q = Q("IMAGE"); q[0x00080016] = ""; q[0x00080018] = ""; q[0x0020000D] = st.Uid; q[0x0020000E] = x.Key; c = w.Find(q, delegate(Dictionary<uint, string> d) { Picture p = new Picture(); p.Sop = V(d, 0x00080018); p.Cls = V(d, 0x00080016); p.Series = x.Key; if (p.Sop.Length > 0 && had.Add(p.Sop)) o.Add(p); return true; }, stop); if (c != 0 || o.Count - was < x.Value || x.Value == 0 && o.Count - was >= LimitSeen || o.Count == was) ok = false; if (x.Value == 0) counts = false; total += x.Value;
+                    if (stop()) { ok = false; break; } int was = o.Count; q = Q("IMAGE"); q[0x00080016] = ""; q[0x00080018] = ""; q[0x0020000D] = st.Uid; q[0x0020000E] = x.Key; if (More) { q[0x00200013] = ""; q[0x00280008] = ""; q[0x00280010] = ""; q[0x00280011] = ""; } c = w.Find(q, delegate(Dictionary<uint, string> d) { Picture p = new Picture(); p.Sop = V(d, 0x00080018); p.Cls = V(d, 0x00080016); p.Series = x.Key; if (More) { p.Number = V(d, 0x00200013); p.Frames = V(d, 0x00280008); p.Rows = V(d, 0x00280010); p.Columns = V(d, 0x00280011); } Picture was0; if (p.Sop.Length == 0) return true; if (!had.TryGetValue(p.Sop, out was0)) { had[p.Sop] = p; o.Add(p); } else if (was0.Series != p.Series) { was0.Twin = true; ok = false; } return true; }, stop); if (c != 0 || o.Count - was < x.Value || x.Value == 0 && o.Count - was >= LimitSeen || o.Count == was) ok = false; if (x.Value == 0) counts = false; total += x.Value;
                 }
                 if (series.Count == 0 || series.Count >= LimitSeen || o.Count < st.Images || counts && o.Count < total) ok = false; sure = ok && (st.Images > 0 || counts); return o;
             }, null, false); whole = ok; counted = sure; return l;
@@ -6750,49 +6906,78 @@ namespace Dm
             foreach (string u in sops) if (!have.Contains(u) && !stop()) { int a = With<int>(delegate(DicomLine w) { SortedDictionary<uint, string> q = Q("IMAGE"); q[0x00080018] = u; q[0x0020000D] = study; q[0x0020000E] = ""; return w.Find(q, delegate(Dictionary<uint, string> d) { if (V(d, 0x00080018) == u) have.Add(u); return true; }, stop); }, null, false); if (before && a != 0) throw new DmException("The PACS does not answer searches for images: " + Status(a)); } return have;
         }
 
+        // What the server has of a study, asked before anything is sent to it. An answer that is no answer is an error. all: nothing is left out
+        internal Dictionary<string, Picture> There(string study, out bool all)
+        {
+            Dictionary<string, Picture> o = new Dictionary<string, Picture>(StringComparer.Ordinal); int n = 0, a = With<int>(delegate(DicomLine w) { n = 0; SortedDictionary<uint, string> q = Q("SERIES"); q[0x0020000D] = study; q[0x0020000E] = ""; return w.Find(q, delegate(Dictionary<uint, string> d) { n++; return true; }, stop); }, null, false); if (a != 0) throw new DmException("The new PACS does not answer searches: " + Status(a)); all = true; if (n == 0) return o;
+            PacsStudy st = new PacsStudy(); st.Uid = study; foreach (Picture p in Pictures(st, out all)) o[p.Sop] = p; if (o.Count == 0 && !all && !stop()) throw new DmException("The new PACS has something of this study, but it does not tell which images"); return o;
+        }
+
         // ---- fetching
         // Images are put in this folder. For C-MOVE this computer listens from now until Dispose
-        public void Begin(string folder) { dir = folder; if (dir.Length > 0) Folder(Win.Join(dir, ".in")); if (!s.Get && r == null) { Receiver x = new Receiver(s, Take); x.Start(); r = x; } }
-        public void End() { if (r != null) { string t; while (r.Log.TryDequeue(out t)) Log.Enqueue(t); r.Dispose(); r = null; } if (dir.Length > 0) Win.DeleteDir(Win.Join(dir, ".in")); }
+        public void Begin(string folder) { dir = folder ?? ""; if (dir.Length > 0) Folder(Win.Join(dir, ".in")); if (!s.Get && r == null) { Receiver x = new Receiver(s, Take); x.Start(); r = x; } }
+        public void End() { if (r != null) { string t; while (r.Log.TryDequeue(out t)) Log.Enqueue(t); r.Dispose(); r = null; } if (dir.Length > 0) { Win.DeleteDir(Win.Join(dir, ".in")); Win.ForgetFolders(); } }
         public bool Listening { get { return r != null; } }
         // One image comes, on our own connection or on one that the server made. "" = it is saved
         string Take(DicomLine w, Msg m, string from)
         {
             if (!m.Data) return "There is no image"; string ts = w.Ts(m.Ctx); bool ok = m.Sop.Length > 0 && m.Sop.Length <= 64 && ts.Length > 0; foreach (char c in m.Sop) if (c != '.' && (c < '0' || c > '9')) ok = false; if (ok && Room != null) ok = Room(1 << 20); if (!ok) { w.Data(null); return "The image cannot be taken"; } if (r != null) { string t; while (r.Log.TryDequeue(out t)) Log.Enqueue(t); }
+            if (Into != null) { string no = Into(w, m, ts, from); if (no == NotAsked) Interlocked.Increment(ref foreign); return no; }
             using (Taker f = new Taker(Win.Join(Win.Join(dir, ".in"), Interlocked.Increment(ref tmp).ToString("x") + "-" + Guid.NewGuid().ToString("N") + ".dmtmp")))
             {
-                f.Top(m.Cls, m.Sop, ts, from); w.Data(f.Add); Head h = new Head(); string e = f.Check(h, m.Sop); Order o; string study = e.Length == 0 ? h.Str(0x0020000D) : ""; if (e.Length > 0) { foreach (Order x in orders.Values) if (x.Want != null && x.Want.Exists(delegate(Picture p) { return p.Sop == m.Sop; })) { x.Why[m.Sop] = e; Touch(x); } return e; }
-                if (!orders.TryGetValue(study, out o)) return "This image was not asked for"; Touch(o); if (o.Have.ContainsKey(m.Sop) || Known != null && Known(m.Sop)) { o.Have[m.Sop] = 1; return ""; }
+                f.Top(m.Cls, m.Sop, ts, from); w.Data(f.Add); Head h = new Head(); string e = f.Check(h, m.Sop); Order o; string study = e.Length == 0 ? h.Str(0x0020000D) : ""; if (e.Length > 0) return Refuse(null, m.Sop, e);
+                if (!orders.TryGetValue(study, out o)) { Interlocked.Increment(ref foreign); return NotAsked; } Touch(o); if (o.Have.ContainsKey(m.Sop) || o.Skip != null && o.Skip.Contains(m.Sop) || Known != null && Known(m.Sop)) { o.Have[m.Sop] = 1; return ""; }
                 if (!Pace.Take(f.Size, stop)) return "Stopped"; if (Room != null && !Room(f.Size)) return "Stopped"; Touch(o);
                 try
                 {
-                    string rel = Place == null ? null : Place(h); if (string.IsNullOrEmpty(rel)) rel = SortJob.Safe(study) + "\\" + SortJob.Safe(m.Sop) + ".dcm"; string to = Win.Join(dir, rel); Folder(Win.Parent(to)); int nr = 1; while (!f.Name(Fs.NumberedPath(to, nr))) if (++nr > 10000) throw new DmException("There is no free name for the file"); f.Settle();
+                    string rel = Place == null ? null : Place(h); if (string.IsNullOrEmpty(rel)) rel = SortJob.Safe(study) + "\\" + SortJob.Safe(m.Sop) + ".dcm"; string to = Win.Join(dir, rel); Folder(Win.Parent(to)); int nr = 1; while (!f.Name(Fs.NumberedPath(to, nr))) if (Adopt && f.Same(Fs.NumberedPath(to, nr))) break; else if (++nr > 10000) throw new DmException("There is no free name for the file"); f.Settle();
                     Got g = new Got(); g.Sop = m.Sop; g.Ts = ts; g.Study = study; g.Path = Fs.NumberedPath(to, nr).Substring(Win.Join(dir, "").Length); g.Size = f.Size; g.Time = f.Time; g.Sum = f.Sum; if (Saved != null) Saved(o, g); o.Have[m.Sop] = 1; string no; o.Why.TryRemove(m.Sop, out no); lock (came) came.Add(m.Cls); Interlocked.Increment(ref Files); Interlocked.Add(ref Bytes, f.Size); return "";
                 }
                 catch (DmException x) { o.Why[m.Sop] = x.Message; return x.Message; }
             }
         }
+        internal const string NotAsked = "This image was not asked for"; long foreign, excused;   // images of other studies that the server sent, and how many of its failures they have explained
+        // For the one who takes the images instead of the folder
+        internal Order Of(string study) { Order o; return orders.TryGetValue(study, out o) ? o : null; }
+        internal void Arrived(Order o, string sop, string kind, long size) { Touch(o); o.Have[sop] = 1; string no; o.Why.TryRemove(sop, out no); lock (came) came.Add(kind); Interlocked.Increment(ref Files); Interlocked.Add(ref Bytes, size); }
+        internal string Refuse(Order o, string sop, string why) { if (o == null) { foreach (Order x in orders.Values) if (x.Want != null && x.Want.Exists(delegate(Picture p) { return p.Sop == sop; })) o = x; if (o == null) { ICollection<Order> all = orders.Values; if (all.Count == 1) foreach (Order x in all) o = x; } } if (o != null) { o.Why[sop] = why; Touch(o); } return why; }
+        internal void TouchAll() { foreach (Order o in orders.Values) Touch(o); }
         static void Touch(Order o) { Interlocked.Exchange(ref o.At, Mono.Now.Ticks); }
         static bool Done(Order o) { return o.Listed && o.Left().Count == 0; }
         // Fetches everything of a study that is not here yet. What did not come is in Missing. Throws ServerAway when the server does not answer
-        public Order Fetch(PacsStudy st)
+        public Order Fetch(PacsStudy st) { Order o = new Order(); o.Study = st; o.Want = Pictures(st, out o.Listed, out o.Counted); return Fetch(o); }
+        // The list of images has been asked for already
+        internal Order Fetch(Order o)
         {
-            if (dir.Length == 0) throw new DmException("There is no folder for the images"); Order o = new Order(); o.Study = st; o.Want = Pictures(st, out o.Listed, out o.Counted); if (Known != null) foreach (Picture p in o.Want) if (Known(p.Sop)) o.Have[p.Sop] = 1; if (stop() || Done(o) && o.Counted) return o;
-            while (!orders.TryAdd(st.Uid, o)) { if (stop()) return o; Thread.Sleep(50); } string why = ""; bool proven = o.Counted;   // the same study can be in the list twice, when images have been added to it
+            if (dir.Length == 0 && Into == null) throw new DmException("There is no folder for the images"); PacsStudy st = o.Study; if (o.Skip != null) foreach (Picture p in o.Want) if (o.Skip.Contains(p.Sop)) o.Have[p.Sop] = 1; o.At = Mono.Now.Ticks; if (Known != null) foreach (Picture p in o.Want) if (Known(p.Sop)) o.Have[p.Sop] = 1; if (stop() || Done(o) && o.Counted && !o.Force) return o;
+            while (!orders.TryAdd(st.Uid, o)) { if (stop()) return o; Thread.Sleep(50); } string why = ""; bool proven = o.Counted; int odd = o.Force ? 1 : 0;   // odd: images that the server could not send and that are not in its list. the same study can be in the list twice, when images have been added to it
             try
             {
                 for (o.Rounds = 0; o.Rounds < 4 && !stop(); o.Rounds++)
                 {
-                    if (o.Rounds > 1) Pause(500 << o.Rounds); List<Picture> left = o.Left(); if (o.Listed && left.Count == 0 && proven) break; bool all = false; int had = o.Have.Count; Msg m = null; ServerAway away = null;
+                    if (o.Rounds > 1) Pause(500 << o.Rounds); List<Picture> left = o.Left(); if (o.Listed && left.Count == 0 && proven && odd == 0) break; bool all = false; long strangers = Interlocked.Read(ref foreign); int had = o.Have.Count; Msg m = null; ServerAway away = null;
                     // Everything at once, or only what is missing when something is here already
-                    if (o.Rounds == 0 && (had == 0 || !proven) || (!o.Listed || !proven) && left.Count == 0) try { all = true; m = Round(o, Q("STUDY"), left, o.Rounds > 0); } catch (ServerAway e) { away = e; }
+                    if (o.Rounds == 0 && (had == 0 || !proven) || (!o.Listed || !proven || odd > 0) && left.Count == 0) try { all = true; m = Round(o, Q("STUDY"), left.Count > 0 ? left : o.Want, o.Rounds > 0); } catch (ServerAway e) { away = e; }
                     else foreach (IGrouping<string, Picture> g in left.GroupBy(delegate(Picture p) { return p.Series; }).ToList()) { List<Picture> l = g.ToList(); for (int i = 0; i < l.Count && !stop() && away == null; i += 50) { List<Picture> some = l.GetRange(i, Math.Min(50, l.Count - i)); SortedDictionary<uint, string> q = Q("IMAGE"); q[0x0020000E] = g.Key; q[0x00080018] = string.Join("\\", some.Select(delegate(Picture p) { return p.Sop; })); try { m = Round(o, q, some, true); } catch (ServerAway e) { away = e; } } }
-                    if (away != null) { if (o.Have.Count == had) { if (o.Rounds > 0) throw away; } why = away.Message; continue; } if (all && m != null && m.Status == 0 && m.Bad <= 0 && (m.Good < 0 || o.Have.Count >= m.Good)) proven = true; if (m == null || Done(o) && (proven || o.Rounds > 0)) break; why = Explain(m, o); if (!o.Listed && m.Status == 0 && m.Bad <= 0) break;
+                    if (away != null) { if (o.Have.Count == had) { if (o.Rounds > 0) throw away; } why = away.Message; continue; } if (all) odd = m == null ? 0 : Unsaid(m, o, strangers); if (all && m != null && m.Status == 0 && m.Bad <= 0 && (m.Good < 0 || o.Have.Count >= m.Good)) proven = true; if (m == null || Done(o) && (proven && odd == 0 || o.Rounds > 0)) break; why = Explain(m, o); if (!o.Listed && m.Status == 0 && m.Bad <= 0) break;
                 }
             }
             finally { Order x; orders.TryRemove(st.Uid, out x); }
-            if (stop()) return o; foreach (Picture p in o.Left()) { string w; o.Missing.Add(new KeyValuePair<string, string>(p.Sop, o.Why.TryGetValue(p.Sop, out w) ? w : (why.Length > 0 ? why : "The server lists the image but did not send it"))); }
-            if (!o.Listed && o.Have.Count < Math.Max(1, st.Images)) o.Error = o.Have.Count + " of " + st.Images + " images came. " + (why.Length > 0 ? why : "The server does not say which are missing"); else if (!proven && o.Missing.Count == 0) o.Error = o.Have.Count + " images came, but the server does not say how many there are, so it is not certain that these are all. " + why; return o;
+            if (stop()) return o; if (o.Why.Count > 0) { HashSet<string> listed = new HashSet<string>(o.Want.Select(delegate(Picture p) { return p.Sop; }), StringComparer.Ordinal); foreach (KeyValuePair<string, string> x in o.Why) if (!listed.Contains(x.Key) && !o.Have.ContainsKey(x.Key)) o.Missing.Add(x); } foreach (Picture p in o.Left()) { string w; o.Missing.Add(new KeyValuePair<string, string>(p.Sop, o.Why.TryGetValue(p.Sop, out w) ? w : (why.Length > 0 ? why : "The server lists the image but did not send it"))); }
+            if (!o.Listed && o.Have.Count < Math.Max(1, st.Images)) o.Error = o.Have.Count + " of " + st.Images + " images came. " + (why.Length > 0 ? why : "The server does not say which are missing"); else if (!proven && o.Missing.Count == 0) o.Error = o.Have.Count + " images came, but the server does not say how many there are, so it is not certain that these are all. " + why; if (odd > 0 && o.Error.Length == 0) o.Error = "The server says that " + odd + (odd == 1 ? " image" : " images") + " could not be sent, but not which. " + (odd == 1 ? "It is" : "They are") + " not in its list of images"; return o;
+        }
+        // The failures that no named image explains. An image of another study that was refused explains one of them
+        int Unsaid(Msg m, Order o, long before)
+        {
+            int named = o.Left().Count; HashSet<string> left = new HashSet<string>(o.Want.Select(delegate(Picture p) { return p.Sop; }), StringComparer.Ordinal); foreach (string s in o.Why.Keys) if (!left.Contains(s) && !o.Have.ContainsKey(s)) named++; int n = m.Bad > 0 ? Math.Max(0, m.Bad - named) : (m.Status != 0 && (m.Status & 0xF000) != 0xB000 && named == 0 ? 1 : 0);
+            for (; n > 0; n--) { long x = Interlocked.Read(ref excused); if (Interlocked.Read(ref foreign) <= Math.Max(x, before) || Interlocked.CompareExchange(ref excused, Math.Max(x, before) + 1, x) != x) break; } return n;
+        }
+        // Only these images, at most 50 of one series. What did not come is in Missing with the reason. Throws ServerAway when the server does not answer
+        public Order Only(string study, List<Picture> want)
+        {
+            if (dir.Length == 0) throw new DmException("There is no folder for the images"); Order o = new Order(); o.Study = new PacsStudy(); o.Study.Uid = study; o.Want = want; o.Listed = o.Counted = true; if (!orders.TryAdd(study, o)) throw new DmException("The study is being fetched already"); string why = "";
+            try { SortedDictionary<uint, string> q = Q("IMAGE"); q[0x0020000E] = want[0].Series; q[0x00080018] = string.Join("\\", want.Select(delegate(Picture p) { return p.Sop; })); Msg m = Round(o, q, want, true); if (m != null) why = Explain(m, o); } finally { Order x; orders.TryRemove(study, out x); }
+            foreach (Picture p in o.Left()) { string w; o.Missing.Add(new KeyValuePair<string, string>(p.Sop, o.Why.TryGetValue(p.Sop, out w) ? w : why.Length > 0 ? why : "The server did not send it")); } return o;
         }
         Msg Round(Order o, SortedDictionary<uint, string> q, List<Picture> want, bool alone)
         {
@@ -6810,11 +6995,30 @@ namespace Dm
             catch (IOException e) { throw new ServerAway(Say(e), e); } catch (SocketException e) { throw new ServerAway(Say(e), e); } catch (ObjectDisposedException e) { throw new ServerAway("The connection was closed", e); }
             finally { if (!good) w.Broken = true; Back(w); }
         }
-        bool Busy() { return Pace.Why.Length > 0; }
+        bool Busy() { return Pace.Why.Length > 0 || Waits != null && Waits(); }
+        // Asks the server to send a study, or some images of it, to another server. alive: is asked when the server has been quiet for long. False = give up. Returns its last answer
+        internal Msg Push(string study, List<Picture> some, string dest, Func<bool> alive, Action<Msg> told)
+        {
+            SortedDictionary<uint, string> q = Q(some == null ? "STUDY" : "IMAGE"); q[0x0020000D] = study; if (some != null) { q[0x0020000E] = some[0].Series; q[0x00080018] = string.Join("\\", some.Select(delegate(Picture p) { return p.Sop; })); } DicomLine w = Rent(null, false); bool good = false; DateTime at = Mono.Now; try
+            {
+                int asked = w.Ask(DicomLine.MoveUid, 0x21, dest, q); bool end = false; while (true)
+                {
+                    while (!w.Ready(200)) { double quiet = (Mono.Now - at).TotalSeconds; if (stop() && !end) { end = true; w.Cancel(asked); at = Mono.Now; quiet = 0; } if (end && quiet > 3) return null; if (!end && quiet > s.Timeout) { if (alive == null || !alive()) throw new IOException("The server stopped answering"); at = Mono.Now; } }
+                    Msg m = w.Next(); if (m == null) throw new IOException("The server closed the connection"); at = Mono.Now; if (m.Data) w.Data(null); if (m.Field != 0x8021) continue; if (m.Status == 0xFF00) { if (told != null) told(m); continue; } good = true; return m;
+                }
+            }
+            catch (IOException e) { throw new ServerAway(Say(e), e); } catch (SocketException e) { throw new ServerAway(Say(e), e); } catch (ObjectDisposedException e) { throw new ServerAway("The connection was closed", e); }
+            finally { if (!good) w.Broken = true; Back(w); }
+        }
+        // The clinic and the station of a study, when the list of studies does not say. "" = the server does not tell
+        internal void Clinic(PacsStudy st)
+        {
+            With<bool>(delegate(DicomLine w) { SortedDictionary<uint, string> q = Q("SERIES"); q[0x0020000D] = st.Uid; q[0x0020000E] = ""; q[0x00080080] = ""; q[0x00081010] = ""; w.Find(q, delegate(Dictionary<uint, string> d) { if (st.Clinic.Length == 0) st.Clinic = V(d, 0x00080080); if (st.Station.Length == 0) st.Station = V(d, 0x00081010); return true; }, stop); return true; }, null, false);
+        }
         // Why the server did not send everything, in words that help the one who has to fix it
         string Explain(Msg m, Order o)
         {
-            string here = "AE title " + s.Calling + ", address " + (s.Bind.Length > 0 ? s.Bind : mine) + ", port " + s.Listen; if (s.Get) return m.Status == 0 && m.Bad <= 0 ? "" : (m.Bad > 0 ? "The server could not send " + m.Bad + " images (" : "The server did not send the images (") + Status(m.Status) + (m.Text.Length > 0 ? ", " + m.Text : "") + ")";
+            string here = "AE title " + s.Calling + ", address " + (s.Bind.Length > 0 ? s.Bind : mine) + ", port " + s.Listen; if (s.Get) return m.Status == 0 && m.Bad <= 0 ? "" : (m.Bad > 0 ? "The server could not send " + m.Bad + (m.Bad == 1 ? " image (" : " images (") : "The server did not send the images (") + Status(m.Status) + (m.Text.Length > 0 ? ", " + m.Text : "") + ")";
             if (m.Status == 0xA801) return Setup = "The server does not know where to send the images. IT must add this program to the server: " + here;
             if (r != null && r.Refused > 0 && o.Have.Count == 0) return Setup = r.Last + ". IT must register this program in the server with " + here;
             if (r != null && r.Came == 0 && (m.Bad > 0 || m.Status != 0)) return Setup = "The server could not reach this computer. IT must check that the server has " + here + ", and that the firewall of this computer lets " + s.Host + " connect to port " + s.Listen;
@@ -7272,6 +7476,135 @@ namespace Dm
             else if (unsure > 0) Say("ok", "The number of images matches: " + N(Found) + ".", "This PACS does not tell which images it has. " + look + " If they look right, send the rest."); else Say("ok", "All " + C(Found, "image") + " are in the PACS.", look + " If they look right, send the rest.");
         }
         static string N(long n) { return n.ToString("N0", CultureInfo.InvariantCulture); }
+    }
+}
+namespace Dm
+{
+    // What is held, corrected or anonymised in the DICOM folders of this computer. Used by everything that sends without looking at the open folder only: Auto send and PACS to PACS.
+    // Only the image IDs are read, and nothing is changed. What cannot be read is an error: then nobody knows what must not be sent
+    sealed class FolderHolds
+    {
+        readonly KeyMap ids = new KeyMap(true, true); readonly List<string> names = new List<string>(); readonly List<int> what = new List<int>();   // what: 0 = held or corrected, or what waits (Waits)
+        public string Veil = ""; public readonly List<string> Others = new List<string>(); public int Count { get { return ids.Count; } }   // Veil: the folder where Anonymise is on. Others: folders that are shared with other computers by a database
+        // homes: the folder with what is saved about every DICOM folder. open: the one that is open in the window, it is known there. "" = none. veil: only whether Anonymise is on
+        public static FolderHolds Of(string homes, string open, bool veil, Func<bool> stop)
+        {
+            FolderHolds h = new FolderHolds(); foreach (string d in Homes(homes, open)) { if (stop != null && stop()) break; h.Read(d, veil); } return h;
+        }
+        static List<string> Homes(string homes, string open) { List<string> l = new List<string>(); open = (open ?? "").TrimEnd('\\'); if (homes.Length > 0 && Directory.Exists(homes)) foreach (string d in Directory.GetDirectories(homes)) if (!string.Equals(d.TrimEnd('\\'), open, StringComparison.OrdinalIgnoreCase)) l.Add(d); return l; }
+        // The same text as long as nothing has changed that is read here
+        public static string Print(string homes, string open) { Key k = Key.New(); foreach (string d in Homes(homes, open)) k.Add(PrintOf(d)); return k.ToString(); }
+        internal static string PrintOf(string home) { Key k = Key.New(); k.Add(home); foreach (FileInfo f in new DirectoryInfo(home).GetFiles()) if (!f.Name.StartsWith("catalog", StringComparison.OrdinalIgnoreCase) && !f.Name.StartsWith("report", StringComparison.OrdinalIgnoreCase)) k.Add(f.Name + "|" + f.Length + "|" + f.LastWriteTimeUtc.Ticks); return k.ToString(); }
+        public bool Corrected(Key k) { long v; return ids.Count > 0 && ids.Get(k, out v) && (v & 1) == 1; }
+        // Hash64 of the corrected file, 0 = not known
+        public ulong Sum(Key k) { long v, w; return ids.Count > 0 && ids.Get(k, out v, out w) ? (ulong)w : 0; }
+        public string Why(Key k) { long v; if (ids.Count == 0 || !ids.Get(k, out v)) return ""; string n = names[(int)(v >> 1)]; switch (what[(int)(v >> 1)]) { case Waits.Same: return "The DICOM folder " + n + " has different images with this ID. Open that folder and choose which one to send under Problem files, Same ID"; case Waits.Part: return "The DICOM folder " + n + " has this image, but it is not complete and waits for your choice. Open that folder and look under Repair files"; case Waits.None: return "You chose to send none of the images with this ID in another DICOM folder on this computer (" + n + ")"; } return (v & 1) == 1 ? "This image is corrected in another DICOM folder on this computer (" + n + "). Open that folder and send it from there" : "This image is held in another DICOM folder on this computer (" + n + ")"; }
+        // The folder where it is held or corrected. "" = nowhere
+        public string Where(Key k) { long v; return ids.Count > 0 && ids.Get(k, out v) ? names[(int)(v >> 1)] : ""; }
+        // What waits in the folder without being in the lists of corrections. Held in one folder is held
+        internal void ReadWaits(string home)
+        {
+            Dictionary<Key, int> w = Waits.Of(home); if (w.Count == 0) return; string n = NameOf(home); int[] nr = { -1, -1, -1, -1 }; foreach (KeyValuePair<Key, int> x in w) { long o, z; if (ids.Get(x.Key, out o, out z) && (o & 1) == 0) continue; if (nr[x.Value] < 0) { nr[x.Value] = names.Count; names.Add(n); what.Add(x.Value); } ids.Set(x.Key, (long)nr[x.Value] << 1, 0); }
+        }
+        internal static string NameOf(string home) { string r = Catalog.RootOf(home); return r.Length == 0 ? home : (Win.Exists(r) ? r : r + ", saved in " + home); }
+        internal void Read(string home, bool veil)
+        {
+            string f = Win.Join(home, "edited.dat"), old = Win.Join(home, "edited.log"), typed = Win.Join(home, "typed.dat"), m; if (State.HidingAt(home, out m) > 0 && Veil.Length == 0) Veil = NameOf(home); if (veil) return;
+            if (SqlHolds.IsFresh(home) || SqlFollow.Waits(home)) throw new DmException("What other computers have sent or hold in the DICOM folder " + NameOf(home) + " has not been read from the database. Open that folder first, and look at Send"); if (SqlFollow.Shares(home)) Others.Add(NameOf(home)); ReadWaits(home);
+            KeyMap done = new KeyMap(true, true); HashSet<Key> former = new HashSet<Key>(), former2 = new HashSet<Key>(); Key id = new Key(), id2 = new Key(), told = new Key(); long length = 0, length2 = 0, told2 = 0; bool had = false; string[] status = Directory.GetFiles(home, "status-*.dat"); bool text = File.Exists(old), here = File.Exists(f), values = File.Exists(typed); if (!text && !here && !values && status.Length == 0) return;
+            // 1: corrected copy, 2: the original was corrected, 4: held, 8: values were typed
+            Action<char, Key, long, long> on = delegate(char op, Key k, long n, long sum) { long v, s; if (!done.Get(k, out v, out s)) v = s = 0; long w = v, s0 = s; switch (op) { case 'I': had = true; return; case 'V': if (n == 1) { if (id.A != 0) former.Add(id); id = k; } else former.Add(k); return; case 'Y': told = k; told2 = n; return; case 'C': case 'M': case 'G': v = v & ~4L | 1; s = sum; break; case 'O': v &= ~1L; if ((v & 2) == 0) s = 0; break; case 'W': v |= 2; s = sum; break; case 'N': v |= 4; break; case 'Q': v &= ~4L; break; default: return; } if (v == w && s == s0) return; if (v == 0) done.Remove(k); else done.Set(k, v, s); };
+            try
+            {
+                if (text) { if (here) Look(f, delegate(char op, Key k, string a, string b, long at, long n, long x) { if (op == 'I') had = true; }, out length); if (!had) foreach (string l in File.ReadLines(old)) { if (l.Length < 34 || "CO".IndexOf(l[33]) < 0) continue; Key k; try { k = Key.Parse(l); } catch (Exception) { continue; } on(l[33], k, 0, 0); } }
+                if (here) Look(f, delegate(char op, Key k, string a, string b, long at, long n, long x) { on(op, k, n, x); }, out length);
+                foreach (string s in status) { Key k; long n; if (Journal.Peek(s, out k, out n) && !(k.Equals(id) ? length >= n : former.Contains(k))) throw new InvalidDataException("the list of corrections is missing or not complete"); }
+                if (values) Look(typed, delegate(char op, Key k, string a, string b, long at, long n, long x) { if (op == 'V') { if (n == 1) { if (id2.A != 0) former2.Add(id2); id2 = k; } else former2.Add(k); return; } if (op != 'N') return; long v, s; if (!done.Get(k, out v, out s)) v = s = 0; long w = a.IndexOf(':') >= 0 ? v | 8 : v & ~8L; if (w == v) return; if (w == 0) done.Remove(k); else done.Set(k, w, s); }, out length2);
+                if (told.A != 0 && !(told.Equals(id2) ? length2 >= told2 : former2.Contains(told))) throw new InvalidDataException("the list of typed values is missing or not complete");
+            }
+            catch (Exception e) { if (!(e is IOException || e is UnauthorizedAccessException || e is InvalidDataException || e is IndexOutOfRangeException || e is ArgumentException)) throw; throw new DmException("What is held or corrected in the DICOM folder " + NameOf(home) + " cannot be read. Open that folder first. " + e.Message); }
+            if (done.Count == 0) return; int nr = names.Count; names.Add(NameOf(home)); what.Add(0); long o, y, z; foreach (KeyValuePair<Key, long> x in done.All()) { done.Get(x.Key, out y, out z); bool held = (y & 4) != 0; long s; if (!ids.Get(x.Key, out o, out s) || (o & 1) == 1 && held) ids.Set(x.Key, (long)nr << 1 | (held ? 0 : 1L), z); else if ((o & 1) == 1 && s != z) ids.Set(x.Key, o, 0); }   // held in one folder is held. Two different corrected images: nobody knows which one
+        }
+        static void Look(string f, Journal.Line on, out long length) { if (!Journal.Look(f, on, out length)) throw new InvalidDataException(Path.GetFileName(f) + " is damaged"); }
+    }
+
+    // What waits for the user in a DICOM folder without being in the lists of corrections: different images with the same ID, and images that are not complete.
+    // It is saved beside the catalogue every time that is saved, so that a folder that is not open can be asked without reading the whole catalogue
+    static class Waits
+    {
+        internal const string Name = "waits.dat"; const int Version = 1; public const int Same = 1, Part = 2, None = 3;
+        // Which catalogue and which choices it was made from. When they are not the same any more, it is made again
+        static ulong[] Mark(string home) { List<ulong> l = new List<ulong>(); foreach (string n in new string[] { Catalog.Name, Choices.Name }) { Info i; bool yes = Fs.Stat(Win.Join(home, n), out i) == 0; l.Add(yes ? (ulong)i.Size : ulong.MaxValue); l.Add(yes ? (ulong)i.Written : 0); } return l.ToArray(); }
+        static Dictionary<Key, int> In(Catalog c)
+        {
+            Dictionary<Key, int> d = new Dictionary<Key, int>(); foreach (Rec r in c.Files) { if (r.Kind != Kind.Clash && r.Kind != Kind.Held || r.Sop.A == 0) continue; int w = r.Kind == Kind.Held ? Part : SameWhy.Waits(r) ? Same : r.Why == SameWhy.NoneWhy ? None : 0, o; if (w == 0) continue; if (!d.TryGetValue(r.Sop, out o) || w < o) d[r.Sop] = w; } return d;
+        }
+        // Nothing is lost when it cannot be saved: then the catalogue is read
+        internal static void Save(Catalog c) { Save(c.Home, In(c), Mark(c.Home)); }
+        static void Save(string home, Dictionary<Key, int> d, ulong[] mark)
+        {
+            string to = Win.Join(home, Name), t = to + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp"; try
+            {
+                Pen p = new Pen(); foreach (ulong m in mark) p.Long(m); p.Var((ulong)d.Count); foreach (KeyValuePair<Key, int> x in d) { p.Byte(x.Value); p.Key(x.Key); } p.Close();
+                using (FileStream f = new FileStream(t, FileMode.Create, FileAccess.Write, FileShare.None)) { f.Write(BitConverter.GetBytes(Version), 0, 4); f.Write(p.B, 0, p.N); f.Flush(true); } Win.Move(t, to, true);
+            }
+            catch (Exception) { Win.Delete(t); Win.Delete(to); }
+        }
+        static Dictionary<Key, int> Read(string home, out ulong[] mark)
+        {
+            mark = new ulong[4]; try
+            {
+                using (FileStream f = new FileStream(Win.Join(home, Name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    byte[] v = new byte[4], b = null; int n, p = 0; if (f.Read(v, 0, 4) < 4 || BitConverter.ToInt32(v, 0) != Version || !Pen.Next(f, ref b, out n)) return null; for (int i = 0; i < 4; i++) mark[i] = Pen.Get(b, ref p);
+                    int many = (int)Pen.GetVar(b, ref p); if (n != p + 17L * many) return null; Dictionary<Key, int> d = new Dictionary<Key, int>(many); for (int i = 0; i < many; i++) { int w = b[p++]; if (w < Same || w > None) return null; d[Pen.GetKey(b, ref p)] = w; } return d;
+                }
+            }
+            catch (Exception) { return null; }
+        }
+        // For a folder from an earlier version, or after a crash, the catalogue is read, once. That can take a while, so never on the thread of the window
+        internal static Dictionary<Key, int> Of(string home)
+        {
+            string p = Win.Join(home, Catalog.Name); ulong[] was, now = Mark(home); Dictionary<Key, int> d = Read(home, out was); bool cat = File.Exists(p); if (d != null && (!cat || was.SequenceEqual(now))) return d; if (!cat) return new Dictionary<Key, int>();
+            Catalog c = new Catalog(); c.Home = home; string no = ""; try { Reader r = new Reader(false); r.Read(p); if (r.Ended) { c.Root = r.Root; c.Files = r.Files; c.Metas = r.Metas; c.Count(); } else no = "The list of files is damaged or from an older version"; } catch (Exception e) { if (!(e is IOException || e is UnauthorizedAccessException || e is InvalidDataException)) throw; no = e.Message; }
+            if (no.Length > 0) throw new DmException("What waits for a choice in the DICOM folder " + FolderHolds.NameOf(home) + " cannot be read. Open that folder and scan it first. " + no); d = In(c); Save(home, d, now); return d;
+        }
+    }
+
+    // The same for the DICOM folder that is open in the window, while something is sent from another place. A new choice or a new scan is seen within a second
+    sealed class OpenWaits
+    {
+        readonly string home; readonly object gate = new object(); FolderHolds h = new FolderHolds(); long size = -2, time; int at; bool begun; string bad = "";
+        public OpenWaits(string home) { this.home = home ?? ""; }
+        FolderHolds Now()
+        {
+            if (home.Length == 0) return h; lock (gate)
+            {
+                int t = Environment.TickCount; if (begun && unchecked(t - at) < 1000) return h; begun = true; at = t; Info i; bool yes = Fs.Stat(Win.Join(home, Waits.Name), out i) == 0; if (yes && i.Size == size && i.Written == time && bad.Length == 0) return h;
+                try { FolderHolds n = new FolderHolds(); n.ReadWaits(home); h = n; bad = ""; size = yes ? i.Size : -1; time = yes ? i.Written : 0; } catch (DmException e) { bad = e.Message; } return h;
+            }
+        }
+        public bool Any { get { return Now().Count > 0 || bad.Length > 0; } }
+        public string Why(Key k) { FolderHolds n = Now(); return bad.Length > 0 ? bad : n.Why(k); }
+    }
+
+    // The same as FolderHolds, but each folder is kept apart: a batch of a backup is itself such a folder, and its own corrections do not stop it
+    sealed class HoldBook
+    {
+        readonly Dictionary<string, KeyValuePair<string, FolderHolds>> all = new Dictionary<string, KeyValuePair<string, FolderHolds>>(StringComparer.OrdinalIgnoreCase); List<FolderHolds> now = new List<FolderHolds>(); public readonly List<string> Others = new List<string>();
+        // skip: the folder that is sent, and the one that is open. mates: the batches of the same backup, which wait for their own reasons. Only what has changed is read again
+        public void Read(string homes, ICollection<string> skip, ICollection<string> mates, Func<bool> stop)
+        {
+            List<FolderHolds> l = new List<FolderHolds>(); Others.Clear(); if (homes.Length > 0 && Directory.Exists(homes)) foreach (string d in Directory.GetDirectories(homes))
+                {
+                    if (stop()) return; if (skip.Contains(d) || mates.Contains(d) && (SqlHolds.IsFresh(d) || SqlFollow.Waits(d))) continue; string p = FolderHolds.PrintOf(d); KeyValuePair<string, FolderHolds> x; if (!all.TryGetValue(d, out x) || x.Key != p) { FolderHolds h = new FolderHolds(); h.Read(d, false); all[d] = x = new KeyValuePair<string, FolderHolds>(p, h); } if (x.Value.Count > 0) l.Add(x.Value); if (!mates.Contains(d)) Others.AddRange(x.Value.Others);
+                } now = l;
+        }
+        // "" or why it must not be sent. sum: Hash64 of the file, only asked for when it matters. mine: it is corrected in the folder that is sent
+        public string Why(Key k, bool mine, Func<ulong> sum)
+        {
+            string s = ""; foreach (FolderHolds h in now) { string w = h.Why(k); if (w.Length == 0) continue; if (!h.Corrected(k)) return w; if (mine || s.Length > 0) continue; ulong a = h.Sum(k); if (a == 0 || a != sum()) s = w; } return s;
+        }
     }
 }
 namespace Dm
@@ -9598,18 +9931,19 @@ namespace Dm
         static bool Has(string name, string pattern) { return System.Text.RegularExpressions.Regex.IsMatch(name, "^(" + pattern + ")$", System.Text.RegularExpressions.RegexOptions.IgnoreCase); }
         bool Safe(string f) { foreach (string p in safe) if (Dm.Files.In(f, p)) return true; return false; }
         // Never a file that has the mark of DICOM, whatever its name is. When it cannot be read it stays, except when it is one of our own that is open now
-        static bool Dicom(string f) { try { using (FileStream s = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { byte[] b = new byte[132]; int n = 0, k; while (n < 132 && (k = s.Read(b, n, 132 - n)) > 0) n += k; return n == 132 && b[128] == 'D' && b[129] == 'I' && b[130] == 'C' && b[131] == 'M'; } } catch (IOException) { return !Has(Path.GetFileName(f), @"open\.lock|\d{4}-\d\d(-\d+)?\.log|id\.txt|(status|edited|typed|repaired|report|clone|list|sql-).*\.dat|sql\.key|sql-home\.txt"); } catch (UnauthorizedAccessException) { return true; } }
+        static bool Dicom(string f) { try { using (FileStream s = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { byte[] b = new byte[132]; int n = 0, k; while (n < 132 && (k = s.Read(b, n, 132 - n)) > 0) n += k; return n == 132 && b[128] == 'D' && b[129] == 'I' && b[130] == 'C' && b[131] == 'M'; } } catch (IOException) { return !Has(Path.GetFileName(f), @"open\.lock|\d{4}-\d\d(-\d+)?\.log|id\.txt|(waits|status|edited|typed|repaired|report|clone|list|images|patients|off|sql-).*\.dat|sql\.key|sql-home\.txt"); } catch (UnauthorizedAccessException) { return true; } }
         public void File(string f) { if (!System.IO.File.Exists(f) || Files.Contains(f)) return; if (Safe(f) || Dicom(f)) { Kept.Add(f); return; } Files.Add(f); Size += new FileInfo(f).Length; }
         // names: what the program saves there. Subfolders are not looked into
         public void In(string dir, string names) { if (!Directory.Exists(dir)) return; if (Win.IsLink(dir)) { Kept.Add(dir); return; } foreach (string f in Directory.GetFiles(dir)) if (Has(Path.GetFileName(f), names)) File(f); else Kept.Add(f); if (!Folders.Contains(dir)) Folders.Add(dir); }
         // Everything in the settings folder
         public void Data(string dir)
         {
-            if (!Directory.Exists(dir)) return; string d = Path.Combine(dir, "data"); if (Directory.Exists(d) && !Win.IsLink(d)) { foreach (string h in Directory.GetDirectories(d)) if (Has(Path.GetFileName(h), "[0-9A-F]{12}")) In(h, @"(catalog|status|edited|typed|repaired|report|runs|sql-|same-id|anonymise|split names)[^\\]*\.(bin|dat|txt|part|log|old|tmp|bak|damaged)|.*\.(damaged|tmp|old|part|bak)"); else Kept.Add(h); Folders.Add(d); }
-            In(Path.Combine(dir, "clone"), @"(clone|list|plan|cloned|batch-\d+)\.(dat|txt)(\.(tmp|old|part|bak|damaged))?");
+            if (!Directory.Exists(dir)) return; string d = Path.Combine(dir, "data"); if (Directory.Exists(d) && !Win.IsLink(d)) { foreach (string h in Directory.GetDirectories(d)) if (Has(Path.GetFileName(h), "[0-9A-F]{12}")) In(h, @"(catalog|waits|status|edited|typed|repaired|report|runs|sql-|same-id|anonymise|split names)[^\\]*\.(bin|dat|txt|part|log|old|tmp|bak|damaged)|.*\.(damaged|tmp|old|part|bak)"); else Kept.Add(h); Folders.Add(d); }
+            In(Path.Combine(dir, "clone"), @"(clone|list|plan|cloned|batch-\d+)\.(dat|txt)(\.(tmp|old|part|bak|damaged))?"); foreach (string s in Directory.GetDirectories(dir, "relay*")) if (Has(Path.GetFileName(s), @"relay( \d{4}-\d\d-\d\d \d{6})?")) In(s, @"(list|status|images|patients|off|plan|run)\.(dat|txt)(\.(tmp|old|part|bak|damaged))?");
+            string au = Path.Combine(dir, "auto"); if (Directory.Exists(au) && !Win.IsLink(au)) { foreach (string h in Directory.GetDirectories(au)) if (Has(Path.GetFileName(h), "[0-9a-f]{8}")) { In(h, @"(latest|clock)\.txt(\.(tmp|bak))?|seen-[0-9a-f]{16}\.dat"); Kept.Remove(Path.Combine(h, "now")); In(Path.Combine(h, "now"), @"(status|edited|typed|report|runs)[^\\]*\.(bin|dat|txt|part|log|old|tmp|bak|damaged)"); } else Kept.Add(h); Folders.Add(au); }
             In(Path.Combine(dir, "pictures"), @"pictures-[^\\]*\.dat(\.(tmp|old|part|bak|damaged))?"); string tm = Path.Combine(dir, "team"); if (Directory.Exists(tm) && !Win.IsLink(tm)) { foreach (string h in Directory.GetDirectories(tm)) { if (Has(Path.GetFileName(h), "[0-9A-F]{16}")) { In(h, @"(id|yes|paths)\.txt(\.(tmp|bak))?"); foreach (string s in Directory.GetDirectories(h)) Kept.Add(s); } else Kept.Add(h); } foreach (string f in Directory.GetFiles(tm)) Kept.Add(f); Folders.Add(tm); }
             In(Path.Combine(dir, "database"), @"DICOM-Migrator\.db(-wal|-shm|-journal)?"); In(Path.Combine(dir, "engine"), @"dm-[0-9A-F]+-\d+\.dll"); In(Path.Combine(dir, "log"), @"\d{4}-\d\d(-\d+)?\.log"); In(Path.Combine(dir, "history"), @"\d{4}-\d\d-\d\d \d{6} .*\.json(\.tmp|\.bak)?"); In(Path.Combine(dir, "lists"), @"list [0-9a-f]+\.csv"); In(Path.Combine(dir, "update"), @"DICOM-Migrator .*\.ps1(\.new)?");
-            foreach (string f in Directory.GetFiles(dir)) if (Has(Path.GetFileName(f), @"settings\.json(\.bak|\.tmp|\.damaged)?|shared\.txt(\.tmp|\.bak)?|sql\.key|open\.lock|show|install\.json(\.bak|\.tmp)?|(id|yes|paths)\.txt|DICOM-Migrator(\.previous)?\.ps1")) File(f); else if (!Files.Contains(f)) Kept.Add(f);
+            foreach (string f in Directory.GetFiles(dir)) if (Has(Path.GetFileName(f), @"settings\.json(\.bak|\.tmp|\.damaged)?|shared\.txt(\.tmp|\.bak)?|sql\.key|(running|ended)\.json(\.bak|\.tmp)?|crashes\.txt|open\.lock|show|install\.json(\.bak|\.tmp)?|(id|yes|paths)\.txt|DICOM-Migrator(\.previous)?\.ps1")) File(f); else if (!Files.Contains(f)) Kept.Add(f);
             foreach (string s in Directory.GetDirectories(dir)) if (!Folders.Contains(s)) Kept.Add(s); Folders.Add(dir);
         }
         // One line for each folder: which files, how many and how much
@@ -9688,7 +10022,7 @@ namespace Dm
         public readonly Dictionary<string, List<SharedItem>> Items = new Dictionary<string, List<SharedItem>>(StringComparer.Ordinal); readonly bool strict; readonly SharedKey[] keys;
         static readonly string[] own = { "app", "format", "version", "saved", "parts", "used", "servers", "links", "aes", "off", "aelist", "changes" };
         static readonly Dictionary<string, int[]> range = new Dictionary<string, int[]> { { "files", new int[] { 0, 128 } }, { "conn", new int[] { 0, 64 } }, { "timeout", new int[] { 5, 600 } }, { "retries", new int[] { 0, 20 } }, { "logkeep", new int[] { 0, 12 } }, { "share", new int[] { 0, 3 } }, { "like", new int[] { 0, 2 } }, { "sortdate", new int[] { 0, 1 } }, { "sortsame", new int[] { 0, 2 } }, { "sqlkind", new int[] { 1, 2 } }, { "sqlauth", new int[] { 0, 1 } } };
-        static readonly Dictionary<string, string> names = new Dictionary<string, string> { { "mode", "Access" }, { "dicom", "DICOM folder" }, { "work", "Root folder" }, { "copies", "Folder for Copies" }, { "originals", "Folder for Originals" }, { "sorted", "Folder for Sorted" }, { "unpacked", "Folder for Unpacked" }, { "repaired", "Folder for Repaired" }, { "moved", "Folder for Moved" }, { "pictures", "Folder for Pictures" }, { "export", "Folder for Export" }, { "logdir", "Folder for the log" }, { "pics", "Convert to images" }, { "levels", "Folder levels" }, { "files", "Files at the same time" }, { "conn", "Connections" }, { "low", "Low priority" }, { "timeout", "Seconds to wait for the PACS" }, { "retries", "New tries" }, { "hours", "Send only at certain hours" }, { "hourFrom", "Send from" }, { "hourTo", "Send to" }, { "hourWeek", "Send all weekend" }, { "full", "Read all files again when scanning" }, { "logkeep", "Months the log is kept" }, { "sqlkind", "Kind of database" }, { "sqltags", "Save all tags in the database" }, { "sqlsrv", "Database server" }, { "sqldb", "Name of the database" }, { "sqlauth", "Sign in to the database" }, { "sqluser", "Account in the database" }, { "sqlenc", "Encrypt the connection to the database" }, { "sqltrust", "Trust the certificate of the database server" }, { "upd", "Where updates come from" }, { "updauto", "Look for updates at start" }, { "one", "All files in one group" }, { "clinicTag", "Correct clinic names in the files" }, { "oneName", "Name of the only group" }, { "like", "How alike names must be" }, { "likeRings", "Letters may lack rings and dots" }, { "likeShort", "Names may be shortened" }, { "likeTypos", "Names may have typing errors" }, { "sortname", "File name when sorting" }, { "sorts", "Own ways to sort" }, { "sortdate", "Files without a study date" }, { "sortsame", "Files that are exactly the same" } };
+        static readonly Dictionary<string, string> names = new Dictionary<string, string> { { "mode", "Access" }, { "dicom", "DICOM folder" }, { "work", "Root folder" }, { "copies", "Folder for Copies" }, { "originals", "Folder for Originals" }, { "sorted", "Folder for Sorted" }, { "unpacked", "Folder for Unpacked" }, { "repaired", "Folder for Repaired" }, { "moved", "Folder for Moved" }, { "pictures", "Folder for Pictures" }, { "export", "Folder for Export" }, { "logdir", "Folder for the log" }, { "pics", "DICOM to image/video" }, { "levels", "Folder levels" }, { "files", "Files at the same time" }, { "conn", "Connections" }, { "low", "Low priority" }, { "timeout", "Seconds to wait for the PACS" }, { "retries", "New tries" }, { "hours", "Send only at certain hours" }, { "hourFrom", "Send from" }, { "hourTo", "Send to" }, { "hourWeek", "Send all weekend" }, { "full", "Read all files again when scanning" }, { "logkeep", "Months the log is kept" }, { "sqlkind", "Kind of database" }, { "sqltags", "Save all tags in the database" }, { "sqlsrv", "Database server" }, { "sqldb", "Name of the database" }, { "sqlauth", "Sign in to the database" }, { "sqluser", "Account in the database" }, { "sqlenc", "Encrypt the connection to the database" }, { "sqltrust", "Trust the certificate of the database server" }, { "upd", "Where updates come from" }, { "updauto", "Look for updates at start" }, { "one", "All files in one group" }, { "clinicTag", "Correct clinic names in the files" }, { "oneName", "Name of the only group" }, { "like", "How alike names must be" }, { "likeRings", "Letters may lack rings and dots" }, { "likeShort", "Names may be shortened" }, { "likeTypos", "Names may have typing errors" }, { "sortname", "File name when sorting" }, { "sorts", "Own ways to sort" }, { "sortdate", "Files without a study date" }, { "sortsame", "Files that are exactly the same" } };
         static readonly System.Text.RegularExpressions.Regex path = new System.Text.RegularExpressions.Regex(@"^([A-Za-z]:\\|\\\\(?![.?]\\)[^\\?*<>|""/:]+\\[^\\?*<>|""/:]+)[^?*<>|""/:]*$"), host = new System.Text.RegularExpressions.Regex(@"^[\p{L}\p{Nd}._:%\[\]-]{1,253}$"), secret = new System.Text.RegularExpressions.Regex("pass(word|wd|phrase|kod)|pwd|secret|token|api.?key|credential|l.senord", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
         SharedDoc(SharedKey[] keys, bool strict) { this.keys = keys; this.strict = strict; }
@@ -9743,7 +10077,7 @@ namespace Dm
                     else if (k.Key == "upd") { string e = s.Length > 0 ? UpdateJob.Wrong(s) : ""; if (e.Length > 0) throw No(name + ": " + e.TrimEnd('.')); }
                     else if (k.Part == "access" && k.Key != "pics" && k.Key != "rpend") { if (s.Length > 0 && (!path.IsMatch(s) || s.Split('\\').Any(delegate(string x) { return x == ".." || x == "."; }))) throw No(name + " has to be a whole path, for example D:\\Files"); if (s.Length == 0 && (k.Key == "dicom" || k.Key == "work")) return; if (s.Length > 3) v = show = s.TrimEnd('\\'); }
                 }
-                if (k.Key == "mode") show = s == "read" ? "Read-only" : (s == "hybrid" ? "Hybrid" : (s == "open" ? "Full access" : ""));
+                if (k.Key == "mode") show = s == "read" ? "Read-only" : (s == "hybrid" ? "Edit copies only" : (s == "open" ? "Full access" : ""));
             }
             Data[k.Key] = v; Add(k.Part, k.Key, k.Key, name, show, ask);
         }
@@ -9807,10 +10141,10 @@ namespace Dm
             if (s != null) foreach (object x in Many(Get(s, "aes"), "", int.MaxValue)) { string t = (string)x; int i = t.LastIndexOf('\t'); ae[t.Substring(0, i)] = t.Substring(i + 1); } else foreach (object x in Many(Get(!strict || Data.ContainsKey("aes") && !Data.ContainsKey("servers") ? Data : mine.Data, "aes"), "", int.MaxValue)) ae[Get(x, "c") as string ?? ""] = Get(x, "a") as string ?? "";
             return delegate(string n) { string c, a; if (!link.TryGetValue(n, out c) || c.Length == 0) c = n; return ae.TryGetValue(c, out a) ? a : ""; };
         }
-        // The file never gives more access than there is. On a new computer at most Hybrid
+        // The file never gives more access than there is. On a new computer at most Edit copies only
         public void LimitMode(string mine)
         {
-            object v; if (!Data.TryGetValue("mode", out v)) return; string[] l = { "read", "hybrid", "open" }; int most = mine.Length == 0 ? 1 : Array.IndexOf(l, mine), n = Array.IndexOf(l, (string)v); if (n <= most) return; Data["mode"] = l[most]; string[] w = { "Read-only", "Hybrid", "Full access" }; foreach (SharedItem i in Items["access"]) if (i.Key == "mode") i.Value = w[most]; string t = "The file asks for " + w[n] + ". A file cannot give more access, so it stays " + w[most]; if (!Notes.Contains(t)) Notes.Add(t);
+            object v; if (!Data.TryGetValue("mode", out v)) return; string[] l = { "read", "hybrid", "open" }; int most = mine.Length == 0 ? 1 : Array.IndexOf(l, mine), n = Array.IndexOf(l, (string)v); if (n <= most) return; Data["mode"] = l[most]; string[] w = { "Read-only", "Edit copies only", "Full access" }; foreach (SharedItem i in Items["access"]) if (i.Key == "mode") i.Value = w[most]; string t = "The file asks for " + w[n] + ". A file cannot give more access, so it stays " + w[most]; if (!Notes.Contains(t)) Notes.Add(t);
         }
         // Lists that the file does not have stay as they are here
         public void Complete(SharedDoc mine) { if (Items.ContainsKey("clinics")) foreach (string k in new string[] { "links", "off" }) if (!Data.ContainsKey(k) && mine.Data.ContainsKey(k)) Data[k] = mine.Data[k]; }
@@ -10033,6 +10367,8 @@ namespace Dm
         public static bool GoodName(string name) { try { new SortPlan(new string[0], name); return true; } catch (DmException) { return false; } }
         // The only place where the clinic of a file is found. says: what the file says, used when the name is not linked to a clinic
         internal string ClinicOf(Tagged t, string says) { Meta m = t.C ?? t.M; string c; return Clinic != null && Clinic.TryGetValue(m != null ? m.Place : says, out c) && c != null ? c : says; }
+        // The same choices with other clinics
+        internal SortPlan With(Dictionary<string, string> clinic) { SortPlan p = (SortPlan)MemberwiseClone(); p.Clinic = clinic; return p; }
         // As people read it, in the middle of a sentence
         public static string Show(string l) { if (l.StartsWith("=", StringComparison.Ordinal)) return "\"" + Plain(l.Substring(1)) + "\""; uint t = Tags.Parse(l); string n = t == 0 ? l : PicText.Name(t); return n.Length > 1 && char.IsUpper(n[0]) && !char.IsUpper(n[1]) ? char.ToLowerInvariant(n[0]) + n.Substring(1) : n; }
         internal string[] None { get { return dirs.Select(delegate(Piece p) { return p.None; }).Distinct().ToArray(); } } internal bool Own { get { return !keep; } } internal bool DirFile { get { return dirs.Any(delegate(Piece p) { return p.FromFile; }); } } internal bool NameFile { get { return sop || name.Any(delegate(Piece p) { return p.FromFile; }); } }
@@ -11070,7 +11406,7 @@ namespace Dm
                 {
                     string[] v = l[i].Split('\t'); switch (v[0])
                     {
-                        case "hiding": h.Hiding = int.Parse(v[1], CultureInfo.InvariantCulture); h.Mark = v[2]; if (h.Hiding < 0 || h.Hiding > 2) throw new InvalidDataException(); break;
+                        case "hiding": h.Hiding = int.Parse(v[1], CultureInfo.InvariantCulture); h.Mark = v[2]; if (h.Hiding < 0 || h.Hiding > 2) throw new InvalidDataException(); if (h.Hiding == 2 && !Anon.Now(h.Mark)) { h.Hiding = 1; h.Mark = ""; } break;
                         case "folder": h.Folder = From(v[1], root); break; case "bad": h.Bad = true; break;
                         case "id": p = new SameId(); p.K = Key.Parse(v[1]); p.How = v[2]; p.Main = int.Parse(v[3], CultureInfo.InvariantCulture); h.Same.Add(p); break;
                         case "file": { PickFile x = new PickFile(); x.Size = long.Parse(v[1], CultureInfo.InvariantCulture); x.Time = long.Parse(v[2], CultureInfo.InvariantCulture); x.Sum = ulong.Parse(v[3], NumberStyles.HexNumber, CultureInfo.InvariantCulture); x.Path = From(v[4], root); x.Uid = v[5]; x.Copy = v[6].Length > 0 ? From(v[6], root) : ""; p.Files.Add(x); break; }
@@ -11202,8 +11538,8 @@ namespace Dm
 
     public sealed class SqlLite : SqlStore
     {
-        // A database that is closed by one thread while another one is in it would destroy the memory of the program. So every question holds the gate from Start to End, and closing waits for it
-        readonly object gate = new object(); readonly SqlAt at; IntPtr db; readonly Dictionary<string, IntPtr> made = new Dictionary<string, IntPtr>(StringComparer.Ordinal); public static int Busy = 30000;
+        // A database that is closed by one thread while another one is in it would destroy the memory of the program. So every question holds the gate from Start to End, and closing waits for it. The one who closes it while he gets rows (deep) closes it after the last one
+        readonly object gate = new object(); int deep; bool leave; readonly SqlAt at; IntPtr db; readonly Dictionary<string, IntPtr> made = new Dictionary<string, IntPtr>(StringComparer.Ordinal); public static int Busy = 30000;
         public override int Batch { get { return 50000; } }   // nobody else waits for this file, and each batch writes the pages of the index it touches once
         public SqlLite(SqlAt at) { this.at = at; }
         // "" when this computer has it. Otherwise why not
@@ -11222,22 +11558,26 @@ namespace Dm
         void Fail(int e) { string m = db == IntPtr.Zero ? "" : Marshal.PtrToStringUni(Lite.sqlite3_errmsg16(db)); throw LiteError.New(e, m); }
         IntPtr Ready(string sql) { IntPtr s; if (db == IntPtr.Zero) throw new DmException("The database is closed"); if (made.TryGetValue(sql, out s)) return s; int e = Lite.sqlite3_prepare16_v2(db, sql, -1, out s, IntPtr.Zero); if (e != 0) Fail(e); made[sql] = s; return s; }
         // Statements are used again. ? = the values in their order
-        IntPtr Start(string sql, object[] p) { Monitor.Enter(gate); try { IntPtr s = Ready(sql); for (int i = 0; i < p.Length; i++) Lite.Bind(s, i + 1, p[i]); return s; } catch (Exception) { Monitor.Exit(gate); throw; } }
+        IntPtr Start(string sql, object[] p) { Monitor.Enter(gate); try { IntPtr s = Ready(sql); for (int i = 0; i < p.Length; i++) Lite.Bind(s, i + 1, p[i]); deep++; return s; } catch (Exception) { Monitor.Exit(gate); throw; } }
         bool Step(IntPtr s) { int e = Lite.sqlite3_step(s); if (e == 100) return true; if (e == 101) return false; string m = Marshal.PtrToStringUni(Lite.sqlite3_errmsg16(db)); Lite.sqlite3_reset(s); throw LiteError.New(e, m); }
         void Free(IntPtr s) { Lite.sqlite3_reset(s); Lite.sqlite3_clear_bindings(s); }
-        void End(IntPtr s) { try { Free(s); } finally { Monitor.Exit(gate); } }
+        void End(IntPtr s) { try { Free(s); } finally { Out(); Monitor.Exit(gate); } }
+        void Out() { if (--deep == 0 && leave) Close(); }
         int Do(string sql, params object[] p) { IntPtr s = Start(sql, p); try { while (Step(s)) { } return Lite.sqlite3_changes(db); } finally { End(s); } }
         object One(string sql, params object[] p) { IntPtr s = Start(sql, p); try { return Step(s) ? Lite.Get(s, 0, null) : null; } finally { End(s); } }
         long Num(string sql, params object[] p) { object o = One(sql, p); return o == null ? 0 : Convert.ToInt64(o, CultureInfo.InvariantCulture); }
         // For the tests and for questions about the whole database
         public List<object[]> Ask(string sql, params object[] p) { List<object[]> l = new List<object[]>(); IntPtr s = Start(sql, p); try { int n = Lite.sqlite3_column_count(s); while (Step(s)) { object[] v = new object[n]; for (int i = 0; i < n; i++) v[i] = Lite.Get(s, i, null); l.Add(v); } } finally { End(s); } return l; }
-        void Whole(Action a) { lock (gate) { Do("BEGIN IMMEDIATE"); try { a(); Do("COMMIT"); } catch (Exception) { try { Do("ROLLBACK"); } catch (Exception) { } throw; } } }
+        void Whole(Action a) { lock (gate) { deep++; try { Do("BEGIN IMMEDIATE"); try { a(); Do("COMMIT"); } catch (Exception) { try { Do("ROLLBACK"); } catch (Exception) { } throw; } } finally { Out(); } } }
 
         public void Reach()
         {
             string w = Missing(); if (w.Length > 0) throw new DmException(w); w = Place(at.File); if (w.Length > 0) throw new DmException(w.TrimEnd('.')); Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(at.File)));
-            int e = Lite.sqlite3_open_v2(Encoding.UTF8.GetBytes(Path.GetFullPath(at.File) + "\0"), out db, 2 | 4 | 0x10000, IntPtr.Zero); if (e != 0) { IntPtr d = db; db = IntPtr.Zero; if (d != IntPtr.Zero) Lite.sqlite3_close_v2(d); throw LiteError.New(e, ""); }   // read, write, make, with a lock of its own
-            Lite.sqlite3_extended_result_codes(db, 1); Lite.sqlite3_busy_timeout(db, Busy); One("PRAGMA page_size = 8192"); One("PRAGMA journal_mode = WAL"); One("PRAGMA synchronous = NORMAL"); One("PRAGMA cache_size = -65536"); One("PRAGMA temp_store = 2"); One("PRAGMA journal_size_limit = 67108864"); One("PRAGMA wal_autocheckpoint = 8000");
+            lock (gate)
+            {
+                int e = Lite.sqlite3_open_v2(Encoding.UTF8.GetBytes(Path.GetFullPath(at.File) + "\0"), out db, 2 | 4 | 0x10000, IntPtr.Zero); if (e != 0) { IntPtr d = db; db = IntPtr.Zero; if (d != IntPtr.Zero) Lite.sqlite3_close_v2(d); throw LiteError.New(e, ""); }   // read, write, make, with a lock of its own
+                Lite.sqlite3_extended_result_codes(db, 1); Lite.sqlite3_busy_timeout(db, Busy); One("PRAGMA page_size = 8192"); One("PRAGMA journal_mode = WAL"); One("PRAGMA synchronous = NORMAL"); One("PRAGMA cache_size = -65536"); One("PRAGMA temp_store = 2"); One("PRAGMA journal_size_limit = 67108864"); One("PRAGMA wal_autocheckpoint = 8000");
+            }
         }
         public override void Open() { if (db == IntPtr.Zero) Reach(); if (!Known()) Whole(delegate() { if (Num("SELECT COUNT(*) FROM sqlite_master WHERE name = 'Info'") > 0) return; if (Num("SELECT COUNT(*) FROM sqlite_master") > 0) throw new DmException("The file is a database that belongs to something else. Choose another file"); foreach (string s in Schema()) Do(s); }); Known(); }
         bool Known() { if (Num("SELECT COUNT(*) FROM sqlite_master WHERE name = 'Info'") == 0) return false; object v = One("SELECT Version FROM Info"); if (v == null) throw new DmException("The file is a database that belongs to something else. Choose another file"); if (Convert.ToInt32(v, CultureInfo.InvariantCulture) > SqlText.Version) throw new DmException("The database was made by a newer version of DICOM Migrator. Update this one first"); return true; }
@@ -11282,7 +11622,7 @@ namespace Dm
         public override long Now() { return Num("SELECT Change FROM Info"); }
         static string Where(SqlTab t) { return " WHERE ArchiveNo = ?" + (t.Pacs ? " AND PacsNo = ?" : ""); }
         static object[] Args(SqlTab t, int archive, int pacs, params object[] more) { List<object> l = new List<object>(); l.Add(archive); if (t.Pacs) l.Add(pacs); l.AddRange(more); return l.ToArray(); }
-        public override void Keys(SqlTab t, int archive, int pacs, Action<Key, long> on) { IntPtr s = Start("SELECT K, H FROM " + t.Name + Where(t), Args(t, archive, pacs)); byte[] b = new byte[16]; try { while (Step(s)) { Marshal.Copy(Lite.sqlite3_column_blob(s, 0), b, 0, 16); on(SqlTab.KeyOf(b), Lite.sqlite3_column_int64(s, 1)); } } finally { End(s); } }
+        public override void Keys(SqlTab t, int archive, int pacs, Action<Key, long> on) { IntPtr s = Start("SELECT K, H FROM " + t.Name + Where(t), Args(t, archive, pacs)); byte[] b = new byte[16]; try { while (Step(s)) { IntPtr k = Lite.sqlite3_column_blob(s, 0); if (Lite.sqlite3_column_bytes(s, 0) == 16) Marshal.Copy(k, b, 0, 16); else Array.Clear(b, 0, 16); on(SqlTab.KeyOf(b), Lite.sqlite3_column_int64(s, 1)); } } finally { End(s); } }
         static string List(SqlTab t) { return "[" + string.Join("], [", t.Cols) + "]"; }
         static SqlRow Row(SqlTab t, IntPtr s) { int n = t.Cols.Length; SqlRow r = new SqlRow(); r.K = SqlTab.KeyOf((byte[])Lite.Get(s, 0, typeof(byte[]))); r.V = new object[n]; for (int i = 0; i < n; i++) r.V[i] = Lite.Get(s, i + 1, t.Net(i)); r.H = Lite.sqlite3_column_int64(s, n + 1); return r; }
         public override void Read(SqlTab t, int archive, int pacs, long after, int notBy, Action<SqlRow> on) { IntPtr s = Start("SELECT K, " + List(t) + ", H FROM " + t.Name + Where(t) + " AND Rv > ? AND ByNo <> ?", Args(t, archive, pacs, after, notBy)); try { while (Step(s)) on(Row(t, s)); } finally { End(s); } }
@@ -11313,7 +11653,8 @@ namespace Dm
         public override void Stamp(int archive, int me, long scanned, bool full, long files, long images, long bytes) { if (Do("UPDATE Archives SET Scanned = ?, FullCheck = ?, Files = ?, Images = ?, Bytes = ?, Beat = ? WHERE ArchiveNo = ? AND HolderNo = ?", scanned, full, files, images, bytes, Now2(0), archive, me) == 0) throw new SqlLost(); }
         public override List<SqlHit> Find(string[] words, int archive, int most) { List<object> v = new List<object>(); string q = SqlFind.Sql(words, archive, most, true, v); List<SqlHit> l = Ask(Marks(q), v.ToArray()).Select(delegate(object[] r) { return SqlFind.Hit(r); }).ToList(); return l; }
         static string Marks(string q) { return System.Text.RegularExpressions.Regex.Replace(q, "@w([0-9]+)", delegate(System.Text.RegularExpressions.Match m) { return "?" + (int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) + 1); }); }
-        public override void Dispose() { lock (gate) { if (db == IntPtr.Zero) return; foreach (IntPtr s in made.Values) Lite.sqlite3_finalize(s); made.Clear(); Lite.sqlite3_close_v2(db); db = IntPtr.Zero; } }
+        public override void Dispose() { lock (gate) { if (deep > 0) leave = true; else Close(); } }
+        void Close() { leave = false; if (db == IntPtr.Zero) return; foreach (IntPtr s in made.Values) Lite.sqlite3_finalize(s); made.Clear(); Lite.sqlite3_close_v2(db); db = IntPtr.Zero; }
     }
 }
 namespace Dm
@@ -11492,12 +11833,15 @@ namespace Dm
         {
             HashSet<string> k = new HashSet<string>(kinds); List<Rule> l = new List<Rule>(); if (k.Contains("name")) l.Add(One(0x00100010, "code", secret, Front)); if (k.Contains("id")) l.Add(One(0x00100020, "code", secret, Front)); if (k.Contains("birth")) l.Add(One(0x00100030, "year", "", ""));
             if (k.Contains("acc")) { l.Add(One(0x00080050, "code", secret, Front)); l.Add(One(0x00200010, "empty", "", "")); } if (k.Contains("vet")) l.Add(One(0x00080090, "empty", "", ""));
-            l.Add(One(0, "strip", "", string.Join(",", All.Where(delegate(string x) { return k.Contains(x); })))); l.Add(One(0x00120063, "set", "", Method + "\\" + Make(secret, "2|" + l[l.Count - 1].Value))); return l;
+            l.Add(One(0, "strip", "", string.Join(",", All.Where(delegate(string x) { return k.Contains(x); })))); l.Add(One(0x00120063, "set", "", Ours + Make(secret, "3|" + l[l.Count - 1].Value))); return l;
         }
         // The choices that these rules were made from. Empty = the images are not anonymised
         public static string[] Kinds(IEnumerable<Rule> l) { foreach (Rule r in l) if (r.How == "strip") return r.Value.Split(','); return new string[0]; }
-        // What the copies have in 0012,0063: the method and a mark that only this secret and these choices give. The number in it is changed when more is cleaned than before, so old copies are made again. "" = not anonymised
-        public static string Mark(IEnumerable<Rule> l) { if (Kinds(l).Length == 0) return ""; foreach (Rule r in l) if (r.Tag == 0x00120063 && r.Set == "anon") return r.Value.IndexOf('\\') > 0 ? r.Value : ""; return ""; }
+        // What the copies have in 0012,0063: the method and a mark that only this secret and these choices give. The numbers in it (here and in Rules) are changed when more is cleaned than before, so old copies are made again. "" = not anonymised, or with the rules of an older version
+        public static string Mark(IEnumerable<Rule> l) { if (Kinds(l).Length == 0) return ""; foreach (Rule r in l) if (r.Tag == 0x00120063 && r.Set == "anon") return Now(r.Value) ? r.Value : ""; return ""; }
+        const string Ours = Method + "\\3-"; public static bool Now(string mark) { return mark != null && mark.StartsWith(Ours, StringComparison.Ordinal); }
+        // A mark of an older version: a name can be left in the copy, so it is not sent, also when nothing says any more that Anonymise was on
+        public static bool Stale(string mark) { return mark != null && mark.StartsWith(Method + "\\", StringComparison.Ordinal) && !Now(mark); }
         [ThreadStatic] static System.Security.Cryptography.HMACSHA256 mac; [ThreadStatic] static string macOf;
         static byte[] Sum(string secret, string s) { if (macOf != secret) { byte[] k = new byte[secret.Length / 2]; for (int i = 0; i < k.Length; i++) k[i] = Convert.ToByte(secret.Substring(i * 2, 2), 16); mac = new System.Security.Cryptography.HMACSHA256(k); macOf = secret; } return mac.ComputeHash(Encoding.UTF8.GetBytes(s)); }
         // 50 bits, and one sign that shows that the code was made here. 16 signs in all, the most that fits in an accession number
@@ -11674,7 +12018,7 @@ namespace Dm
     public sealed class UncopyJob : FileJob
     {
         // An image that waits for another reason, for example another choice for its ID, still waits
-        static bool Mine(string why) { why = EditJob.Plain(why); return why == EditJob.NeedText || why == Sender.NoCopy || why == Loaded.SpoiledWhy; }
+        static bool Mine(string why) { why = EditJob.Plain(why); return why == EditJob.NeedText || why == Sender.NoCopy || why == Loaded.SpoiledWhy || why == State.OldWhy; }
         readonly Catalog c; readonly State st; readonly string root, fixes; public long Left; public UncopyJob(Catalog c, State st, string fixes) { this.c = c; this.st = st; root = c.Root; this.fixes = fixes; Title = "Removing the copies"; }
         protected override void Run()
         {
@@ -11827,7 +12171,7 @@ namespace Dm
 }
 namespace Dm
 {
-    // ---------------------------------------------------------------- Problem files and Unpack archives: what the lists show, and the work with the ticked files
+    // ---------------------------------------------------------------- Problem files and Unpack zipped studies: what the lists show, and the work with the ticked files
     // What a file that is not DICOM is. Only for types that are certain
     public static class FileTypes
     {
@@ -12142,7 +12486,7 @@ namespace Dm
         // cat: the scanned files, null when there are none. Then the common formats are tried
         public TroubleJob(string host, int port, bool tls, string thumb, string calling, string called, Catalog cat)
         {
-            this.host = F.Host = (host ?? "").Trim(); F.Port = port; F.Tls = tls; this.thumb = thumb ?? ""; F.Calling = (calling ?? "").Trim(); F.Called = (called ?? "").Trim(); this.called = F.Called.Length > 0 ? F.Called : "ANY-SCP"; this.cat = cat; Title = "Troubleshooting";
+            this.host = F.Host = (host ?? "").Trim(); F.Port = port; F.Tls = tls; this.thumb = thumb ?? ""; F.Calling = (calling ?? "").Trim(); F.Called = (called ?? "").Trim(); this.called = F.Called.Length > 0 ? F.Called : "ANY-SCP"; this.cat = cat; Title = "PACS connection test";
             foreach (string s in new string[] { "This computer", "Address", "Server", "Port " + port, "DICOM", "AE titles", "Connection test", "Image formats" }) Steps.Add(new Step(s));
         }
         void Set(int i, string state, string detail) { Steps[i].Detail = detail; Steps[i].State = state; }
@@ -12174,7 +12518,7 @@ namespace Dm
         {
             clock.Start(); try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; Look(); } catch (Exception e) { Log.Enqueue("error|" + e); if (!Stop) Result = new Verdict("error", "bad", "The check itself failed", e.Message); }
             if (Stop) Result = new Verdict("stopped", "warn", "Stopped", "The check was stopped before it was done."); else if (Result == null) Result = F.Judge();
-            foreach (Step s in Steps) if (s.State == "wait" || s.State == "run") { s.Detail = "Not checked"; s.State = "skip"; } lock (talks) foreach (Talk t in talks) if (!t.Over) t.Kill(); Log.Enqueue((Result.Level == "bad" ? "warn" : "info") + "|Troubleshooting " + host + ":" + F.Port + ": " + Result.Head);
+            foreach (Step s in Steps) if (s.State == "wait" || s.State == "run") { s.Detail = "Not checked"; s.State = "skip"; } lock (talks) foreach (Talk t in talks) if (!t.Over) t.Kill(); Log.Enqueue((Result.Level == "bad" ? "warn" : "info") + "|PACS connection test, " + host + ":" + F.Port + ": " + Result.Head);
         }
         void Look()
         {
@@ -12234,7 +12578,7 @@ namespace Dm
 
         public string Report()
         {
-            StringBuilder s = new StringBuilder(); Verdict r = Result; Action<string> l = delegate(string x) { s.Append(x).Append("\r\n"); }; l("DICOM Migrator - Troubleshoot PACS"); l(""); l("Time:            " + At.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)); l("PACS:            " + host + ", port " + F.Port + ", " + (F.Tls ? "TLS" : "no encryption") + ", AE title " + (F.Called.Length > 0 ? F.Called : "(not set)")); l("This computer:   " + (F.Own.Length > 0 ? F.Own : "address unknown") + ", AE title " + F.Calling); l("");
+            StringBuilder s = new StringBuilder(); Verdict r = Result; Action<string> l = delegate(string x) { s.Append(x).Append("\r\n"); }; l("DICOM Migrator - PACS connection test"); l(""); l("Time:            " + At.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)); l("PACS:            " + host + ", port " + F.Port + ", " + (F.Tls ? "TLS" : "no encryption") + ", AE title " + (F.Called.Length > 0 ? F.Called : "(not set)")); l("This computer:   " + (F.Own.Length > 0 ? F.Own : "address unknown") + ", AE title " + F.Calling); l("");
             if (r != null) { l("Result:          " + r.Head); l("What to do:      " + r.Do); if (r.Thumb.Length > 0) { l("Certificate:     " + r.Cert); l("Fingerprint:     " + r.Thumb + " (SHA-1)"); } l(""); }
             foreach (Step x in Steps) l((x.State == "ok" ? "OK      " : (x.State == "warn" ? "NOTE    " : (x.State == "bad" ? "FAILED  " : "-       "))) + x.Name.PadRight(17) + x.Detail); l("");
             l("Details"); lock (talks) foreach (Talk t in talks) l("  Port " + t.Port + (t.Tls ? " with TLS: " : " without TLS: ") + (t.Is == "ok" ? "C-ECHO answered in " + Math.Round(t.Ms) + " ms" : (t.Over ? (t.Why.Length > 0 ? t.Why : t.Is) : "no answer before the check ended"))); l("  Time used: " + Seconds.ToString("0.0", CultureInfo.InvariantCulture) + " seconds"); l(""); l("No images were sent. Only this address was contacted."); return s.ToString();
@@ -12256,7 +12600,7 @@ namespace Dm
             "acc 00401001 00400253 00402016 00402017 00400009 00080051|note 00104000 001021B0 00102000 00102110 00084000 00184000 00204000 00209158 00284000 00324000 00400280 00401400 00402400 00400310 00081080 00081084|" +
             "desc 00081030 0008103E 0008103F 00082111 00181030 00181400 0018A003 00321060 00400254 00400007 00180010 00180034|clinic 00080080 00080081 00080082 00081010 00081040 00081041 00181000 00181002 00181004 00181005 00181008 00181010 0018700A|" +
             "keep 00100040 00101010 00101020 00101021 00101022 00101030 00102201 00102202 00102203 00102210 00102292 00120062 00120063 00082218 00082220 00082228 00082229 00080005 00080008 00080016 00080018 0020000D 0020000E 00400302 00400306 00400312 00400314 00400316 00400318 00408302|" +
-            "other 00080014 00080054 00080055 00080006 00081032 00081110 00081111 00081115 00081120 00081125 00081130 00081140 00081145 00081199 00081250 00082112 0018A001 0018700C 00091001|" +
+            "other 00080014 00080054 00080055 00080006 00081032 00081110 00081111 00081115 00081120 00081125 00081130 00081140 00081145 00081199 00081250 00082112 0018A001 0018700C|" +
             // names in the standard. A file without types (implicit) does not say that they are names
             "pn 00700084 300E0008 40080102 4008010A 4008010C 40080114 0040A075 0040A123 00404037");
         // These have rules of their own at the top. Inside a sequence they are taken away
@@ -12277,7 +12621,7 @@ namespace Dm
         }
         static bool Text(string v) { switch (v) { case "LO": case "SH": case "ST": case "LT": case "UT": case "UC": case "UR": case "AE": return true; } return false; }
 
-        readonly byte[] b; readonly HashSet<string> k; readonly bool main; bool collect, dirty;
+        readonly byte[] b; readonly HashSet<string> k; readonly bool main; bool collect, dirty, many;
         // What was found: whole values, and the words of names
         readonly HashSet<string> whole = new HashSet<string>(StringComparer.OrdinalIgnoreCase); readonly List<byte[]> raw = new List<byte[]>();
         Wash(Head h, IEnumerable<string> kinds) { b = h.B; k = new HashSet<string>(kinds); k.Add("other"); main = h.Big; }
@@ -12292,10 +12636,11 @@ namespace Dm
         // ---- what to look for
         void Found(string kindOf, string vr, int p, int n, Encoding enc)
         {
-            if (n < 2 || n > 4096 || kindOf == "note" || kindOf == "desc" || kindOf == "private" || kindOf == "keep") return; if (vr != "PN" && !Text(vr) && vr != "CS" && vr != "DA" && vr != "UN") return; if (kindOf == "other" && vr != "PN" || kindOf == "clinic" && vr == "UN") return;
+            if (n < 2 || kindOf == "note" || kindOf == "desc" || kindOf == "private" || kindOf == "keep") return; if (kindOf == "other" && vr != "PN" || kindOf == "clinic" && vr == "UN") return; if (vr != "PN" && !Text(vr) && vr != "CS" && vr != "DA" && vr != "UN" && !Readable(p, n)) return; if (n > 1 << 16) { many = true; return; }
             bool name = vr == "PN" || kindOf == "name" || kindOf == "owner" || kindOf == "vet"; string s = enc.GetString(b, p, n); foreach (string one in s.Split('\\', '=')) { string v = Clean(one).Trim('^'); if (v.StartsWith(Anon.Front, StringComparison.Ordinal)) continue; Add(v, enc, 2); if (name) { Add(string.Join(" ", v.Split(new char[] { '^', ' ' }, StringSplitOptions.RemoveEmptyEntries)), enc, 2); foreach (string w in v.Split(' ', '^', ',', '.', '(', ')', '/')) Add(w, enc, 3); } }
         }
-        void Add(string v, Encoding enc, int least) { bool letter = false; foreach (char c in v) if (char.IsLetterOrDigit(c)) letter = true; if (!letter || v.Length < least || v.Length > 200 || whole.Count > 400 || !whole.Add(v) || v.Length < 4) return; byte[] a = enc.GetBytes(v); raw.Add(a); byte[] u = Encoding.UTF8.GetBytes(v); if (u.Length != a.Length) raw.Add(u); }
+        // Every name is looked for in every text, so there is a limit. An image with more is held, because a name could be left
+        void Add(string v, Encoding enc, int least) { if (v.Length < least) return; bool letter = false; foreach (char c in v) if (char.IsLetterOrDigit(c)) { letter = true; break; } if (!letter || !whole.Add(v)) return; if (whole.Count > 5000) { many = true; return; } if (v.Length < 4) return; byte[] a = enc.GetBytes(v); raw.Add(a); byte[] u = Encoding.UTF8.GetBytes(v); if (u.Length != a.Length) raw.Add(u); }
         static bool Part(char c) { return char.IsLetterOrDigit(c); }
         bool Tells(string s)
         {
@@ -12319,14 +12664,17 @@ namespace Dm
         // Must this value go? vr "UN" = the type is not known
         bool Goes(uint t, string vr, int p, int n, Encoding enc, bool deep, bool big)
         {
-            string a = About(t, false, deep); if (k.Contains(a)) return true; if (vr == "PN" && !top.ContainsKey(t) && !kind.ContainsKey(t)) return true; if (!deep && top.ContainsKey(t) || n == 0) return false;
+            string a = About(t, false, deep); bool calm = a == "keep" || t >> 16 == 0x28; if (k.Contains(a)) return true; if (vr == "PN" && !top.ContainsKey(t) && !kind.ContainsKey(t)) return true; if (!deep && top.ContainsKey(t) || n == 0) return false;
             if (a == "" && Text(vr)) return true; if (a == "" && vr == "UN" && Readable(p, n) && !Number(t, p, n, big)) return true;
-            if (t == 0x00120062 || t == 0x00120063 || t == 0x00080005 || t == 0x00080016 || t == 0x00080018 || t == 0x0020000D || t == 0x0020000E || vr == "UI") return false; if (whole.Count == 0) return false;
-            if (vr == "DS" || vr == "IS" || vr == "DA" || vr == "TM" || vr == "DT" || vr == "AS") return a != "keep" && n < 4096 && Readable(p, n) && Tells(enc.GetString(b, p, n));
-            if (vr == "CS" && (a == "keep" || t >> 16 == 0x28)) return false;   // a code from the standard, like HEAD, is not a name
-            if (vr == "CS" || vr == "PN" || Text(vr)) return Tells(enc.GetString(b, p, n)) || Holds(p, n); if (a == "keep" || t >> 16 == 0x28 || n > 1 << 20) return false; return Holds(p, n) || n <= 4096 && Readable(p, n) && Tells(enc.GetString(b, p, n));
+            if (!deep && (t == 0x00120062 || t == 0x00120063) || t == 0x00080005 || t == 0x00080016 || t == 0x00080018 || t == 0x0020000D || t == 0x0020000E || whole.Count == 0) return false;
+            if (vr == "DS" || vr == "IS" || vr == "DA" || vr == "TM" || vr == "DT" || vr == "AS" || vr == "UI") return (a != "keep" || vr == "UI") && Readable(p, n) && Tells(enc.GetString(b, p, n));
+            if (vr == "CS" && calm) return false;   // a code from the standard, like HEAD, is not a name
+            if (vr == "CS" || vr == "PN" || Text(vr)) return Tells(enc.GetString(b, p, n)) || Holds(p, n);
+            if (calm) return !codes.Contains(t) && Readable(p, n) && !Number(t, p, n, big) && Tells(enc.GetString(b, p, n)); return Holds(p, n) || Readable(p, n) && Tells(enc.GetString(b, p, n));   // a file without types does not say that a harmless tag is a text
         }
-        static string Vr(uint t, string said) { if (said != "UN" && said.Length > 0) return said; string x; return kind.TryGetValue(t, out x) && x == "pn" ? "PN" : Tags.Vr(t); }
+        // A type that does not exist says nothing, like UN
+        static readonly HashSet<string> types = new HashSet<string>("AE AS AT CS DA DS DT FD FL IS LO LT OB OD OF OL OV OW PN SH SL SQ SS ST SV TM UC UI UL UR US UT UV".Split(' '));
+        static string Vr(uint t, string said) { if (types.Contains(said)) return said; string x; return kind.TryGetValue(t, out x) && x == "pn" ? "PN" : Tags.Vr(t); }
         bool Starts(int p, int n) { return n >= 8 && b[p] == 0xFE && b[p + 1] == 0xFF && b[p + 2] == 0 && b[p + 3] == 0xE0; }
 
         // ---- sequences. Both give the place after what they read, or -1 when it cannot be understood. o = null: only read
@@ -12361,6 +12709,7 @@ namespace Dm
                 if (Goes(t, vr, val, (int)n, enc, true, big)) { dirty = true; continue; } if (o != null) o.Write(b, from, p - from);
             }
         }
+        bool Full(El e) { for (int p = e.Val; p < e.End; p++) if (b[p] != 0 && b[p] != 32) return true; return false; }
         bool Seq(Head h, int i, string vr) { El e = h.E[i]; return e.Len == 0xFFFFFFFF || vr == "SQ" || vr == "UN" && Starts(e.Val, (int)e.Len); }
         int Read(Head h, int i, Encoding enc, MemoryStream o) { El e = h.E[i]; bool un = e.Vr == 0x554E; if (un && main) return -1; int q = Items(e.Val, e.End, e.Len == 0xFFFFFFFF, h.Explicit && !un && e.Vr != 0, main, enc, 0, o); return q == e.End ? q : -1; }
 
@@ -12372,14 +12721,16 @@ namespace Dm
             {
                 El e = h.E[i]; if (e.Tag >> 16 < 8) continue; string vr = Vr(e.Tag, h.VrOf(i)); if (w.Seq(h, i, vr)) { w.Read(h, i, enc, null); continue; } string a; if (!top.TryGetValue(e.Tag, out a)) a = About(e.Tag, false, false); if (w.k.Contains(a) || vr == "PN" && !top.ContainsKey(e.Tag) && !kind.ContainsKey(e.Tag)) w.Found(w.k.Contains(a) && a != "private" ? a : "other", vr, e.Val, (int)e.Len, enc);
             }
-            w.collect = false; HashSet<uint> did = new HashSet<uint>();
+            w.collect = false; if (w.many) return "The file has too many names to look for, so it cannot be anonymised"; HashSet<uint> did = new HashSet<uint>();
             for (int i = 0; i < end; i++)
             {
-                El e = h.E[i]; uint t = e.Tag; if (t >> 16 < 8 || (t & 0xFFFF) == 0) continue; string vr = Vr(t, h.VrOf(i)); Change c = o.Find(delegate(Change x) { return x.Tag == t; });
+                El e = h.E[i]; uint t = e.Tag; if (t >> 16 < 8 && e.Pos < h.DataStart) continue; if (t >> 16 < 8 || (t & 0xFFFF) == 0 && e.Len != 4) { Take(h, i, r, o, did); continue; } if ((t & 0xFFFF) == 0) continue; string vr = Vr(t, h.VrOf(i)), own; Change c = o.Find(delegate(Change x) { return x.Tag == t; });
+                // A tag with a rule of its own that the rule could not read, or that is there twice. What the rule has changed is written once
+                if (top.TryGetValue(t, out own) && w.k.Contains(own)) { if (c != null && (c.Gone || c.Old != c.New)) continue; if (w.Full(e) && (w.Seq(h, i, vr) || h.Find(t) != i || h.At(i).Trim().Length == 0)) { Take(h, i, r, o, did); continue; } }
                 if (w.Seq(h, i, vr))
                 {
                     if (w.k.Contains(About(t, true, false))) { Take(h, i, r, o, did); continue; } w.dirty = false; MemoryStream s = new MemoryStream(); if (w.Read(h, i, enc, s) < 0) { if (Vital(t)) return "The sequence " + Tags.Show(t) + " cannot be read, and the image needs it. Nobody knows if it has a name in it, so the image cannot be anonymised"; Take(h, i, r, o, did); continue; }
-                    if (!w.dirty) continue; MemoryStream n = new MemoryStream(); Tag(n, t, w.main); if (h.Explicit) { n.WriteByte((byte)(e.Vr >> 8)); n.WriteByte((byte)e.Vr); W16(n, 0, w.main); } W32(n, e.Len == 0xFFFFFFFF ? e.Len : (uint)s.Length, w.main); s.WriteTo(n);
+                    if (!w.dirty || c != null && c.Gone) continue; MemoryStream n = new MemoryStream(); Tag(n, t, w.main); if (h.Explicit) { n.WriteByte((byte)(e.Vr >> 8)); n.WriteByte((byte)e.Vr); W16(n, 0, w.main); } W32(n, e.Len == 0xFFFFFFFF ? e.Len : (uint)s.Length, w.main); s.WriteTo(n);
                     if (c == null) { c = new Change(); c.Tag = t; c.Old = "(data)"; o.Add(c); } c.In = c.Old; c.By = r; c.New = "(cleaned)"; c.Raw = n.ToArray(); did.Add(t); continue;
                 }
                 // A value that a rule has set is the user's own, but it may be a copy of a name
@@ -12399,6 +12750,673 @@ namespace Dm
             if (h.PixelLen != 0xFFFFFFFF) p += h.PixelLen; else while (true) { if (get(p, 8) < 8) return "The end of the image is missing"; uint tag = (uint)(t[0] | t[1] << 8) << 16 | (uint)(t[2] | t[3] << 8), n = (uint)(t[4] | t[5] << 8 | t[6] << 16 | t[7] << 24); p += 8; if (tag == 0xFFFEE0DD) break; if (tag != 0xFFFEE000) return "The image data is damaged"; p += n; }
             if (size - p > 1 << 20) return no; int skip = 0, g; if (get(p, 12) >= 8 && (h.Big ? t[0] == 0xFF && t[1] == 0xFC && t[2] == 0xFF && t[3] == 0xFC : t[0] == 0xFC && t[1] == 0xFF && t[2] == 0xFC && t[3] == 0xFF)) skip = h.Explicit ? 12 : 8; p += skip; while ((g = get(p, t.Length)) > 0) { for (int i = 0; i < g; i++) if (t[i] != 0) return no; p += g; } return "";
         }
+    }
+}
+namespace Dm
+{
+    // Times in milliseconds. Only the tests change them. Ask: the port that images are fetched from, when it is another one than the PACS has. Step is called at the places where a stop could hurt
+    public static class AutoHooks
+    {
+        public static int Settle = 3000, Look = 15000, Soon = 10000, Grace = 120000, Part = 3600000, Quiet = 120000, Away = 60000, Probe = 30000, Stuck = 30000, Batch = 3000, Deep = 3, Give = 60000, Rounds = 5, Ask;
+        public static Action<string> Step; internal static void At(string s) { Action<string> a = Step; if (a != null) a(s); }
+    }
+
+    // What the page Send knows about an image counts for another file with the same ID too
+    public sealed partial class State
+    {
+        internal const string Opening = "The list of files is being opened. The files wait";
+        // Why nothing at all may be sent now, or ""
+        internal string Shuts { get { lock (gate) if (closed) return Opening; if (hiding != 0) return "Anonymise is on. Images in this folder are not anonymised, so they wait"; return Problem.Length > 0 ? "Sending is stopped, because the list of sent or corrected images has a problem. See the page Send" : ""; } }
+        // sum: Hash64 of the file. wait: it may be sent later. same: it is the corrected image itself
+        internal string Bars(Key sop, ulong sum, out bool wait, out bool same)
+        {
+            long i, v, w; wait = true; same = false; lock (gate)
+            {
+                if (closed) return Opening; if (needs.Get(sop, out i)) return "This image is held under Send: " + EditJob.Plain(texts[(int)i]); bool e = edited.Get(sop, out v, out w); if (e || overs.Get(sop, out v, out w)) { if (w != 0 && (ulong)w == sum) { same = true; return ""; } wait = false; return "This image has been corrected in the program, and this file is not the corrected one. The page Send sends the right one"; }
+            }
+            if (Typed.Has(sop)) return "Values were typed for this image, and this file does not have them. The page Send sends the right one"; return "";
+        }
+    }
+
+    // One watched folder and where its images go. A new one is made for every change, so it never changes while it is used
+    public sealed class AutoSet
+    {
+        public string Id = "", Folder = "", Handled = "", Problems = "", Work = "", Home = "", PacsId = "", Called = "", Block = ""; public Target Target; public bool Fix; public Fixes Fixes; public int KeepDays; public Hours Hours; public bool Soon; public State Main; public Catalog List; public Fixes Saved; public HashSet<string> Split, Off; public string Homes = "", Open = "";   // Homes: the folder with what is saved about every DICOM folder, Open: the one in it that Main belongs to. Soon: Block goes away by itself. Main, List: what the page Send knows. Saved: the corrections when they are not made on the way. Split: clinic names that stand for several clinics. Off: names of clinics that are not ticked under Send. Block: why nothing may be sent now, for example that the PACS was removed
+        internal static bool Alike(HashSet<string> a, HashSet<string> b) { int n = a == null ? 0 : a.Count, m = b == null ? 0 : b.Count; return n == m && (n == 0 || a.SetEquals(b)); }
+        internal string Place { get { return PacsId + "|" + Called; } }
+        internal bool Same(AutoSet o) { return o != null && string.Equals(Folder, o.Folder, StringComparison.OrdinalIgnoreCase) && Handled == o.Handled && Problems == o.Problems && Place == o.Place && Work == o.Work && Home == o.Home; }
+        // The saved corrections together with the clinic names that have been chosen now. A name that belongs to several clinics is left as it is: one file does not say which
+        public static Fixes Mix(Fixes saved, Dictionary<string, string> links) { Dictionary<string, string> c = new Dictionary<string, string>(StringComparer.Ordinal); foreach (KeyValuePair<string, string> k in links) if (k.Value.Length > 0 && k.Value != k.Key && !Splits.IsPart(k.Key)) c[k.Key] = k.Value; return Fixes.Add(saved, new List<Rule>(), c, ""); }
+        // The same text for the same corrections
+        public static string Print(Fixes f) { Key k = Key.New(); foreach (Rule r in f.Rules) { k.Add(r.Tag + "|" + r.How + "|" + r.Find + "|" + r.Value); if (r.Map != null) foreach (KeyValuePair<string, string> m in r.Map) k.Add(m.Key + "=" + m.Value); } foreach (KeyValuePair<string, string> c in f.Clinic) k.Add(c.Key + ">" + c.Value); return f.Rules.Count + " " + f.Clinic.Count + " " + k; }
+        // Where the two folders go. Beside the folder, with its name when another folder has taken the simple names
+        public static string[] Beside(string folder, string[] taken)
+        {
+            folder = folder.TrimEnd('\\'); string up = Win.Parent(folder), n = folder.Substring(folder.LastIndexOf('\\') + 1); HashSet<string> no = new HashSet<string>(taken ?? new string[0], StringComparer.OrdinalIgnoreCase);
+            foreach (string p in new string[] { "", n + " " }) { string a = Win.Join(up, p + "Handled"), b = Win.Join(up, p + "Problems"); if (!no.Contains(a) && !no.Contains(b) && Free(a) && Free(b)) return new string[] { a, b }; }
+            for (int i = 2; ; i++) { string a = Win.Join(up, n + " Handled " + i), b = Win.Join(up, n + " Problems " + i); if (!no.Contains(a) && !no.Contains(b) && Free(a) && Free(b)) return new string[] { a, b }; }
+        }
+        static bool Free(string p) { if (!Win.Exists(p)) return true; bool any = false; return Win.Each(p, delegate(byte[] b, int at, int chars, uint attr, uint tag, long size, long time) { any = true; return false; }) == 0 && !any; }
+    }
+
+    // Looks at a folder before it is chosen. Problem: it cannot be used. Files: how many it has already, at most Most
+    public sealed class AutoCheck : Job
+    {
+        public const int Most = 100000; public string Folder, Problem = ""; public long Files; public bool Many { get { return Files >= 100; } } readonly string[] keep, others;
+        // keep: the DICOM folder, the work folder and the like. others: folders that Auto send has already, with Handled and Problems
+        public AutoCheck(string folder, string[] keep, string[] others) { Folder = folder; this.keep = keep; this.others = others; Title = "Looking at the folder"; }
+        protected override void Run() { Problem = Wrong(Folder, keep, others); if (Problem.Length > 0) return; Stack<string> todo = new Stack<string>(); todo.Push(Folder); while (todo.Count > 0 && Files < Most && !Stop) { string d = todo.Pop(); Win.List(d, delegate(FindData x) { if ((x.Attr & 16) == 0) Files++; else if ((x.Attr & 0x400) == 0) todo.Push(Win.Join(d, x.Name)); }); } }
+        public static string Wrong(string folder, string[] keep, string[] others)
+        {
+            string x = (folder ?? "").TrimEnd('\\'); if (x.Length < 3 || x.StartsWith(@"\\", StringComparison.Ordinal) && x.Substring(2).Split('\\').Length < 3) return "Choose a folder, not a whole disk or share. Handled and Problems are made beside it.";
+            if (!Win.Exists(x)) return "The folder is not there."; string no = Dm.Files.MayDelete(x, null); if (no.Length > 0) return no.TrimEnd('.') + ". Everything in the chosen folder is sent and moved, so choose one that is only for this.";
+            foreach (string k in keep) if (!string.IsNullOrEmpty(k) && (Dm.Files.In(k, x) || Dm.Files.In(x, k))) return "This folder is used by another part of the program: " + k + ". Choose one of its own, because everything in it is moved when it has been sent.";
+            foreach (string k in others) if (!string.IsNullOrEmpty(k) && (Dm.Files.In(k, x) || Dm.Files.In(x, k))) return "Auto send uses this folder already: " + k;
+            no = Win.Access(x, true); if (no.Length > 0) return no + ": " + x; no = Win.Access(Win.Parent(x), true); if (no.Length > 0) return "Handled and Problems cannot be made beside the folder. " + no + ": " + Win.Parent(x); return "";
+        }
+    }
+
+    // What has been sent and what it was. A file that is sent but not moved yet is known again after a stop, and another image with the same ID is noticed.
+    // 40 bytes for each line, with a check number, so a line that was cut off by a power failure is left out
+    sealed class SeenList : IDisposable
+    {
+        public const int Open = 1, Yes = 2; const int Size = 40; readonly string file; FileStream f; readonly KeyMap map = new KeyMap(true, true); readonly object gate = new object(); byte[] late = new byte[Size * 64]; int n; long end;
+        public SeenList(string file)
+        {
+            this.file = file; int today = Day; long lines = 0; if (File.Exists(file)) using (FileStream s = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1))
+                {
+                    byte[] all = new byte[Size * 16384]; int n0; do
+                    {
+                        n0 = 0; int g; while (n0 < all.Length && (g = s.Read(all, n0, all.Length - n0)) > 0) n0 += g;
+                        for (int p = 0; p + Size <= n0; p += Size) { ulong a = BitConverter.ToUInt64(all, p), b = BitConverter.ToUInt64(all, p + 8), h = BitConverter.ToUInt64(all, p + 16); long w = BitConverter.ToInt64(all, p + 24); if (Sum(a, b, h, w) != BitConverter.ToUInt64(all, p + 32) || (a | b) == 0) continue; Key k = new Key(); k.A = a; k.B = b; map.Set(k, (long)h, w); lines++; }
+                    } while (n0 == all.Length);
+                }
+            if (lines > 3L * map.Count + 10000)
+            {
+                string t = file + ".tmp"; using (FileStream o = new FileStream(t, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16)) { foreach (KeyValuePair<Key, long> e in map.All()) { long h, w; map.Get(e.Key, out h, out w); if (today - (int)(w >> 2) < 800) { n = 0; Put(e.Key, (ulong)h, w); o.Write(late, 0, n); } } n = 0; o.Flush(true); } File.Replace(t, file, null);
+            }
+            f = new FileStream(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1); end = f.Length / Size * Size;
+        }
+        public static int Day { get { return (int)(DateTime.UtcNow - new DateTime(2020, 1, 1)).TotalDays; } }
+        static ulong Sum(ulong a, ulong b, ulong h, long w) { unchecked { ulong x = a * 0x9E3779B97F4A7C15UL ^ b; x = (x ^ x >> 29) * 0xBF58476D1CE4E5B9UL ^ h; x = (x ^ x >> 32) * 0x94D049BB133111EBUL ^ (ulong)w; return x ^ x >> 31 ^ 0x5EE4; } }
+        void Put(Key k, ulong h, long w) { if (n + Size > late.Length) Array.Resize(ref late, late.Length * 2); BitConverter.GetBytes(k.A).CopyTo(late, n); BitConverter.GetBytes(k.B).CopyTo(late, n + 8); BitConverter.GetBytes(h).CopyTo(late, n + 16); BitConverter.GetBytes(w).CopyTo(late, n + 24); BitConverter.GetBytes(Sum(k.A, k.B, h, w)).CopyTo(late, n + 32); n += Size; }
+        public bool Get(Key k, out ulong hash, out int marks, out int day) { long h, w; lock (gate) { bool y = map.Get(k, out h, out w); hash = (ulong)h; marks = (int)(w & 3); day = (int)(w >> 2); return y; } }
+        public void Set(Key k, ulong hash, int marks) { long w = (long)Day << 2 | (uint)marks; lock (gate) { map.Set(k, (long)hash, w); Put(k, hash, w); } }
+        // The files may be moved first when this has returned
+        public void Flush() { lock (gate) { if (n == 0) return; f.Position = end; f.Write(late, 0, n); f.Flush(true); end += n; n = 0; } }
+        public void Dispose() { try { Flush(); } catch (Exception) { } f.Dispose(); }
+    }
+
+    // One row in the lists on the page
+    public sealed class AutoRow
+    {
+        internal DateTime At; internal string Rel = "", Key = ""; internal List<string> Rels; public long Images, Files; public string Name { get; set; } public string What { get; set; } public string Kind { get; set; }   // Kind: ok, wait, bad
+        public string Count { get { return Images > 0 ? Images.ToString("N0", CultureInfo.InvariantCulture) : "-"; } } public string Tip { get { return Name + "\n" + What; } } public string Path { get; set; } public bool Stays { get { return Kind == "wait"; } } public bool Alone { get { return Rels != null && Rels.Count == 1; } }
+        public string When { get { return At == default(DateTime) ? "" : (At.Date == DateTime.Today ? At.ToString("HH:mm", CultureInfo.InvariantCulture) : At.ToString("d MMM HH:mm", CultureInfo.InvariantCulture)); } }
+    }
+
+    // Watches one folder for as long as the program is open. New files are sent, and moved when the PACS has confirmed them.
+    // The files are held open from the first look until they are moved, so what was sent is certainly what is moved
+    public sealed class AutoLane : IDisposable
+    {
+        sealed class Track { public long Size, Time; public DateTime Since, Next; public int Seq, Rounds; public bool Zip, Eager, Held; public string Why = ""; public int No; }
+        sealed class Part { public Rec R; public ulong Hash; public string Name, Why = "", Stay = "", Remark = ""; public bool Done, Old, Known, Noted, Refused, Held, Had; public Part First; }
+        sealed class Item : IDisposable { public string Rel, Path; public Track T; public SafeFileHandle H; public long Size; public ulong Hash; public bool Zip, Junk, Yes; public readonly List<Part> Parts = new List<Part>(); public int Others; public string Why = "", Stay = "", Skip = ""; public int StayMs; public void Dispose() { if (H != null) H.Dispose(); H = null; } }
+
+        AutoSet set; volatile AutoSet next; volatile bool stop; volatile Job cur; Thread thread; readonly AutoResetEvent wake = new AutoResetEvent(true); readonly object gate = new object(), moving = new object(); FileSystemWatcher watch;
+        readonly Dictionary<string, Track> tracks = new Dictionary<string, Track>(StringComparer.Ordinal); readonly HashSet<string> emptied = new HashSet<string>(StringComparer.Ordinal), eager = new HashSet<string>(StringComparer.OrdinalIgnoreCase); List<string> empties = new List<string>(); SeenList seen; int seq, inRow, heldNow; string heldWhy = ""; DateTime lookedAt, changedAt = Mono.Now, probeAt, until, listedAt, soonest; double lookMs; bool away = true, more, turn; string awayWhy = "", blockWhy = "", troubles = "", refusal = "", trouble = ""; DateTime cleaned;
+        readonly List<AutoRow> latest = new List<AutoRow>(), issues = new List<AutoRow>(); AutoRow[] stays = new AutoRow[0]; long[] used = new long[0]; DateTime day = DateTime.Today; string busy = "";
+        volatile bool paused; public bool Paused { get { return paused; } set { paused = value; Hurry(); } }
+        public readonly ConcurrentQueue<string> Log = new ConcurrentQueue<string>(); public long Waiting, Sending, SentNow, HandledImages, HandledFiles, WaitingBytes; public double Rate; public int Problems; public volatile int Version; public volatile string Status = "Starting"; public volatile string Mood = "run"; public volatile string Doing = "";   // Mood: run, wait, pause, bad
+        public AutoSet Set { get { return next ?? set; } } public bool Alive { get { return thread != null && thread.IsAlive; } }
+
+        public AutoLane(AutoSet s) { next = s; }
+        public AutoLane Start() { thread = new Thread(Loop, 1 << 20); thread.IsBackground = true; thread.Start(); return this; }
+        // New settings are used at once. What is being sent is finished or put back first
+        public void Change(AutoSet s) { lock (gate) beside = null; next = s; Hurry(); }
+        // Places: the most connections now, when something else sends to the same PACS. Others: bytes that something else has sent to it, for the limit per day
+        public volatile int Places = int.MaxValue; long[] beside; Seat[] seats = new Seat[0];
+        public void Others(long[] bytes) { lock (gate) { if (beside == null || beside.Length != bytes.Length) beside = new long[bytes.Length]; for (int i = 0; i < bytes.Length; i++) beside[i] += bytes[i]; } }
+        void Share(Target t, long[] had) { lock (gate) if (beside != null) { for (int i = 0; i < beside.Length && i < t.Nodes.Count; i++) { t.Nodes[i].DayBytes += beside[i]; had[i] += beside[i]; } beside = null; } for (int i = 0; i < seats.Length; i++) { Node x = t.Nodes[i]; int n = seats[i].Hold(x.Open); if (x.Limit != n) x.Limit = n; Places = n; } }
+        Seat Sit(Node n, string who) { Seat q = Seats.Join(n.Host, n.Port, who, set.Target.Connections, false); q.Wants = true; return q; }
+        // A place for one short connection. It counts like the others, so it waits until something else has closed one. null: stopped meanwhile
+        Seat Place(Node n, string who) { Seat q = Sit(n, who); while (!q.Enter()) { if (Break()) { q.Quit(); return null; } Thread.Sleep(20); } return q; }
+        public void Look() { lookedAt = default(DateTime); listedAt = default(DateTime); wake.Set(); }
+        void Hurry() { Job j = cur; if (j != null && Break()) j.Stop = true; wake.Set(); }
+        bool Break() { AutoSet n = next; return stop || paused || n != null && (!n.Same(set) || n.Block.Length > 0 || n.Fix != set.Fix || n.Fixes != set.Fixes || n.Main != set.Main || n.List != set.List || n.Saved != set.Saved || !AutoSet.Alike(n.Off, set.Off) || !AutoSet.Alike(n.Split, set.Split)) || set.Hours != null && !set.Hours.Open(DateTime.UtcNow); }
+        // Stops within a moment. What was confirmed is written down, the rest is still in the folder
+        public void Stop() { stop = true; Hurry(); } public bool Join(int ms) { return thread == null || thread.Join(ms); }
+        public void Dispose() { Stop(); Join(20000); }
+        void Tell(string level, string s) { if (Log.Count < 5000) Log.Enqueue(level + "|Auto send: " + s); }
+        void Mind(string mood, string text) { if (Status == text && Mood == mood) return; Status = text; Mood = mood; Version++; }
+
+        void Loop()
+        {
+            int bad = 0; try
+            {
+                while (!stop)
+                {
+                    int ms; try { ms = Turn(); bad = 0; }
+                    catch (Exception e) { string t = e is DmException ? e.Message : Sender.Clean(e); if (t != troubles) Tell("error", t + (e is DmException ? "" : " " + e)); troubles = t; Mind("bad", t.TrimEnd('.') + ". It is tried again."); ms = Math.Min(60000, 2000 << Math.Min(5, bad++)); }
+                    finally { cur = null; Doing = ""; }
+                    if (ms > 0 && !stop) { wake.WaitOne(ms); if (!stop) Thread.Sleep(Math.Min(300, AutoHooks.Settle / 4)); double rest = Math.Min(10000, 5 * lookMs - (Mono.Now - lookedAt).TotalMilliseconds); while (rest > 0 && !stop) { Thread.Sleep(50); rest -= 50; } }
+                }
+            }
+            finally { Unwatch(); if (seen != null) seen.Dispose(); try { if (set != null) { Wipe(Mine); Win.DeleteDir(Win.Parent(Mine)); } } catch (Exception) { } if (Status != "") Mind("pause", "Stopped"); }
+        }
+        // Work can be the folder with the settings, and that has a folder with the name auto for the lists. So this one has another name
+        string Mine { get { return Win.Join(Win.Join(set.Work, "Auto send"), set.Id); } }
+        string Now1 { get { return Win.Join(set.Home, "now"); } }
+
+        // One round. Returns how long to wait before the next
+        int Turn()
+        {
+            AutoSet n = next; if (n != null) Adopt(n); if (day != DateTime.Today) Midnight(); DateTime now = Mono.Now;
+            if (!more || (now - lookedAt).TotalMilliseconds > 5 * lookMs) if (!LookAll()) { Mind("bad", awayWhy); return Math.Min(AutoHooks.Look, 5000); }
+            if (listedAt == default(DateTime) || (now - listedAt).TotalSeconds > 60) ListProblems(); Tidy(); Clean();
+            string no = ""; int ms = AutoHooks.Look; if (paused) { Mind("pause", "Paused"); return ms; } if (set.Block.Length > 0) { Mind(set.Soon ? "wait" : "bad", set.Block); return ms; } no = Shut(); if (no.Length == 0) no = Elsewhere(); if (no.Length > 0) { Mind("wait", no); return Math.Min(ms, 1000); }
+            DateTime utc = DateTime.UtcNow; if (set.Hours != null && !set.Hours.Open(utc)) { Mind("wait", "Outside the send hours. Continues " + set.Hours.Say(set.Hours.Next(utc), utc)); return Math.Min(ms, 5000); }
+            if (until > now) { Mind(blockWhy.Length > 0 ? "bad" : "wait", blockWhy); return (int)Math.Min(ms, (until - now).TotalMilliseconds + 1); }
+            List<string> due = Due(); if (due.Count > 0) { if (Reach(out no)) { Mind("run", "Running"); Batch(due); troubles = ""; return 0; } Mind("wait", no); return (int)Math.Max(1, Math.Min(ms, (probeAt - Mono.Now).TotalMilliseconds)); }
+            more = false; if (Waiting == 0) refusal = ""; if (away && Waiting > 0 && awayWhy.Length > 0) Mind("wait", awayWhy); else if (refusal.Length > 0) Mind("bad", refusal); else if (heldNow > 0) Mind("wait", (heldNow == 1 ? "One file waits. " : heldNow.ToString("N0", CultureInfo.InvariantCulture) + " files wait. ") + heldWhy); else Mind("run", "Running"); if (soonest != DateTime.MaxValue) ms = (int)Math.Max(1, Math.Min(ms, (soonest - Mono.Now).TotalMilliseconds + 20)); return ms;
+        }
+        void Adopt(AutoSet n)
+        {
+            twins.Clear(); bool same = seen != null && n.Same(set); if (!same)
+            {
+                Unwatch(); if (seen != null) { seen.Dispose(); seen = null; } if (set != null) Wipe(Mine); lock (gate) { tracks.Clear(); emptied.Clear(); latest.Clear(); issues.Clear(); } set = n; Directory.CreateDirectory(set.Home); Wipe(Mine); Wipe(Now1); Key k = Key.New(); k.Add(set.Place); seen = new SeenList(Win.Join(set.Home, "seen-" + k.A.ToString("x16") + ".dat"));
+                away = true; awayWhy = ""; probeAt = until = default(DateTime); refusal = ""; more = false; lookedAt = listedAt = default(DateTime); changedAt = Mono.Now; Recall();
+            }
+            else { set = n; foreach (Track t in tracks.Values) if (t.Held) { t.Next = default(DateTime); t.No = 0; } } used = new long[set.Target == null ? 0 : set.Target.Nodes.Count]; until = default(DateTime); blockWhy = ""; probeAt = default(DateTime); cleaned = default(DateTime); Interlocked.CompareExchange(ref next, null, n); Version++;
+        }
+        void Midnight() { day = DateTime.Today; HandledImages = HandledFiles = 0; if (set.Target != null) foreach (Node x in set.Target.Nodes) x.DayBytes = 0; Version++; }
+
+        // ---- what the page Send would not send, or would ask about, is not sent from here either
+        string Shut() { State m = set.Main; string s = m == null ? "" : m.Shuts; return s.Length > 0 ? s.TrimEnd('.') + "." : ""; }
+        // The same for the DICOM folders that are not open. "" or why nothing may be sent now
+        FolderHolds holds = new FolderHolds(); HashSet<string> splits = new HashSet<string>(); string holdsOf = "", holdsWhy = "", othersOf = "";
+        string Elsewhere()
+        {
+            if (set.Homes.Length == 0) return ""; try
+            {
+                string open = set.Main == null ? "" : set.Open, print = open + "|" + FolderHolds.Print(set.Homes, open); if (print == holdsOf) return holdsWhy; holdsOf = ""; holds = FolderHolds.Of(set.Homes, open, false, delegate() { return stop; }); if (stop) return "Stopped"; splits = Splits.Everywhere(set.Homes); holdsWhy = holds.Veil.Length > 0 ? "Anonymise is on in another DICOM folder on this computer: " + holds.Veil + ". Images in the watched folder are not anonymised, so they wait. Open that folder and switch Anonymise off under Change tags to send them." : "";
+                string l = string.Join(", ", holds.Others); if (l != othersOf && l.Length > 0) Tell("warn", "What other computers have held or corrected in these DICOM folders since they were open here is not known: " + l); othersOf = l; holdsOf = print; foreach (Track t in tracks.Values) if (t.Held) { t.Next = default(DateTime); t.No = 0; } return holdsWhy;
+            }
+            catch (Exception e) { if (!(e is DmException || e is IOException || e is UnauthorizedAccessException)) throw; holdsOf = ""; return e.Message.TrimEnd('.') + ". The files wait."; }
+        }
+        void CountHeld() { int n = 0; string why = ""; foreach (Track t in tracks.Values) if (t.Held) { n++; if (why.Length == 0) why = t.Why; } if (n != heldNow || why != heldWhy) Version++; heldNow = n; heldWhy = why; }
+        static void Hold(Part p, string why, bool wait) { if (p.Why.Length > 0 || p.Held) return; if (wait) { p.Held = true; p.Stay = why.TrimEnd('.') + "."; } else p.Why = why.TrimEnd('.'); }
+        // False = nothing may be sent now. st: the state of this batch
+        bool Bar(List<Part> go, List<Item> all, string root, State st)
+        {
+            Doing = "Checking"; State m = set.Main; HashSet<Part> own = new HashSet<Part>(), yes = new HashSet<Part>(); foreach (Item x in all) if (x.Yes) yes.UnionWith(x.Parts); if (m != null) foreach (Part p in go) { bool wait, same; string s = m.Bars(p.R.Sop, p.Hash, out wait, out same); if (same) own.Add(p); if (s.Length > 0) Hold(p, s, wait); }
+            if (holds.Count > 0) foreach (Part p in go) { string s = holds.Why(p.R.Sop); if (s.Length == 0) continue; bool fixedOne = holds.Corrected(p.R.Sop); if (fixedOne && holds.Sum(p.R.Sop) == p.Hash && p.Hash != 0) { own.Add(p); continue; } Hold(p, fixedOne ? s.Replace("This image is corrected", "This file is not the corrected image. It is corrected") : s, !fixedOne); }
+            if (set.List != null)
+            {
+                Dictionary<Key, List<Rec>> had = new Dictionary<Key, List<Rec>>(); foreach (Part p in go) if (p.Why.Length == 0 && !p.Held && !own.Contains(p)) had[p.R.Sop] = null; List<Rec> f = set.List.Files;
+                if (had.Count > 0) for (int i = 0; i < f.Count; i++) { Rec r = f[i]; List<Rec> l; if ((i & 0xFFFF) == 0 && Break()) return false; if (r.Sop.A == 0 || !had.TryGetValue(r.Sop, out l)) continue; if (l == null) had[r.Sop] = l = new List<Rec>(); l.Add(r); }
+                byte[] buf = new byte[1 << 20]; foreach (Part p in go)
+                {
+                    List<Rec> l; if (!had.TryGetValue(p.R.Sop, out l) || l == null) continue; if (l.Exists(SameWhy.Waits)) { Hold(p, "The DICOM folder has different images with this ID. Choose which one to send under Problem files, Same ID", true); continue; } if (l.Exists(delegate(Rec r) { return r.Kind == Kind.Held; })) { Hold(p, "The DICOM folder has this image, but it is not complete and waits for your choice under Repair files", true); continue; }
+                    Rec main = l.Find(delegate(Rec r) { return r.Ok && !r.Dup; }); if (main == null) { if (l.Exists(delegate(Rec r) { return r.Kind == Kind.Clash; })) Hold(p, SameWhy.NoneWhy, false); continue; } if (yes.Contains(p)) continue; bool same = main.Size == p.R.Size; if (same) { int e; using (SafeFileHandle h = Win.OpenRead(main.Path, out e)) { if (h.IsInvalid) { Hold(p, "The DICOM folder has this image too, and it cannot be compared. " + Win.Text(e), true); continue; } same = Fs.Hash(h, buf) == p.Hash; } }
+                    if (!same) Hold(p, "Another image with the same ID but other content is in the DICOM folder", false);
+                }
+            }
+            HashSet<string> part = new HashSet<string>(StringComparer.Ordinal); if (set.Off != null) foreach (string s in set.Off) if (Splits.IsPart(s)) part.Add(Splits.Base(s)); foreach (Part p in go) { Meta m1 = p.R.M; if (m1 == null) continue; if (set.Fix && (set.Split != null && set.Split.Contains(m1.Named) || splits.Contains(m1.Named))) Hold(p, "The clinic name " + m1.Named + " stands for several clinics, and one file does not say which", true); if (set.Off != null && set.Off.Contains(m1.Named)) Hold(p, "The clinic " + m1.Named + " is not ticked under Send", true); if (part.Contains(m1.Named)) Hold(p, "The clinic name " + m1.Named + " stands for several clinics, and one of them is not ticked under Send", true); }
+            // Corrections that Send would wait for. A patient ID that would change is held: Send asks when two patients become one, and here is nobody to ask
+            List<Rule> rules = set.Fix ? set.Fixes == null ? new List<Rule>() : set.Fixes.Rules.FindAll(delegate(Rule r) { return r.Tag == 0x00100020 && !(r.IfTag == 0 && (r.How == "prefix" || r.How == "suffix")); }) : set.Saved == null ? new List<Rule>() : set.Saved.Rules; Dictionary<string, string> names = set.Fix || set.Saved == null ? new Dictionary<string, string>(StringComparer.Ordinal) : set.Saved.Clinic;
+            List<Part> left = go.FindAll(delegate(Part p) { return p.Why.Length == 0 && !p.Held; }); if (left.Count == 0 || rules.Count == 0 && names.Count == 0) return !Break();
+            EditJob j = EditJob.FindNeed(left.ConvertAll(delegate(Part p) { return p.R; }), rules, names, root, st); string stuck = Run(j); if (Break()) return false; if (stuck.Length > 0 || j.Error.Length > 0) { until = Mono.Now.AddMilliseconds(2 * AutoHooks.Stuck); blockWhy = "The corrections could not be checked. " + (stuck.Length > 0 ? stuck : j.Error).TrimEnd('.') + "."; Tell("warn", blockWhy); return false; }
+            foreach (Part p in left) if (p.R.Need) Hold(p, set.Fix ? "The corrections change its patient ID. Two patients could become one, and that is only asked about under Change tags" : "The saved corrections have not been made in it. Choose Settings, More choices, Correct the images on the way", true); return true;
+        }
+        // While the images are sent: something was held under Send just now
+        bool Watched(List<Part> parts, State st) { State m = set.Main; if (m == null) return true; if (m.Shuts.Length > 0) return false; foreach (Part p in parts) { bool wait, same; if (p.R.Sent || p.Held || p.Why.Length > 0) continue; string s = m.Bars(p.R.Sop, p.Hash, out wait, out same); if (s.Length > 0) { Hold(p, s, true); st.Need(p.R, "It is held"); } } return true; }
+
+        // ---- what is in the folder. Windows tells when something happens, but it can forget, and a server may never tell. So all of it is looked through now and then too
+        void Watch() { if (watch != null) return; try { FileSystemWatcher w = new FileSystemWatcher(set.Folder); w.IncludeSubdirectories = true; w.InternalBufferSize = 1 << 16; w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.Size | NotifyFilters.LastWrite; FileSystemEventHandler on = delegate(object o, FileSystemEventArgs e) { wake.Set(); }; w.Created += on; w.Changed += on; w.Deleted += on; w.Renamed += delegate(object o, RenamedEventArgs e) { wake.Set(); }; w.Error += delegate(object o, ErrorEventArgs e) { Unwatch(); wake.Set(); }; w.EnableRaisingEvents = true; watch = w; } catch (Exception) { } }
+        void Unwatch() { FileSystemWatcher w = Interlocked.Exchange(ref watch, null); if (w != null) try { w.Dispose(); } catch (Exception) { } }
+        static bool Partial(string n) { foreach (string s in new string[] { ".part", ".partial", ".crdownload", ".filepart", ".download", ".tmp", ".dmtmp" }) if (n.EndsWith(s, StringComparison.OrdinalIgnoreCase)) return true; return false; }
+        static bool Useless(string n) { return n.Equals("thumbs.db", StringComparison.OrdinalIgnoreCase) || n.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase) || n.Equals(".ds_store", StringComparison.OrdinalIgnoreCase) || n.StartsWith("._", StringComparison.Ordinal); }
+        // A name that images have: .dcm and the like, only numbers and points, or no extension at all
+        static bool Likely(string n)
+        {
+            int i = n.LastIndexOf('.'); string e = i < 0 ? "" : n.Substring(i + 1).ToLowerInvariant(); if (i < 0) return Array.IndexOf(new string[] { "readme", "license", "licence", "copying", "changelog", "version", "autorun", "lockfile" }, n.ToLowerInvariant()) < 0; if (Array.IndexOf(new string[] { "dcm", "dic", "dicom", "ima", "img", "acr", "dc3" }, e) >= 0) return true; foreach (char c in e) if (c < '0' || c > '9') return false; return true;
+        }
+        // Another kind of archive, from its first bytes. "" = not one
+        static string Archive(byte[] b, int n)
+        {
+            if (n > 5 && b[0] == 0x37 && b[1] == 0x7A && b[2] == 0xBC && b[3] == 0xAF) return "7z"; if (n > 5 && b[0] == 0x52 && b[1] == 0x61 && b[2] == 0x72 && b[3] == 0x21) return "rar"; if (n > 5 && b[0] == 0x1F && b[1] == 0x8B && b[2] == 8) return "gz"; if (n > 5 && b[0] == 0x42 && b[1] == 0x5A && b[2] == 0x68 && b[3] >= 0x31 && b[3] <= 0x39 && b[4] == 0x31 && b[5] == 0x41) return "bz2"; if (n > 5 && b[0] == 0xFD && b[1] == 0x37 && b[2] == 0x7A && b[3] == 0x58) return "xz"; if (n > 262 && b[257] == 0x75 && b[258] == 0x73 && b[259] == 0x74 && b[260] == 0x61 && b[261] == 0x72) return "tar"; return "";
+        }
+        const string HollowWhy = "The file has no image in it, only the text about it. It may be cut off", ListWhy = "Not sent: the list of contents from a disc", JunkWhy = "Not sent: not an image";
+        static string Last(string p) { return p.Substring(p.LastIndexOf('\\') + 1); }
+        bool LookAll()
+        {
+            System.Diagnostics.Stopwatch w = System.Diagnostics.Stopwatch.StartNew(); DateTime now = Mono.Now; seq++; bool whole = true; List<string> none = new List<string>(); List<AutoRow> left = new List<AutoRow>(); long bytes = 0; Stack<string> todo = new Stack<string>(); todo.Push("");
+            while (todo.Count > 0 && !stop)
+            {
+                string d = todo.Pop(); int count = 0; int e = Win.Each(d.Length == 0 ? set.Folder : Win.Join(set.Folder, d), delegate(byte[] b, int at, int chars, uint attr, uint tag, long size, long time)
+                {
+                    count++; string n = Win.Str(b, at, chars), rel = d.Length == 0 ? n : d + "\\" + n; if ((attr & 0x400) != 0 && (tag & 0x20000000) != 0) { if (left.Count < 200) left.Add(Stands(rel, "This is a link to another place. It is not followed.")); return !stop; } if ((attr & 16) != 0) { todo.Push(rel); return !stop; }
+                    Track k; if (!tracks.TryGetValue(rel, out k)) { k = new Track(); k.Size = -1; tracks[rel] = k; lock (gate) k.Eager = eager.Remove(rel); } if (k.Size != size || k.Time != time) { k.Size = size; k.Time = time; k.Since = changedAt = now; k.Next = default(DateTime); k.Rounds = k.No = 0; k.Why = ""; k.Zip = k.Held = false; }
+                    k.Seq = seq; bytes += size; if (k.Why.Length > 0 && left.Count < 200) left.Add(Stands(rel, k.Why)); return !stop;
+                });
+                if (e != 0 && d.Length == 0) { Unwatch(); awayWhy = e == 2 || e == 3 ? "The folder is not there: " + set.Folder + ". Continues when it is back." : "The folder cannot be reached: " + set.Folder + ". " + Win.Text(e).TrimEnd('.') + ". Continues when it is back."; lookedAt = Mono.Now; lookMs = 1; return false; }
+                if (e != 0 && e != 2 && e != 3) whole = false; else if (count == 0 && d.Length > 0) none.Add(d);
+            }
+            if (whole && !stop) { List<string> gone = null; foreach (KeyValuePair<string, Track> k in tracks) if (k.Value.Seq != seq) { if (gone == null) gone = new List<string>(); gone.Add(k.Key); } if (gone != null) foreach (string g in gone) tracks.Remove(g); }
+            empties = none; stays = left.ToArray(); Waiting = tracks.Count; WaitingBytes = bytes; CountHeld(); Watch(); lookMs = w.Elapsed.TotalMilliseconds; lookedAt = Mono.Now; Version++; return true;
+        }
+        AutoRow Stands(string rel, string why) { AutoRow r = new AutoRow(); r.Name = rel; r.What = why; r.Kind = "wait"; r.Files = 1; r.Path = Win.Join(set.Folder, rel); return r; }
+        // Files that have stood still long enough
+        List<string> Due()
+        {
+            DateTime now = Mono.Now; soonest = DateTime.MaxValue; List<string> l = new List<string>(); foreach (KeyValuePair<string, Track> k in tracks)
+            {
+                Track t = k.Value; DateTime at = t.Since.AddMilliseconds(Partial(k.Key) ? AutoHooks.Part : AutoHooks.Settle); if (t.Next > at) at = t.Next; if (at <= now) l.Add(k.Key); else if (at < soonest) soonest = at;
+            }
+            l.Sort(StringComparer.Ordinal); return l;
+        }
+        // Folders that are empty now, when nothing has happened for a while. Never the watched folder itself, and never a folder with something in it
+        void Tidy()
+        {
+            double still = (Mono.Now - changedAt).TotalMilliseconds; if (still < AutoHooks.Quiet || empties.Count == 0) return; bool all = still > 5.0 * AutoHooks.Quiet; List<string> l = new List<string>(); foreach (string d in empties) for (string x = d; x.Length > 0; x = Win.Parent(x)) if ((all || emptied.Contains(x)) && !l.Contains(x)) l.Add(x); l.Sort(delegate(string a, string b) { return b.Length - a.Length; });
+            foreach (string d in l) { string p = Win.Join(set.Folder, d); if (!Win.IsLink(p) && Win.DeleteDir(p) == 0) emptied.Remove(d); } empties = new List<string>();
+        }
+
+        // ---- is there a PACS that answers
+        bool Reach(out string why)
+        {
+            why = ""; if (!away) return true; why = awayWhy; if (Mono.Now < probeAt) return false; Doing = "Calling the PACS"; string last = "No PACS is chosen"; bool hard = false; foreach (Node n in set.Target.Nodes)
+            {
+                Seat q = Place(n, "Auto send, test"); if (q == null) { if (why.Length == 0) why = "Waiting"; return false; }
+                try { using (Assoc a = new Assoc(n.Host, n.Port, set.Target.Tls, set.Target.Thumb, set.Target.Calling, set.Called, new string[] { "1.2.840.10008.1.1|" + Assoc.ImplicitVr }, Math.Min(30, set.Target.Timeout) * 1000, 1, 8000)) { if (a.Accepts("1.2.840.10008.1.1|" + Assoc.ImplicitVr)) a.Echo(); a.Release(); } if (awayWhy.Length > 0) Tell("info", "The PACS answers again"); away = false; awayWhy = why = ""; return true; }
+                catch (Rejected e) { last = e.Message; hard = e.Permanent; } catch (Exception e) { if (!hard) last = Sender.Clean(e); }
+                finally { q.Leave(); q.Quit(); }
+            }
+            last = last.TrimEnd('.'); if (awayWhy.Length == 0) Tell("warn", last + ". The files stay and wait"); awayWhy = why = hard ? last + ". The files wait. It is tried again every minute." : "The PACS does not answer. The files wait and are sent when it is back. (" + last + ")"; probeAt = Mono.Now.AddMilliseconds(hard ? 2 * AutoHooks.Probe : AutoHooks.Probe); return false;
+        }
+
+        // ---- one batch: open, read, correct, send, write down, move
+        void Batch(List<string> due)
+        {
+            List<string> loose = new List<string>(), zips = new List<string>(); foreach (string s in due) if (tracks[s].Zip) zips.Add(s); else loose.Add(s); bool zip = zips.Count > 0 && (loose.Count == 0 || turn); turn = !zip; List<string> from = zip ? zips : loose, pick = new List<string>(); long sum = 0;
+            foreach (string s in from) { long z = tracks[s].Size; if (pick.Count > 0 && (sum + z > (zip ? 256L << 20 : 4L << 30) || pick.Count >= (zip ? 50 : AutoHooks.Batch))) break; pick.Add(s); sum += z; }
+            more = pick.Count < due.Count; Item[] items = new Item[pick.Count]; Doing = zip ? "Unpacking" : "Reading"; busy = zip ? Last(pick[0]) : ""; State st = null; string copies = Win.Join(Mine, "c"), stage = Win.Join(Mine, "a"), root = zip ? stage : set.Folder; Scanner look = new Scanner(root, set.Home, true, null); cur = look; if (Break()) return;
+            try
+            {
+                Parallel(look, pick.Count, delegate(int i, object bench, byte[] buf) { Item x = Take(pick[i], zip); if (x == null) return; items[i] = x; if (!zip) Read(x, look, bench, buf); else try { x.Hash = Fs.Hash(x.H, buf); } catch (DmException e) { x.Stay = e.Message.TrimEnd('.') + "."; x.StayMs = AutoHooks.Stuck; } });
+                List<Item> all = new List<Item>(); foreach (Item x in items) if (x != null) { if (!zip && x.Zip) { x.T.Zip = true; more = true; x.Dispose(); } else all.Add(x); } if (zip) for (int i = 0; i < all.Count && !look.Stop && !Break(); i++) if (all[i].Stay.Length == 0) Unpack(all[i], Win.Join(stage, i.ToString()), look); if (look.Stop || Break() || all.Count == 0) return; AutoHooks.At("read");
+                foreach (Item x in all) { ulong h; int m, d; x.Yes = seen.Get(Permit(x.Hash), out h, out m, out d) && (m & SeenList.Yes) != 0; } List<Part> go = Match(all); foreach (Item x in all) if (x.Why.Length == 0 && x.Stay.Length == 0 && Early(x)) foreach (Part p in x.Parts) if (p.Why.Length > 0) { x.Stay = "Not complete yet"; x.StayMs = AutoHooks.Grace; go.RemoveAll(delegate(Part q) { return x.Parts.Contains(q); }); break; }
+                foreach (Item x in all) if (x.Stay.Length > 0) { Put(x, "", x.StayMs); }
+                if (go.Count > 0)
+                {
+                    Wipe(Now1); st = new State(Now1, "auto"); Dictionary<Key, Part> by = new Dictionary<Key, Part>(); foreach (Part p in go) by[p.R.Sop] = p; List<Rec> recs = go.ConvertAll(delegate(Part p) { return p.R; }); Sending = recs.Count; SentNow = 0; Version++;
+                    if (!Bar(go, all, root, st)) return; go.RemoveAll(delegate(Part p) { return p.Held || p.Why.Length > 0; }); recs = recs.FindAll(delegate(Rec r) { Part p = by[r.Sop]; return !p.Held && p.Why.Length == 0; }); Sending = recs.Count;
+                    if (recs.Count > 0 && set.Fix && set.Fixes != null && set.Fixes.Any) { if (!Correct(recs, by, root, copies, st)) return; AutoHooks.At("corrected"); } recs = recs.FindAll(delegate(Rec r) { return by[r.Sop].Why.Length == 0; });
+                    foreach (Rec r in recs) { ulong t; Part p = by[r.Sop]; if (twins.TryGetValue(r.Sop, out t) && t == p.Hash) { p.Why = There; p.Had = true; } } recs = recs.FindAll(delegate(Rec r) { return by[r.Sop].Why.Length == 0; });
+                    if (recs.Count > 0) Send(recs, go, root, st); foreach (Part p in go) if (p.Why.Length == 0 && (!p.Held || p.R.Sent)) Judge(p, st); Compare(go, root, st); foreach (Part p in go) if (p.Had && (p.Done || p.Why.Length > 0)) twins.Remove(p.R.Sop);
+                }
+                foreach (Item x in all) foreach (Part p in x.Parts) if (p.First != null) { p.Done = p.First.Done; p.Old = p.First.Old; p.Why = p.First.Why; p.Stay = p.First.Stay; p.Held = p.First.Held; if (p.Done) Note(p); }
+                Whole(go); AutoHooks.At("sent"); foreach (Part p in go) if (p.Done) Note(p); seen.Flush(); AutoHooks.At("seen"); Doing = "Moving"; Settle(all); CountHeld();
+            }
+            finally { Sending = SentNow = 0; Rate = 0; busy = ""; foreach (Item x in items) if (x != null) x.Dispose(); if (st != null) st.Dispose(); Wipe(copies); Wipe(stage); if (!stop) Wipe(Now1); Waiting = tracks.Count; Version++; }
+        }
+        static Key Permit(ulong hash) { Key k = Key.New(); k.Add("sent anyway " + hash.ToString("x16")); return k; }
+        bool Early(Item x) { return !x.T.Eager && (Mono.Now - x.T.Since).TotalMilliseconds < AutoHooks.Grace; }
+        static void Parallel(Scanner look, int n, Action<int, object, byte[]> work)
+        {
+            int at = -1; Exception bad = null; Scanner s = look; Job.All(Math.Min(n, Math.Min(16, Math.Max(2, Math.Min(Speed.Max, 2 * Environment.ProcessorCount)))), delegate(int t) { object bench = s.Bench(); byte[] buf = new byte[1 << 20]; while (!s.Stop && bad == null) { int i = Interlocked.Increment(ref at); if (i >= n) return; try { work(i, bench, buf); } catch (Exception e) { bad = e; } } }); if (bad != null) throw new DmException(bad is DmException ? bad.Message : bad.GetType().Name + ": " + bad.Message);
+        }
+        // Opens a file so that nobody can write to it or take it away. null = not now
+        Item Take(string rel, bool zip)
+        {
+            Track t = tracks[rel]; string p = Win.Join(set.Folder, rel); int e = 0; SafeFileHandle h = Fs.Open(p, 0x80010000, 1, 3, 0x08000000, out e); if (h.IsInvalid)
+            {
+                h.Dispose(); if (e == 2 || e == 3) return null; if (e == 32 || e == 33) { t.Rounds++; t.Why = t.Rounds > 20 ? "Used by another program" : ""; t.Next = changedAt = Mono.Now; t.Next = t.Next.AddMilliseconds(Math.Min(30000, (double)AutoHooks.Settle * Math.Min(10, t.Rounds))); return null; }
+                t.Why = Win.Text(e).TrimEnd('.') + (e == 5 ? ". The program must be allowed to move files here." : "."); t.Next = Mono.Now.AddMilliseconds(AutoHooks.Stuck); return null;
+            }
+            Info i; if (!Fs.Get(h, out i) || i.Size != t.Size || i.Written != t.Time) { h.Dispose(); t.Since = Mono.Now; return null; } Item x = new Item(); x.Rel = rel; x.Path = p; x.T = t; x.H = h; x.Size = i.Size; x.Zip = zip; return x;
+        }
+        static Rec Make(string path, long size, long time) { Rec r = new Rec(); r.Dir = Win.Parent(path); r.Name = Last(path); r.Size = size; r.Time = time; return r; }
+        void Read(Item x, Scanner look, object bench, byte[] buf)
+        {
+            string n = Last(x.Rel); if (x.Size >= 4) { Win.Seek(x.H, 0); Win.Read(x.H, buf, 0, 4); x.Zip = buf[0] == 0x50 && buf[1] == 0x4B && buf[2] == 3 && buf[3] == 4; if (x.Zip) return; } if (Ours(x.Path)) { x.Junk = true; return; }
+            Part p = new Part(); try { x.Hash = p.Hash = Fs.Hash(x.H, buf); } catch (DmException e) { x.Stay = e.Message.TrimEnd('.') + "."; x.StayMs = AutoHooks.Stuck; return; }
+            p.R = Make(x.Path, x.Size, x.T.Time); p.Name = n; if (!look.Check(p.R, bench)) { x.Stay = " "; return; }
+            if (Scanner.Listing(bench) && p.R.Kind != Kind.NotDicom && p.R.Kind != Kind.Empty && p.R.Kind != Kind.NoAccess) { x.Junk = true; x.Skip = ListWhy; return; } bool hollow = p.R.Ok && Scanner.Hollow(bench); if (p.R.Ok && !hollow) { x.Parts.Add(p); return; } string why = hollow ? HollowWhy : p.R.Why ?? p.R.What; if (p.R.Kind == Kind.NoAccess) { x.Stay = why.TrimEnd('.') + "."; x.StayMs = AutoHooks.Stuck; return; }
+            // It may be a file that is not completely copied, so it gets some more time
+            int grace = p.R.Kind == Kind.NotDicom ? AutoHooks.Soon : AutoHooks.Grace; if (!x.T.Eager && (Mono.Now - x.T.Since).TotalMilliseconds < grace) { x.Stay = " "; x.StayMs = (int)Math.Max(1, grace - (Mono.Now - x.T.Since).TotalMilliseconds); return; } if (Useless(n) && (p.R.Kind == Kind.NotDicom || p.R.Kind == Kind.Empty)) { x.Junk = true; x.Skip = JunkWhy; return; } x.Why = p.R.Kind == Kind.NotDicom ? "Not a DICOM file" : (p.R.Kind == Kind.Empty ? "The file is empty" : why.TrimEnd('.'));
+        }
+
+        // ---- archives. They can come from anybody: the names are made safe, and size, depth and room have limits
+        void Unpack(Item x, string dir, Scanner look)
+        {
+            long sum = 0; busy = Last(x.Rel); try { Unpack(x, x.Path, dir, "", 1, look, ref sum); } catch (DmException e) { string t = e.Message.TrimEnd('.'); if (++x.T.Rounds > 3) x.Why = "It could not be unpacked: " + t; else { x.Stay = t + "."; x.StayMs = AutoHooks.Stuck; } return; } if (look.Stop || x.Stay.Length > 0) return;
+            if (x.Why.Length > 0) { if (Early(x) && x.Why.IndexOf("password", StringComparison.Ordinal) < 0) { x.Why = ""; x.Stay = " "; x.StayMs = AutoHooks.Grace; } return; } if (x.Parts.Count == 0) x.Why = "No images in the archive"; AutoHooks.At("unpacked");
+        }
+        void Unpack(Item x, string file, string dir, string name, int depth, Scanner look, ref long sum)
+        {
+            string say = name.Length > 0 ? name.TrimEnd('\\') + ": " : ""; FixJob j = new FixJob("zip", new List<Rec>(new Rec[] { Make(file, 0, 0) }), Win.Parent(file), dir, false); j.Layout = "source"; string held = Run(j), why = ""; string line; while (j.Log.TryDequeue(out line)) if (line.StartsWith("error|", StringComparison.Ordinal)) { why = line.Substring(6); if (why.StartsWith(file + ": ", StringComparison.OrdinalIgnoreCase)) why = why.Substring(file.Length + 2); }
+            if (j.Error.Length > 0) why = j.Error; if (Break()) { look.Stop = true; return; } if (held.Length > 0) { x.Stay = "Waits for room. " + held; x.StayMs = 10 * AutoHooks.Stuck; return; }
+            if (j.Failed > 0 || j.Error.Length > 0)
+            {
+                int k = why.IndexOf(" GB and there is not enough room", StringComparison.Ordinal); if (k > 0) { long gb; string g = why.Substring(0, k); g = g.Substring(g.LastIndexOf(' ') + 1); if (long.TryParse(g, out gb) && gb > (x.Size >> 30) * 100 + 100) { x.Why = say + "The archive claims to hold " + gb.ToString("N0", CultureInfo.InvariantCulture) + " GB, and that is far more than its size"; return; } x.Stay = "Waits for room. " + why.TrimEnd('.') + "."; x.StayMs = 10 * AutoHooks.Stuck; return; }
+                if (why.StartsWith(Win.Text(112), StringComparison.Ordinal)) { x.Stay = "Waits for room. The disk is full."; x.StayMs = 10 * AutoHooks.Stuck; return; } x.Why = say + (why.Length > 0 ? why.TrimEnd('.') : "The archive could not be unpacked"); return;
+            }
+            if (!Win.Exists(dir)) return; List<string> l = Files.Tree(dir, delegate() { return look.Stop; }); Part[] parts = new Part[l.Count]; long[] sizes = new long[l.Count]; Parallel(look, l.Count, delegate(int i, object bench, byte[] buf)
+            {
+                int e; Info f; string n = Last(l[i]); using (SafeFileHandle h = Win.OpenRead(l[i], out e)) { if (h.IsInvalid || !Fs.Get(h, out f)) throw new DmException(Win.Text(e) + ": " + l[i]); sizes[i] = f.Size; Part p = new Part(); p.Hash = Fs.Hash(h, buf); p.R = Make(l[i], f.Size, f.Written); p.Name = name + EditJob.Rel(dir, l[i]); if (!look.Check(p.R, bench)) return; Kind k = p.R.Kind; if (k == Kind.NoAccess) throw new DmException((p.R.Why ?? "It cannot be read") + ": " + l[i]); if (k == Kind.NotDicom || k == Kind.Empty)
+                {
+                    if (Useless(n)) return; if (k == Kind.Empty) { if (!Likely(n)) return; p.Why = "The file is empty"; parts[i] = p; return; } int got; string kind; using (SafeFileHandle h2 = Win.OpenRead(l[i], out e)) { if (h2.IsInvalid) throw new DmException(Win.Text(e) + ": " + l[i]); got = Win.Read(h2, buf, 0, 512); } kind = Archive(buf, got); if (kind.Length > 0) p.Why = "An archive of another kind (" + kind + "). Unpack it by hand"; else if (Likely(n)) p.Why = "Not a DICOM file, but it has a name like an image"; else return; parts[i] = p; return;
+                }
+                if (k != Kind.Zip && Scanner.Listing(bench)) return; if (k != Kind.Ok) p.Why = (p.R.Why ?? p.R.What).TrimEnd('.'); else if (Scanner.Hollow(bench)) p.Why = HollowWhy; parts[i] = p; }
+            });
+            if (look.Stop) return; for (int i = 0; i < l.Count; i++) sum += sizes[i]; if (sum > x.Size * 1100 + (1 << 20)) { x.Why = "The archive holds far more than an honest one can"; return; }
+            for (int i = 0; i < l.Count; i++)
+            {
+                Part p = parts[i]; if (p == null) { x.Others++; continue; } if (p.R.Kind != Kind.Zip) { x.Parts.Add(p); continue; } if (depth >= AutoHooks.Deep) { x.Why = p.Name + ": Archives lie in archives more than " + AutoHooks.Deep + " deep. Unpack it by hand"; return; }
+                Unpack(x, l[i], Win.Join(Win.Parent(dir), Last(dir) + "-" + i), p.Name + "\\", depth + 1, look, ref sum); if (look.Stop || x.Why.Length > 0 || x.Stay.Length > 0) return; Win.Delete(l[i]);
+            }
+        }
+        // Runs a job as a part of the batch. "" or what it waited for in vain
+        string Run(Job j)
+        {
+            Job was = cur; cur = j; j.Start(); System.Diagnostics.Stopwatch w = null; string held = ""; while (j.Running) { if (Break()) j.Stop = true; string s = j.Wait; if (s.Length == 0) w = null; else if (w == null) w = System.Diagnostics.Stopwatch.StartNew(); else if (w.ElapsedMilliseconds > AutoHooks.Stuck && held.Length == 0) { held = s; j.Stop = true; } Thread.Sleep(15); } cur = was; return held;
+        }
+
+        // ---- the same image twice, and different images with the same ID. Nothing is sent when it is not certain which one is right
+        List<Part> Match(List<Item> all)
+        {
+            Dictionary<Key, Part> first = new Dictionary<Key, Part>(); Dictionary<Part, Item> of = new Dictionary<Part, Item>(); List<Part> go = new List<Part>(); const string two = "Another image has the same ID but other content. Nobody knows which one is right";
+            foreach (Item x in all) if (x.Why.Length == 0 && x.Stay.Length == 0) foreach (Part p in x.Parts)
+            {
+                of[p] = x; if (p.Why.Length > 0) continue; Part f; if (!first.TryGetValue(p.R.Sop, out f)) { first[p.R.Sop] = p; continue; } if (f.Hash == p.Hash) { p.First = f; continue; }
+                Item y = of[f]; if (y != x && x.Yes && y.Yes) { x.Stay = " "; x.StayMs = 1; continue; } if (y != x && x.Yes) { f.Why = two; first[p.R.Sop] = p; continue; } if (y != x && y.Yes) { p.Why = two; continue; } p.Why = f.Why = y == x ? "The archive has two different images with the same ID. Unpack it and keep the right one" : two;
+            }
+            foreach (Item x in all) if (x.Why.Length == 0 && x.Stay.Length == 0) foreach (Part p in x.Parts)
+            {
+                if (p.Why.Length > 0 || p.First != null) continue; ulong h; int m, d; if (seen.Get(p.R.Sop, out h, out m, out d))
+                {
+                    if (h == p.Hash && (m & SeenList.Open) != 0) { p.Done = p.Known = true; continue; }
+                    if (h != p.Hash) { if (!x.Yes) { p.Why = "Another image with the same ID but other content was sent " + new DateTime(2020, 1, 1).AddDays(d).ToString("d MMMM yyyy", CultureInfo.InvariantCulture); continue; } p.R.Change(Rec.Twins, Rec.Twins); }
+                }
+                go.Add(p);
+            }
+            return go;
+        }
+        // True = go on. False = nothing may be sent now
+        bool Correct(List<Rec> recs, Dictionary<Key, Part> by, string root, string copies, State st)
+        {
+            Doing = "Correcting"; EditJob e = new EditJob(recs, set.Fixes.Rules, set.Fixes.Clinic, root, copies, false, false, st); e.AllRules = true; string held = Run(e); if (Break()) return false; if (held.Length > 0 || e.Error.Length > 0) { until = Mono.Now.AddMilliseconds(2 * AutoHooks.Stuck); blockWhy = (held.Length > 0 ? held : e.Error).TrimEnd('.') + "."; Tell("warn", "Nothing could be corrected. " + blockWhy); return false; }
+            Dictionary<string, string> why = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); string line; while (e.Log.TryDequeue(out line)) { int i = line.IndexOf(": ", 9 < line.Length ? 9 : 0, StringComparison.Ordinal); if (line.StartsWith("error|", StringComparison.Ordinal) && i > 6) why[line.Substring(6, i - 6)] = line.Substring(i + 2); }
+            foreach (Rec r in recs) if (r.Need) { string s; by[r.Sop].Why = "It could not be corrected" + (why.TryGetValue(r.Path, out s) ? ": " + s.TrimEnd('.') : ""); } return true;
+        }
+        static Target Copy(Target a, long[] used) { Target t = new Target(); t.Calling = a.Calling; t.Thumb = a.Thumb; t.Tls = a.Tls; t.Timeout = a.Timeout; t.Retries = a.Retries; t.Connections = a.Connections; t.MaxPerSecond = a.MaxPerSecond; t.Share = a.Share; t.Window = a.Window; t.Press = a.Press; t.PressTs = a.PressTs; t.RetrySeconds = Math.Min(a.RetrySeconds, Math.Max(1, AutoHooks.Probe / 1000)); t.EndMinutes = Math.Min(a.EndMinutes, AutoHooks.Give / 60000.0); foreach (Node n in a.Nodes) t.Nodes.Add(Node.Make(n.Host, n.Port, n.Weight, n.MaxPerSecond, n.MaxGbDay, n.DayBytes)); return t; }
+        void Send(List<Rec> recs, List<Part> parts, string root, State st)
+        {
+            Doing = "Sending"; Target t = Copy(set.Target, null); seats = t.Nodes.ConvertAll(delegate(Node n) { return Sit(n, "Auto send"); }).ToArray(); try { Send(recs, parts, root, st, t); }
+            finally { Job j = cur; if (j is Sender && j.Running) { j.Stop = true; j.Join(60000); } foreach (Seat q in seats) { while (q.Open > 0) q.Leave(); q.Quit(); } seats = new Seat[0]; }
+        }
+        void Send(List<Rec> recs, List<Part> parts, string root, State st, Target t)
+        {
+            Sender s = new Sender(t, recs, new Dictionary<string, string>(StringComparer.Ordinal), set.Called, root, st); Job was = cur; cur = s; long[] had = t.Nodes.ConvertAll(delegate(Node n) { return n.DayBytes; }).ToArray(); Share(t, had); if (Break()) return; s.Remarks = new ConcurrentDictionary<Rec, KeyValuePair<int, string>>();
+            // Asked before every image. Watched, further down, writes the reasons down
+            State main = set.Main; if (main != null) { Dictionary<Rec, ulong> sums = new Dictionary<Rec, ulong>(); foreach (Part p in parts) sums[p.R] = p.Hash; s.Bar = delegate(Rec r) { string w = main.Shuts; if (w.Length > 0) return w; ulong h; bool wait, same; sums.TryGetValue(r, out h); return main.Bars(r.Sop, h, out wait, out same); }; } AutoHooks.At("sending"); s.Start(); System.Diagnostics.Stopwatch down = null, note = System.Diagnostics.Stopwatch.StartNew(); string line; bool full = false; System.Diagnostics.Stopwatch eye = System.Diagnostics.Stopwatch.StartNew(); trouble = ""; long had1 = -1; System.Diagnostics.Stopwatch still = null;
+            while (s.Running)
+            {
+                Share(t, had); if (Break()) s.Stop = true; if (eye.ElapsedMilliseconds > 200) { if (!Watched(parts, st)) s.Stop = true; eye = System.Diagnostics.Stopwatch.StartNew(); } SentNow = s.Done; Rate = s.Rate; bool none = t.Nodes.Count > 0, day1 = none; foreach (Node n in t.Nodes) { none &= n.Down; day1 &= n.MaxGbDay > 0 && n.DayBytes >= n.MaxGbDay * 1e9; } if (!none) down = null; else if (down == null) down = System.Diagnostics.Stopwatch.StartNew(); else if (down.ElapsedMilliseconds > AutoHooks.Away) { away = true; awayWhy = "The PACS does not answer. The files wait and are sent when it is back. (" + t.Nodes[0].Message + ")"; probeAt = Mono.Now.AddMilliseconds(AutoHooks.Probe); s.Stop = true; }
+                if (day1) { full = true; s.Stop = true; } bool ill = false; foreach (Node n in t.Nodes) ill |= n.Trouble && !n.Down; long good = s.Done - s.Failed; if (!ill || good != had1) { still = null; had1 = good; } else if (still == null) still = System.Diagnostics.Stopwatch.StartNew(); else if (still.ElapsedMilliseconds > 1.5 * AutoHooks.Give) { foreach (Node n in t.Nodes) if (n.Message.Length > 0) trouble = n.Message; s.Stop = true; } if (none) Mind("wait", "The PACS does not answer. It is tried again."); else if (Mood == "wait") Mind("run", "Running");
+                // Long batches are written down on the way, so that a stop does not mean that all of it is sent again
+                if (note.ElapsedMilliseconds > 5000) { foreach (Part p in parts) if (p.R.Sent && !p.R.Kept) Note(p); seen.Flush(); note = System.Diagnostics.Stopwatch.StartNew(); } while (s.Log.TryDequeue(out line)) Pass(line); Thread.Sleep(20);
+            }
+            Watched(parts, st); SortedDictionary<int, int> codes = new SortedDictionary<int, int>(); Dictionary<int, string> texts = new Dictionary<int, string>(); foreach (Part p in parts) { KeyValuePair<int, string> k; if (!s.Remarks.TryGetValue(p.R, out k)) continue; p.Remark = k.Key.ToString("X4"); int c0; codes.TryGetValue(k.Key, out c0); codes[k.Key] = c0 + 1; if (!texts.ContainsKey(k.Key) || texts[k.Key].Length == 0) texts[k.Key] = k.Value ?? ""; }
+            foreach (KeyValuePair<int, int> c in codes) Tell("warn", "The PACS saved " + c.Value.ToString("N0", CultureInfo.InvariantCulture) + (c.Value == 1 ? " image" : " images") + " with a remark, " + Remark(c.Key) + (texts[c.Key].Length > 0 ? ": " + texts[c.Key] : ""));
+            cur = was; while (s.Log.TryDequeue(out line)) Pass(line); for (int i = 0; i < t.Nodes.Count; i++) { long d = t.Nodes[i].DayBytes; long g = d >= had[i] ? d - had[i] : d; lock (gate) { if (i < used.Length) used[i] += g; } if (i < set.Target.Nodes.Count) set.Target.Nodes[i].DayBytes = d; } if (full) { until = Mono.Now.Add(DateTime.Today.AddDays(1) - DateTime.Now); blockWhy = "The limit for today is reached. Continues tomorrow."; }
+            if (s.Error.Length > 0 && !s.Stop) { until = Mono.Now.AddMilliseconds(2 * AutoHooks.Stuck); blockWhy = s.Error.TrimEnd('.') + ". The files wait."; }
+        }
+        // Lines about single images are left out: they are in the list with the reason
+        void Pass(string line) { if (line.IndexOf(set.Folder, StringComparison.OrdinalIgnoreCase) >= 0 || line.IndexOf(Mine, StringComparison.OrdinalIgnoreCase) >= 0) return; int i = line.IndexOf('|'); if (i > 0) Tell(line.Substring(0, i), line.Substring(i + 1)); }
+        static string Remark(int code) { return code.ToString("X4") + (code == 0xB000 ? " (it changed some values)" : code == 0xB006 ? " (it left some values out)" : code == 0xB007 ? " (the values do not fit the kind of image)" : ""); }
+        // Bytes sent today to each server since the last question, for the limit that all parts of the program share
+        public long[] TakeUsed() { lock (gate) { long[] u = used; used = new long[u.Length]; return u; } }
+        void Note(Part p) { if (p.Noted || p.Known) return; p.Noted = true; seen.Set(p.R.Sop, p.Hash, SeenList.Open); }
+        static bool Closed(string why) { foreach (string s in new string[] { "The PACS does not know the AE title", "The PACS does not accept the AE title", "The PACS does not support this program", "The PACS refused the connection", "The PACS has too many connections", "The PACS is busy" }) if (why.StartsWith(s, StringComparison.Ordinal)) return true; return false; }
+        // What the answer means for the file: Done, a problem of the image (Why), or something that has nothing to do with the image (Stay)
+        void Judge(Part p, State st)
+        {
+            Rec r = p.R; string why = st.WhyBad(r); if (r.Kept || State.IsDoubt(why)) { p.Why = There; p.Had = true; twins[r.Sop] = p.Hash; return; } if (r.Sent) { p.Done = true; return; } if (r.Need) { p.Why = "It could not be corrected"; return; }
+            if (!r.Error) { p.Stay = " "; return; } if (Closed(why)) { p.Stay = why; if (until < Mono.Now) { until = Mono.Now.AddMilliseconds(2 * AutoHooks.Stuck); blockWhy = why.TrimEnd('.') + ". The files wait. It is tried again."; Tell("warn", blockWhy); } return; }
+            if (why.StartsWith("The PACS ", StringComparison.Ordinal)) p.Why = why; else { p.Stay = why.Length > 0 ? why : " "; }
+        }
+        // 0111 only says that the PACS has an image with this ID, not that it is this one. So it is fetched and compared with what was sent. Only the same content is handled, everything else is a problem
+        // twins: what the PACS answered so for, and what could not be compared yet. Next time it is only fetched, not sent again
+        readonly Dictionary<Key, ulong> twins = new Dictionary<Key, ulong>();
+        const string There = "The PACS already has an image with this ID";
+        void Compare(List<Part> go, string root, State st)
+        {
+            List<Part> l = go.FindAll(delegate(Part p) { return p.Why == There; }); if (l.Count == 0) return; Doing = "Comparing"; string dir = Win.Join(Mine, "b"); byte[] buf = new byte[1 << 20]; Dictionary<string, List<KeyValuePair<Part, Picture>>> by = new Dictionary<string, List<KeyValuePair<Part, Picture>>>(StringComparer.Ordinal);
+            foreach (Part p in l)
+            {
+                Head h = new Head(); string path = st.PathOf(p.R, root); if (path == null || h.Load(path) != Kind.Ok) { p.Why = There + ", and the file could not be read again to compare"; continue; } Picture x = new Picture(); x.Sop = h.Str(0x00080018); x.Cls = h.Str(0x00080016); x.Series = h.Str(0x0020000E); string study = h.Str(0x0020000D), k = study + "|" + x.Series;
+                if (study.Length == 0 || x.Series.Length == 0) { p.Why = There + ", and it cannot be fetched to compare: the file has no study or series ID"; continue; } List<KeyValuePair<Part, Picture>> g; if (!by.TryGetValue(k, out g)) by[k] = g = new List<KeyValuePair<Part, Picture>>(); g.Add(new KeyValuePair<Part, Picture>(p, x));
+            }
+            Target t = set.Target; int node = 0; Fetcher f = null; Seat q = null; try
+            {
+                foreach (KeyValuePair<string, List<KeyValuePair<Part, Picture>>> g in by) for (int i = 0; i < g.Value.Count; i += 50)
+                {
+                    List<KeyValuePair<Part, Picture>> some = g.Value.GetRange(i, Math.Min(50, g.Value.Count - i)); Dictionary<string, string> got = new Dictionary<string, string>(StringComparer.Ordinal), no = new Dictionary<string, string>(StringComparer.Ordinal); string away = "", why = "";
+                    for (int tries = 0; tries < t.Nodes.Count && !Break(); tries++)
+                    {
+                        away = ""; try
+                        {
+                            if (f == null) { Source s = new Source(); Node n = t.Nodes[node]; q = Place(n, "Auto send, compare"); if (q == null) break; s.Host = n.Host; s.Port = AutoHooks.Ask > 0 ? AutoHooks.Ask : n.Port; s.Called = set.Called; s.Calling = t.Calling; s.Tls = t.Tls; s.Thumb = t.Thumb; s.Timeout = t.Timeout; s.Get = true; f = new Fetcher(s, Break); f.Begin(dir); }
+                            f.Saved = delegate(Order o, Got x) { lock (got) got[x.Sop] = Win.Join(dir, x.Path); }; foreach (KeyValuePair<string, string> m in f.Only(g.Key.Substring(0, g.Key.IndexOf('|')), some.ConvertAll(delegate(KeyValuePair<Part, Picture> x) { return x.Value; })).Missing) no[m.Key] = m.Value; break;
+                        }
+                        catch (ServerAway e) { away = e.Message; } catch (DmException e) { why = e.Message; break; } if (f != null) f.Dispose(); f = null; if (q != null) { q.Leave(); q.Quit(); q = null; } node = (node + 1) % t.Nodes.Count;
+                    }
+                    foreach (KeyValuePair<Part, Picture> x in some)
+                    {
+                        Part p = x.Key; string path, w; if (got.TryGetValue(x.Value.Sop, out path)) { try { w = Differ(st.PathOf(p.R, root), path, buf); } catch (DmException e) { w = "it could not be compared: " + e.Message.TrimEnd('.'); } if (w.Length == 0) { p.Why = ""; p.Done = p.Old = true; } else p.Why = There + ", and " + w; Win.Delete(path); continue; }
+                        if (Break()) { p.Why = ""; p.Stay = " "; continue; } if (away.Length > 0) { p.Why = ""; p.Stay = There + ", and it could not be fetched to compare: " + away.TrimEnd('.') + "."; continue; } if (!no.TryGetValue(x.Value.Sop, out w)) w = why; p.Why = There + ", and it could not be fetched to compare" + (w.Length > 0 ? ": " + w.TrimEnd('.') : "");
+                    }
+                }
+            }
+            finally { if (f != null) f.Dispose(); if (q != null) { q.Leave(); q.Quit(); } Wipe(dir); }
+        }
+        // Values that a PACS may add by itself: where it can be fetched from. Private values may be added too
+        static bool Added(uint tag) { return tag == 0x00080054 || tag == 0x00080056 || tag == 0x00080001 || (tag >> 16 & 1) == 1; }
+        static string Name(Head h, int i) { string n = Tags.Name(h.E[i].Tag); return n.Length > 0 ? n : Tags.Show(h.E[i].Tag); }
+        static int Size(Head h, int i) { int n = h.E[i].Len == 0xFFFFFFFF ? h.E[i].End - h.E[i].Val : (int)h.E[i].Len; return n; }
+        static int Trim(Head h, int i) { int n = Size(h, i), a = h.E[i].Val; if (n > 0 && (h.B[a + n - 1] == 0 || h.B[a + n - 1] == 32) && h.VrOf(i) != "SQ") n--; return n; }
+        // "" = every value and every pixel of a is in b too, and b says nothing more. Whether the values are written with or without their kind (implicit, explicit) does not matter
+        internal static string Differ(string a, string b, byte[] buf)
+        {
+            Head x = new Head(), y = new Head(); if (x.Load(a) != Kind.Ok || y.Load(b) != Kind.Ok) return "it could not be compared"; const string plain = "|1.2.840.10008.1.2|1.2.840.10008.1.2.1|"; bool form = x.Ts == y.Ts || plain.Contains("|" + x.Ts + "|") && plain.Contains("|" + y.Ts + "|"); if (!form || x.Big != y.Big || x.Deflated != y.Deflated) return "it cannot be compared, because the PACS has it in another form";
+            for (int i = 0; i < x.Count; i++)
+            {
+                uint t = x.E[i].Tag; if (t >> 16 == 2 || (t & 0xFFFF) == 0 || t >> 16 == 0x7FE0) continue; int j = y.Find(t); if (j < 0) { if (Size(x, i) == 0) continue; return "its content is different: " + Name(x, i); } int n = Trim(x, i), m = Trim(y, j); bool same = n == m; for (int k = 0; same && k < n; k++) same = x.B[x.E[i].Val + k] == y.B[y.E[j].Val + k]; if (same) continue;
+                if (x.VrOf(i) == "SQ" && x.Explicit != y.Explicit) return "it cannot be compared, because the PACS has it in another form"; return "its content is different: " + Name(x, i);
+            }
+            for (int j = 0; j < y.Count; j++) { uint t = y.E[j].Tag; if (t >> 16 == 2 || (t & 0xFFFF) == 0 || t >> 16 == 0x7FE0 || Size(y, j) == 0 || Added(t) || x.Find(t) >= 0) continue; return "its content is different: " + Name(y, j); }
+            if (x.PixelPos < 0 != y.PixelPos < 0) return "its content is different: the image itself"; if (x.PixelPos < 0) return ""; if (x.PixelLen != y.PixelLen) return "its content is different: the image itself"; int e;
+            using (SafeFileHandle p = Win.OpenRead(a, out e)) using (SafeFileHandle q = Win.OpenRead(b, out e))
+            {
+                if (p.IsInvalid || q.IsInvalid) return "it could not be compared"; long n = x.PixelLen; if (x.Deflated) { if (x.N - x.PixelPos != y.N - y.PixelPos) return "its content is different: the image itself"; for (int i = 0; i < x.N - x.PixelPos; i++) if (x.B[x.PixelPos + i] != y.B[y.PixelPos + i]) return "its content is different: the image itself"; return ""; }
+                if (x.PixelLen == 0xFFFFFFFF) { n = Win.Size(p) - x.PixelPos; if (n != Win.Size(q) - y.PixelPos) return "its content is different: the image itself"; } else { n = Math.Min(n, Win.Size(p) - x.PixelPos); if (n > Win.Size(q) - y.PixelPos) return "its content is different: the image itself"; } return Fs.Equal(p, x.PixelPos, q, y.PixelPos, n, buf) ? "" : "its content is different: the image itself";
+            }
+        }
+        // When the PACS refuses everything it is most likely the PACS that has a problem. Then the files wait a few rounds before they are called problems
+        void Whole(List<Part> go)
+        {
+            int ok = 0, no = 0; foreach (Part p in go) if (p.Done) ok++; else if (p.Why.StartsWith("The PACS ", StringComparison.Ordinal) && !p.Had) no++; if (ok > 0) refusal = ""; inRow = ok > 0 ? 0 : inRow + no; string why = trouble; trouble = ""; if (ok > 0 && why.Length == 0 || ok == 0 && (inRow < 20 || no == 0) && why.Length == 0) return;   // inRow: also when the images come a few at a time
+            foreach (Part p in go) if (!p.Done && !p.Had && (ok == 0 || p.Why.Length == 0) && (p.Why.Length == 0 || p.Why.StartsWith("The PACS ", StringComparison.Ordinal))) { if (p.Why.Length > 0) why = p.Why; p.Refused = true; p.Stay = p.Why.Length > 0 ? p.Why : why; p.Why = ""; } string old = refusal; refusal = "The PACS refuses the images. They wait and are tried again. (" + why.TrimEnd('.') + ")"; if (old.Length == 0) Tell("warn", refusal);
+        }
+
+        // ---- the files are moved
+        void Put(Item x, string why, int ms) { x.T.Why = why.Trim(); x.T.Next = Mono.Now.AddMilliseconds(ms); }
+        void Settle(List<Item> all)
+        {
+            string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); List<Item> ok = new List<Item>(), bad = new List<Item>(); List<Part> closed = new List<Part>(); foreach (Item x in all)
+            {
+                x.T.Held = false; if (x.Stay.Length > 0) { Put(x, x.Stay, Math.Max(1, x.StayMs)); continue; } Part hold = x.Parts.Find(delegate(Part p) { return p.Held && !p.Done; }); if (hold != null) { x.T.Held = true; Put(x, hold.Stay, AutoHooks.Look * new int[] { 1, 4, 20, 80 }[Math.Min(3, x.T.No++)]); continue; } int no = 0; string first = "", stay = null; foreach (Part p in x.Parts) if (!p.Done) { if (p.Why.Length > 0) { if (no++ == 0) first = p.Why; } else stay = p.Stay; }
+                if (stay != null && x.Parts.Exists(delegate(Part p) { return p.Refused; })) { if (++x.T.No <= AutoHooks.Rounds) { Put(x, "", AutoHooks.Stuck * new int[] { 2, 10, 30, 60, 120 }[Math.Min(5, x.T.No) - 1]); continue; } stay = null; foreach (Part p in x.Parts) if (p.Refused) { p.Why = p.Stay; if (no++ == 0) first = p.Why; } else if (!p.Done && p.Why.Length == 0) stay = p.Stay; } if (stay != null) { bool own = stay.Trim().Length > 0 && !Closed(stay) && until < Mono.Now; if (own && ++x.T.Rounds > 3) { no++; first = stay.Trim(); foreach (Part p in x.Parts) if (!p.Done && p.Why.Length == 0) p.Why = first; } else { Put(x, own ? stay : "", own ? AutoHooks.Stuck * x.T.Rounds : 0); continue; } }
+                if (no > 0) x.Why = x.Zip ? no.ToString("N0", CultureInfo.InvariantCulture) + " of " + x.Parts.Count.ToString("N0", CultureInfo.InvariantCulture) + (x.Parts.Count == 1 ? " image" : " images") + " not sent. " + first : first; string err, to;
+                lock (moving)
+                {
+                    AutoHooks.At("moving"); if (x.Why.Length > 0) { to = Move(x.H, x.Path, set.Problems, x.Rel, out err); if (to.Length > 0) { AutoHooks.At("problem"); WriteWhy(to, x); } } else to = Move(x.H, x.Path, Win.Join(set.Handled, today), x.Rel, out err);
+                }
+                x.Dispose(); if (to.Length == 0) { Put(x, (x.Why.Length > 0 || x.Junk ? "" : "Sent, but ") + "it cannot be moved. " + err.TrimEnd('.') + ".", AutoHooks.Stuck); continue; } AutoHooks.At("moved");
+                tracks.Remove(x.Rel); for (string d = Win.Parent(x.Rel); d.Length > 0; d = Win.Parent(d)) if (!emptied.Add(d)) break; if (x.Why.Length > 0) { bad.Add(x); Trouble(to, x.Why, x.Parts.Count, DateTime.Now); } else { ok.Add(x); foreach (Part p in x.Parts) if (p.First == null) closed.Add(p); }
+            }
+            foreach (Part p in closed) seen.Set(p.R.Sop, p.Hash, 0); Remember(ok, bad); seen.Flush();
+        }
+        // Gives the open file its new place. A name that is taken is never used. Returns the new path, "" when it did not work
+        static string Move(SafeFileHandle h, string from, string basis, string rel, out string err)
+        {
+            err = ""; bool forgot = false; for (int g = 1; g < 100; g++)
+            {
+                string to = Win.Join(g == 1 ? basis : basis + " (" + g + ")", rel); for (int nr = 1; ; nr++)
+                {
+                    string c = Fs.NumberedPath(to, nr); int e; if (Win.Exists(c)) continue; try { Win.MakeDir(Win.Parent(c)); } catch (DmException x) { e = x.Code; if (e == 3 || e == 267 || e == 183) { Win.ForgetFolders(); if (!forgot) { forgot = true; nr--; continue; } break; } err = x.Message; return ""; }
+                    e = TestHooks.FarDisk ? 17 : Fs.RenameWait(h, c, false); if (e == 0) return c; if (e == 80 || e == 183 || e == 5 && Win.Exists(c)) continue; if (e == 3 || e == 267) { Win.ForgetFolders(); if (!forgot) { forgot = true; nr--; continue; } break; } if (e != 17) { err = Win.Text(e); return ""; }
+                    try { using (Tray w = new Tray()) if (!Fs.CopyFile(from, c, false, true, false, w)) continue; } catch (DmException x) { err = x.Message; return ""; } e = Eraser.Remove(h); if (e == 0) return c; Win.Delete(c); err = Win.Text(e); return "";
+                }
+            }
+            err = "The folder has a file with the name of a folder"; return "";
+        }
+        const string Head1 = "DICOM Migrator, Auto send"; static string WhyName(string p) { string n = Last(p); if (n.Length > 240) n = n.Substring(0, 240); return Win.Join(Win.Parent(p), n + ".why.txt"); }
+        // The small text file beside a problem. Only a text file that the program made is ever replaced or removed
+        static bool Ours(string p) { if (!p.EndsWith(".why.txt", StringComparison.OrdinalIgnoreCase)) return false; string[] l = Top(p); return l.Length > 0 && l[0] == Head1; }
+        static string[] Top(string p) { int e; byte[] b = new byte[4096]; using (SafeFileHandle h = Win.OpenRead(p, out e)) { if (h.IsInvalid) return new string[0]; try { int n = Win.Read(h, b, 0, b.Length); return Encoding.UTF8.GetString(b, 0, n).TrimStart('\uFEFF').Split(new string[] { "\r\n" }, StringSplitOptions.None); } catch (DmException) { return new string[0]; } } }
+        void WriteWhy(string to, Item x)
+        {
+            StringBuilder b = new StringBuilder(Head1 + "\r\nReason: " + x.Why.Replace('\r', ' ').Replace('\n', ' ') + ".\r\nImages: " + x.Parts.Count + "\r\nFile: " + Last(to) + "\r\nWhen: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + "\r\n\r\nThe file was not changed. Correct what is wrong and choose Try again in the program, or put the file in the folder again.\r\n"); if (x.Zip && x.Parts.Count > 0) { b.Append("Only what has not been sent is sent the next time.\r\n\r\n"); int n = 0; foreach (Part p in x.Parts) if (!p.Done && ++n <= 200) b.Append(p.Name + ": " + p.Why + "\r\n"); if (n > 200) b.Append("and " + (n - 200) + " more\r\n"); }
+            string w = WhyName(to); try { if (Win.Exists(w)) { if (!Ours(w)) return; Win.Delete(w); } using (NewFile f = new NewFile(Fs.Tmp(w, ".dmtmp"), 0)) { byte[] t = Encoding.UTF8.GetBytes("\uFEFF" + b); f.Write(t, t.Length); f.TryName(w, false); } } catch (DmException e) { Tell("warn", "The reason could not be saved: " + e.Message); }
+        }
+
+        // ---- problems
+        void Trouble(string path, string why, long images, DateTime at) { AutoRow r = new AutoRow(); r.Rel = path.Substring(set.Problems.TrimEnd('\\').Length + 1 <= path.Length && Win.Inside(path, set.Problems) ? set.Problems.TrimEnd('\\').Length + 1 : 0); r.What = why.TrimEnd('.'); r.Images = images; r.At = at; r.Path = path; lock (gate) { issues.Add(r); Problems = issues.Count; } Version++; }
+        // The list is what is in the folder, also when somebody has put files there or taken them away
+        void ListProblems()
+        {
+            listedAt = Mono.Now; if (!Win.Exists(set.Problems)) { lock (gate) { if (issues.Count > 0) Version++; issues.Clear(); Problems = 0; } return; } System.Diagnostics.Stopwatch w = System.Diagnostics.Stopwatch.StartNew(); lock (moving)
+            {
+                List<string> l = Files.Tree(set.Problems, delegate() { return stop; }); if (stop) return; HashSet<string> notes = new HashSet<string>(StringComparer.OrdinalIgnoreCase); Dictionary<string, AutoRow> old = new Dictionary<string, AutoRow>(StringComparer.OrdinalIgnoreCase); lock (gate) foreach (AutoRow r in issues) old[r.Path] = r; List<AutoRow> now = new List<AutoRow>(); foreach (string p in l) if (p.EndsWith(".why.txt", StringComparison.OrdinalIgnoreCase) && Ours(p)) notes.Add(p); HashSet<string> need = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string p in l)
+                {
+                    if (notes.Contains(p) || p.EndsWith(".dmtmp", StringComparison.OrdinalIgnoreCase)) continue; need.Add(WhyName(p)); AutoRow r; if (!old.TryGetValue(p, out r)) { r = new AutoRow(); r.Path = p; r.Rel = EditJob.Rel(set.Problems, p); r.What = "The reason was not saved. Try again"; string n = WhyName(p); if (notes.Contains(n)) foreach (string s in Top(n)) { long c; DateTime d; if (s.StartsWith("Reason: ", StringComparison.Ordinal)) r.What = s.Substring(8).TrimEnd('.'); else if (s.StartsWith("Images: ", StringComparison.Ordinal) && long.TryParse(s.Substring(8), out c)) r.Images = c; else if (s.StartsWith("When: ", StringComparison.Ordinal) && DateTime.TryParseExact(s.Substring(6), "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out d)) r.At = d; } } now.Add(r);
+                }
+                foreach (string n in notes) if (!need.Contains(n)) Win.Delete(n);   // the file it was about has been taken away
+                lock (gate) { if (now.Count != issues.Count) Version++; issues.Clear(); issues.AddRange(now); Problems = now.Count; }
+            }
+            if (w.ElapsedMilliseconds > 1000) listedAt = listedAt.AddSeconds(Math.Min(3600, w.Elapsed.TotalSeconds * 50));
+        }
+        static string Lead(string rel) { int i = rel.IndexOf('\\'); return i < 0 ? "" : rel.Substring(0, i); }
+        // Many files of one folder with the same reason are one row
+        public AutoRow[] Issues(int most)
+        {
+            Dictionary<string, AutoRow> by = new Dictionary<string, AutoRow>(StringComparer.Ordinal); List<AutoRow> o = new List<AutoRow>(); lock (gate) foreach (AutoRow r in issues)
+            {
+                string lead = Lead(r.Rel), k = lead + "|" + r.What; AutoRow g; if (!by.TryGetValue(k, out g)) { g = new AutoRow(); g.Rel = r.Rel; g.Name = r.Rel; g.What = r.What; g.Kind = "bad"; g.Path = r.Path; g.Rels = new List<string>(); by[k] = g; o.Add(g); } g.Rels.Add(r.Rel); g.Files++; g.Images += r.Images; if (r.At > g.At) g.At = r.At; if (g.Files == 2 && lead.Length > 0) g.Path = Win.Join(set.Problems, lead); if (g.Files > 1) g.Name = (lead.Length > 0 ? lead + ", " : "") + g.Files.ToString("N0", CultureInfo.InvariantCulture) + " files";
+            }
+            List<AutoRow> all = new List<AutoRow>(); foreach (AutoRow g in o) { if (g.Files > 1 && g.Files <= 5) { lock (gate) foreach (AutoRow r in issues) if (Lead(r.Rel) == Lead(g.Rel) && r.What == g.What) { AutoRow s = new AutoRow(); s.Rel = s.Name = r.Rel; s.What = r.What; s.Kind = "bad"; s.Path = r.Path; s.Images = r.Images; s.Files = 1; s.At = r.At; s.Rels = new List<string>(new string[] { r.Rel }); all.Add(s); } } else all.Add(g); if (all.Count >= most) break; }
+            all.Sort(delegate(AutoRow a, AutoRow b) { int c = b.At.CompareTo(a.At); return c != 0 ? c : string.CompareOrdinal(a.Name, b.Name); }); List<AutoRow> top = new List<AutoRow>(stays); top.AddRange(all); if (top.Count > most) top.RemoveRange(most, top.Count - most); return top.ToArray();
+        }
+        public int Standing { get { return stays.Length; } }
+        // Puts problems back in the folder, so they are sent once more. row null = all of them. anyway: also when another image with the same ID has been sent. Run it as a job, never on the thread of the window
+        public int Again(AutoRow row, bool anyway)
+        {
+            List<string> rels = new List<string>(); if (row != null) { if (row.Rels != null) rels.AddRange(row.Rels); } else lock (gate) foreach (AutoRow r in issues) rels.Add(r.Rel); int n = 0; AutoSet s = set; SeenList list = seen; byte[] buf = new byte[1 << 20]; foreach (string rel in rels)
+            {
+                if (stop) break; lock (moving)
+                {
+                    string p = Win.Join(s.Problems, rel); if (!Win.Exists(p) || Ours(p)) continue; int e; string to = "", err; using (SafeFileHandle h = Fs.Open(p, 0x80010000, 1, 3, 0, out e))
+                    {
+                        if (h.IsInvalid) { Tell("warn", Win.Text(e) + ": " + p); continue; } if (anyway) { list.Set(Permit(Fs.Hash(h, buf)), 1, SeenList.Yes); list.Flush(); } AutoHooks.At("again"); string want = Win.Join(s.Folder, rel); lock (gate) eager.Add(rel); to = Move(h, p, s.Folder, rel, out err); if (to.Length == 0) { Tell("warn", err + ": " + p); continue; } if (!string.Equals(to, want, StringComparison.OrdinalIgnoreCase)) lock (gate) { eager.Remove(rel); if (Win.Inside(to, s.Folder)) eager.Add(EditJob.Rel(s.Folder, to)); }
+                    }
+                    string w = WhyName(p); if (Ours(w)) Win.Delete(w); for (string d = Win.Parent(p); d.Length > s.Problems.TrimEnd('\\').Length && !Win.IsLink(d); d = Win.Parent(d)) if (Win.DeleteDir(d) != 0) break; n++; lock (gate) { issues.RemoveAll(delegate(AutoRow r) { return string.Equals(r.Path, p, StringComparison.OrdinalIgnoreCase); }); Problems = issues.Count; } Version++;
+                }
+            }
+            lock (gate) if (until > default(DateTime) && blockWhy.StartsWith("The PACS", StringComparison.Ordinal)) until = default(DateTime); Look(); return n;
+        }
+
+        // ---- what has been handled. The list is saved, so it is there after a restart
+        string LatestFile { get { return Win.Join(set.Home, "latest.txt"); } }
+        void Recall()
+        {
+            HandledImages = HandledFiles = 0; day = DateTime.Today; string[] l = new string[0]; try { if (File.Exists(LatestFile)) l = File.ReadAllLines(LatestFile); } catch (Exception) { } foreach (string s in l) { string[] p = s.Split('\t'); DateTime at; long im, fi; if (p.Length != 6 || !DateTime.TryParseExact(p[0], "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) || !long.TryParse(p[1], out im) || !long.TryParse(p[2], out fi)) continue; Row(at, im, fi, p[3], p[4], p[5]); }
+            if (l.Length > 20000) try { string[] keep = new string[5000]; Array.Copy(l, l.Length - 5000, keep, 0, 5000); DateTime t0 = DateTime.Today; List<string> k = new List<string>(); string mark = t0.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); for (int i = 0; i < l.Length - 5000; i++) if (l[i].StartsWith(mark, StringComparison.Ordinal)) k.Add(l[i]); k.AddRange(keep); Saver.Write(LatestFile, string.Join("\r\n", k) + "\r\n"); } catch (Exception) { }
+        }
+        // Rows of the same folder with the same result become one when they follow each other
+        void Row(DateTime at, long images, long files, string kind, string name, string what)
+        {
+            lock (gate)
+            {
+                if (kind == "ok" && at.Date == day) { HandledImages += images; HandledFiles += files; } AutoRow r = null; string key = kind + "|" + name + "|" + what; for (int i = latest.Count - 1; i >= 0 && i >= latest.Count - 8; i--) if (latest[i].Key == key && (at - latest[i].At).TotalMinutes < 10 && (name.EndsWith("\\", StringComparison.Ordinal) || name.Length == 0)) { r = latest[i]; latest.RemoveAt(i); break; }
+                if (r == null) { r = new AutoRow(); r.Key = key; r.Kind = kind; r.What = what; } r.At = at; r.Images += images; r.Files += files; string n = name.TrimEnd('\\'); r.Name = name.Length == 0 ? r.Files.ToString("N0", CultureInfo.InvariantCulture) + (r.Files == 1 ? " file" : " files") : n; latest.Add(r); if (latest.Count > 1200) latest.RemoveRange(0, 200);
+            }
+        }
+        void Remember(List<Item> ok, List<Item> bad)
+        {
+            Dictionary<string, long[]> n = new Dictionary<string, long[]>(StringComparer.Ordinal); List<string> order = new List<string>(); int single = 0; foreach (Item x in ok) if (!x.Zip && x.Rel.IndexOf('\\') < 0) single++; int alone = 0; foreach (Item x in bad) if (x.Rel.IndexOf('\\') < 0) alone++;
+            foreach (List<Item> l in new List<Item>[] { ok, bad }) foreach (Item x in l)
+            {
+                if (x.Junk && x.Skip.Length == 0 && x.Why.Length == 0) continue; long old = 0, fixedN = 0, said = 0; string code = ""; foreach (Part p in x.Parts) { if (p.Old) old++; if (p.R.Changed) fixedN++; if (p.Remark.Length > 0) { said++; if (code.IndexOf(p.Remark, StringComparison.Ordinal) < 0) code += (code.Length > 0 ? ", " : "") + p.Remark; } } string what = x.Why.Length > 0 ? x.Why : x.Junk ? x.Skip : (old == x.Parts.Count ? "Already in the PACS" : (fixedN > 0 ? "Sent, corrected" : "Sent") + (old > 0 ? ". " + old.ToString("N0", CultureInfo.InvariantCulture) + " were already in the PACS" : "")) + (x.Others > 0 ? ". " + x.Others.ToString("N0", CultureInfo.InvariantCulture) + (x.Others == 1 ? " other file inside" : " other files inside") : "") + (said > 0 ? ". The PACS had a remark (" + code + ")" : "");
+                string name = Lead(x.Rel); name = x.Zip ? x.Rel : (name.Length > 0 ? name + "\\" : ((x.Why.Length > 0 ? alone : single) > 5 ? "" : x.Rel)); string k = (x.Why.Length > 0 ? "bad" : "ok") + "\t" + name.Replace('\t', ' ') + "\t" + what.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' '); long[] c; if (!n.TryGetValue(k, out c)) { n[k] = c = new long[2]; order.Add(k); } c[0] += x.Parts.Count; c[1]++;
+            }
+            DateTime at = DateTime.Now; at = new DateTime(at.Year, at.Month, at.Day, at.Hour, at.Minute, at.Second); StringBuilder b = new StringBuilder(); foreach (string k in order) { string[] p = k.Split('\t'); long[] c = n[k]; Row(at, c[0], c[1], p[0], p[1], p[2]); b.Append(at.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "\t" + c[0] + "\t" + c[1] + "\t" + k + "\r\n"); }
+            if (b.Length > 0) try { File.AppendAllText(LatestFile, b.ToString(), new UTF8Encoding(false)); } catch (Exception) { }
+            long im = 0; foreach (Item x in ok) im += x.Parts.Count; int skip = ok.FindAll(delegate(Item x) { return x.Junk && x.Skip.Length > 0; }).Count; if (skip > 0) Tell("info", skip.ToString("N0", CultureInfo.InvariantCulture) + (skip == 1 ? " file that is not an image" : " files that are not images") + " moved to " + set.Handled + " without being sent"); if (im > 0) Tell("info", im.ToString("N0", CultureInfo.InvariantCulture) + (im == 1 ? " image" : " images") + " sent and moved to " + set.Handled); if (bad.Count > 0) Tell("warn", bad.Count.ToString("N0", CultureInfo.InvariantCulture) + (bad.Count == 1 ? " file" : " files") + " moved to " + set.Problems + ". " + bad[0].Why); Version++;
+        }
+        public AutoRow[] Latest(int most) { lock (gate) { List<AutoRow> l = new List<AutoRow>(); for (int i = latest.Count - 1; i >= 0 && l.Count < most; i--) l.Add(latest[i]); return l.ToArray(); } }
+        public string Busy { get { return busy; } }
+
+        // ---- cleaning. Old days in Handled, only when the user has chosen that, and only folders that have the name of a day
+        void Clean()
+        {
+            if (paused || set.KeepDays <= 0 || cleaned != default(DateTime) && (Mono.Now - cleaned).TotalHours < 1) return; cleaned = Mono.Now; if (!Clock()) return; DateTime last = DateTime.Today.AddDays(-set.KeepDays); foreach (string d in Old(set.Handled, last)) { if (stop) return; long n = Count(d); Wipe(d); if (!Win.Exists(d)) Tell("info", "Deleted " + n.ToString("N0", CultureInfo.InvariantCulture) + " handled files older than " + set.KeepDays + " days: " + d); }
+        }
+        // Is the date of the computer to be trusted? A clock that is wrong would make new files old. After a jump of more than a week nothing is deleted until the next day has come
+        bool Clock()
+        {
+            DateTime today = DateTime.Today, was = today, from = today; string f = Win.Join(set.Home, "clock.txt"); try { if (File.Exists(f)) { string[] l = File.ReadAllText(f).Trim().Split(' '); if (l.Length != 2 || !Day(l[0], out was) || !Day(l[1], out from)) { was = today; from = today.AddDays(1); } } } catch (Exception) { return false; }
+            List<string> late = Old(set.Handled, DateTime.MaxValue).FindAll(delegate(string d) { DateTime x; return Day(Last(d).Substring(0, 10), out x) && x > today.AddDays(1); }); bool ok = late.Count == 0; if (Math.Abs((today - was).TotalDays) > 7 || today < was.AddDays(-1) || from > today.AddDays(1)) from = today.AddDays(1); if (today < from) ok = false;
+            try { Saver.Write(f, Text(today) + " " + Text(from)); } catch (Exception) { return false; } string say = ok ? "" : late.Count > 0 ? "Handled has a day that has not come yet, " + Last(late[0]) + ". The date of the computer may be wrong, so no old files are deleted" : "The date of the computer has changed much since the last time. No old files are deleted before tomorrow"; if (say.Length > 0 && say != clockWhy) Tell("warn", say); clockWhy = say; return ok;
+        }
+        string clockWhy = ""; static string Text(DateTime d) { return d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); } static bool Day(string s, out DateTime d) { return DateTime.TryParseExact(s, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d); }
+        public static List<string> Old(string handled, DateTime before)
+        {
+            List<string> l = new List<string>(); if (handled.Length < 4 || !Win.Exists(handled)) return l; Win.List(handled, delegate(FindData x) { DateTime d; string n = x.Name; if ((x.Attr & 16) == 0 || (x.Attr & 0x400) != 0 || n.Length < 10 || !DateTime.TryParseExact(n.Substring(0, 10), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d) || n.Length > 10 && !(n.StartsWith(n.Substring(0, 10) + " (", StringComparison.Ordinal) && n.EndsWith(")", StringComparison.Ordinal))) return; if (d < before) l.Add(Win.Join(handled, n)); }); return l;
+        }
+        static long Count(string dir) { long n = 0; Win.List(dir, delegate(FindData x) { if ((x.Attr & 16) != 0) { if ((x.Attr & 0x400) == 0) n += Count(Win.Join(dir, x.Name)); } else n++; }); return n; }
+        // Deletes a folder that belongs to the program. Links are removed, never followed
+        static void Wipe(string dir)
+        {
+            if (!Win.Exists(dir)) return; if (Win.IsLink(dir)) { Win.DeleteDir(dir); return; } List<FindData> l = new List<FindData>(); Win.List(dir, delegate(FindData x) { l.Add(x); }); foreach (FindData x in l) { string p = Win.Join(dir, x.Name); if ((x.Attr & 16) == 0) Win.Delete(p); else if ((x.Attr & 0x400) != 0) Win.DeleteDir(p); else Wipe(p); } for (int i = 0; i < 5; i++) { int e = Win.DeleteDir(dir); if (e != 145 && e != 32 && e != 5) break; Thread.Sleep(20 << i); } Win.ForgetFolders();
+        }
+    }
+
+    // Copies what was dropped on the page into the watched folder. The originals stay. Every file gets its name first when it is complete, and nothing is overwritten
+    public sealed class AutoDrop : Job
+    {
+        readonly string[] from; readonly string to; public long Files; public AutoDrop(string[] from, string to) { this.from = from; this.to = to; Title = "Copying to the folder"; }
+        protected override void Run()
+        {
+            List<string[]> l = new List<string[]>(); foreach (string p0 in from) { string p = p0.TrimEnd('\\'); if (Dm.Files.In(p, to) || Dm.Files.In(to, p)) throw new DmException("This is in the folder already, or the folder is in it: " + p); if (Directory.Exists(p)) { string n = Fresh(p.Substring(p.LastIndexOf('\\') + 1).Replace(":", "")); foreach (string f in Dm.Files.Tree(p.Length == 2 ? p + "\\" : p, delegate() { return Stop; })) l.Add(new string[] { f, Win.Join(Win.Join(to, n), EditJob.Rel(p, f)) }); } else if (Win.Exists(p)) l.Add(new string[] { p, Win.Join(to, p.Substring(p.LastIndexOf('\\') + 1)) }); }
+            Total = l.Count; Room room = new Room(this, to); using (Tray w = new Tray()) foreach (string[] x in l)
+            {
+                if (Stop) return; Now = x[0]; try { Info i; int e = Fs.Stat(x[0], out i); if (e != 0) throw new DmException(Win.Text(e)); room.Take(i.Size); Win.MakeDir(Win.Parent(x[1])); for (int nr = 1; ; nr++) if (Fs.CopyFile(x[0], Fs.NumberedPath(x[1], nr), false, false, false, w)) break; Files++; Bytes += i.Size; } catch (Halt) { return; } catch (DmException e) { if (Failed++ < 100) Log.Enqueue("error|" + x[0] + ": " + e.Message); if (Error.Length == 0) Error = Win.Exists(to) ? "" : "The folder cannot be reached: " + to; if (Error.Length > 0) return; } Done++;
+            }
+        }
+        // A folder with the same name as before does not mix with the one that is there
+        string Fresh(string n) { if (n.Length == 0) n = "Disk"; for (int i = 1; ; i++) { string x = i == 1 ? n : n + "_" + i; if (!Win.Exists(Win.Join(to, x))) return x; } }
+    }
+    // The list of problems and trying them again, away from the thread of the window
+    public sealed class AutoWork : Job
+    {
+        readonly AutoLane lane; readonly AutoRow row; readonly bool again, anyway; public AutoRow[] Rows = new AutoRow[0]; public int Count;
+        public AutoWork(AutoLane lane) { this.lane = lane; Title = "Reading the problems"; } public AutoWork(AutoLane lane, AutoRow row, bool anyway) { this.lane = lane; this.row = row; this.anyway = anyway; again = true; Title = "Trying again"; }
+        protected override void Run() { if (again) Count = lane.Again(row, anyway); else Rows = lane.Issues(300); }
     }
 }
 namespace Dm
@@ -12426,18 +13444,18 @@ namespace Dm
         readonly string source; readonly List<string> mine = new List<string>(); readonly ConcurrentDictionary<string, int> seen = new ConcurrentDictionary<string, int>(StringComparer.Ordinal); public Ground(string source) { this.source = source; }
         public void Add(string dir)
         {
-            if (source.Length > 0 && (Files.In(dir, source) || Files.In(source, dir))) throw new DmException("The server that is cloned is only read. Choose a folder that is not in it: " + dir); lock (mine) if (!mine.Contains(dir)) mine.Add(dir);
+            if (source.Length > 0 && (Files.In(dir, source) || Files.In(source, dir))) throw new DmException("The server that is backed up is only read. Choose a folder that is not in it: " + dir); lock (mine) if (!mine.Contains(dir)) mine.Add(dir);
         }
         // A name says nothing about where a folder really is: a link in the folders of the clone can lead into the source. So every folder on the way down is looked at, and again after half a second
         void Straight(string dir, string root)
         {
-            dir = dir.TrimEnd('\\'); int t; if (seen.TryGetValue(dir, out t) && unchecked((uint)(Environment.TickCount - t)) < 500) return; if (dir.Length <= root.Length) { if (source.Length > 0 && (Files.In(root, source) || Files.In(source, root))) throw new DmException("This folder leads to the server that is cloned, which is only read. Nothing is changed there: " + root); dir = root; }
+            dir = dir.TrimEnd('\\'); int t; if (seen.TryGetValue(dir, out t) && unchecked((uint)(Environment.TickCount - t)) < 500) return; if (dir.Length <= root.Length) { if (source.Length > 0 && (Files.In(root, source) || Files.In(source, root))) throw new DmException("This folder leads to the server that is backed up, which is only read. Nothing is changed there: " + root); dir = root; }
             else { Straight(Win.Parent(dir), root); if (Win.IsLink(dir)) throw new DmException("This folder is a link to another place, so nothing is changed there. Remove the link or choose another folder: " + dir); if (!Win.Exists(dir)) return; } if (seen.Count > 20000) seen.Clear(); seen[dir] = Environment.TickCount;
         }
         // The file is a link to another file, so it is no copy. Files that the server has packed (deduplication) look like links but are not
         public static bool Linked(string p) { if (!Win.IsLink(p)) return false; string a = Win.Real(p), d = Win.Real(Win.Parent(p)); return a.Length == 0 || d.Length == 0 || !string.Equals(a, Win.Join(d, p.Substring(p.LastIndexOf('\\') + 1)), StringComparison.OrdinalIgnoreCase); }
         void Check(string p) { Check(p, false); }
-        void Check(string p, bool itself) { string at = null; bool ok = false; lock (mine) foreach (string m in mine) if (Win.Inside(p, m)) { ok = true; if (at == null || m.Length < at.Length) at = m; } if (!ok || ("\\" + p + "\\").IndexOf("\\..\\", StringComparison.Ordinal) >= 0 || source.Length > 0 && Win.Inside(p, source)) throw new DmException("This is not a folder of the clone, so nothing is changed there: " + p); Straight(itself ? p : Win.Parent(p), at.TrimEnd('\\')); }
+        void Check(string p, bool itself) { string at = null; bool ok = false; lock (mine) foreach (string m in mine) if (Win.Inside(p, m)) { ok = true; if (at == null || m.Length < at.Length) at = m; } if (!ok || ("\\" + p + "\\").IndexOf("\\..\\", StringComparison.Ordinal) >= 0 || source.Length > 0 && Win.Inside(p, source)) throw new DmException("This is not a folder of the backup, so nothing is changed there: " + p); Straight(itself ? p : Win.Parent(p), at.TrimEnd('\\')); }
         public NewFile New(string tmp, long size) { Check(tmp); return new NewFile(tmp, size); }
         public void Folder(string p) { Check(p, true); Win.MakeDir(p); }
         public int Remove(string p) { Check(p); return Win.Delete(p); }
@@ -12518,7 +13536,7 @@ namespace Dm
         public int Nr; public long First, Last; internal long[] Some; public Phase Phase; public long Files, Bytes;   // Files, Bytes: what is planned. Some: only these, when files are fetched again
         public long Got, GotBytes, Up, UpBytes, Left, LeftBytes, Failed, Changed, Held; public bool Approved; public string Note = "", Waits = "";   // Waits: why the last upload left the whole batch here
           // Got: fetched and checked. Up: confirmed in the new place. Left: still on this computer
-        internal List<CFile> L; internal Ledger Log; internal HashSet<string> Taken; internal HashSet<long> Ready; internal bool Own;   // Own: the status file says that it is of this batch in this clone
+        internal List<CFile> L; internal Ledger Log; internal HashSet<string> Taken; internal HashSet<long> Ready; internal bool Own;   // Own: the status file says that it is of this batch in this backup
           // Ready: things in the list that are done with
         public string Folder { get { return "Batch " + Nr; } }
     }
@@ -12534,7 +13552,7 @@ namespace Dm
     public sealed class Clone : IDisposable
     {
         sealed class Block { public long At, First, N, Bytes, Files; }
-        public readonly string Home; public ClonePlan Plan; Ledger main; readonly List<Block> blocks = new List<Block>(); readonly object gate = new object(); long listEnd; internal readonly List<CloneBatch> All = new List<CloneBatch>(); readonly Dictionary<long, List<MissRow>> misses = new Dictionary<long, List<MissRow>>(); readonly List<string> badDirs = new List<string>(); internal KeyMap Sops;   // Sops: IDs that have been cloned and what they contained
+        public readonly string Home; public ClonePlan Plan; Ledger main; readonly List<Block> blocks = new List<Block>(); readonly object gate = new object(); long listEnd; internal readonly List<CloneBatch> All = new List<CloneBatch>(); readonly Dictionary<long, List<MissRow>> misses = new Dictionary<long, List<MissRow>>(); readonly List<string> badDirs = new List<string>(); internal KeyMap Sops;   // Sops: IDs that have been copied and what they contained
         public long Items, Files, Bytes, Next, Added; public int Round; public double Guess; public bool Listed; public DateTime ListedAt; public string Problem { get { return main.Problem.Length > 0 ? main.Problem : ""; } } public string Damage = "";   // Damage: told once when the clone is opened
         // Guess: seconds that fetching will take, from a short measurement. Round: how many times the server has been listed. Added: new files in the last list
         string ListFile { get { return Win.Join(Home, "list.dat"); } }
@@ -12544,7 +13562,7 @@ namespace Dm
         }
         public static bool Exists(string home) { return System.IO.File.Exists(Win.Join(home, "plan.txt")); }
         // Nothing is saved in the server that is cloned, not even the status
-        void Apart() { if (!Plan.Dicom && Plan.Folder.Length > 0 && Dm.Files.In(Home, Plan.Folder)) throw new DmException("The server that is cloned is only read, but the status of the clone would be saved in it: " + Home); }
+        void Apart() { if (!Plan.Dicom && Plan.Folder.Length > 0 && Dm.Files.In(Home, Plan.Folder)) throw new DmException("The server that is backed up is only read, but the status of the backup would be saved in it: " + Home); }
         public void SavePlan() { Apart(); Plan.Id = Id.ToString(); Plan.Save(Win.Join(Home, "plan.txt")); }
 
         // ---- who the server (F) and the new place (T) are. Half a clone in one PACS and half in another would look complete, so what has been used is remembered
@@ -12565,16 +13583,16 @@ namespace Dm
         // "" or why this may be another one. A PACS can get or lose an address, but one has to be the same. A new clinic is no difference
         internal string Other(char q, string[] now)
         {
-            string[] was; lock (who) who.TryGetValue(q, out was); string what = now[0] == "folder" ? "folder" : "PACS", end = q == 'F' ? " than the one that this clone is made from" : " than the one that this clone uploads to"; if (was == null) return q == 'T' ? Sum("Up") == 0 ? "" : "It is not known where this clone has uploaded, because its status was damaged. This may be another " + what + ": " + Name(now) : Listed ? "It is not known what this clone was made from, because its status was damaged. This may be another " + what + ": " + Name(now) : "";
+            string[] was; lock (who) who.TryGetValue(q, out was); string what = now[0] == "folder" ? "folder" : "PACS", end = q == 'F' ? " than the one that this backup is made from" : " than the one that this backup uploads to"; if (was == null) return q == 'T' ? Sum("Up") == 0 ? "" : "It is not known where this backup has uploaded, because its status was damaged. This may be another " + what + ": " + Name(now) : Listed ? "It is not known what this backup was made from, because its status was damaged. This may be another " + what + ": " + Name(now) : "";
             bool same = was[0] == now[0] && string.Equals(was[1], now[1], now[0] == "folder" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal); if (same && now[0] == "pacs") { same = was[2].Split(' ').Intersect(now[2].Split(' ')).Any(); for (int i = 3; same && i + 1 < now.Length; i += 2) { string a = Ae(was, now[i]); if (a != null && a != now[i + 1]) return "The AE title of " + now[i] + " was " + a + " and is now " + now[i + 1] + ". This may be another PACS" + end; } }
             return same ? "" : "This may be another " + what + end + ". Before: " + Name(was) + ". Now: " + Name(now);
         }
         internal string[] From() { return Plan.Dicom ? new string[] { "pacs", Plan.Server.Called, (Plan.Server.Host + ":" + Plan.Server.Port.ToString(CultureInfo.InvariantCulture)).ToLowerInvariant() } : new string[] { "folder", Plan.Folder.TrimEnd('\\') }; }
-        internal const string Ask = ". Nothing has been done. Confirm that it is the same one, or start a new clone";
+        internal const string Ask = ". Nothing has been done. Confirm that it is the same one, or start a new backup";
 
         // ---- the list
-        internal Key Id;   // of this clone, in all its files
-        void Foreign(string file) { throw new DmException("This file belongs to another clone: " + file + ". Put the right file back, or remove the clone here and start it again"); }
+        internal Key Id;   // of this backup, in all its files
+        void Foreign(string file) { throw new DmException("This file belongs to another backup: " + file + ". Put the right file back, or remove the backup here and start it again"); }
         void Load(string said)
         {
             main.Read(delegate(byte[] b, int n)
@@ -12599,7 +13617,7 @@ namespace Dm
             if (Id.Equals(none)) { if (Listed || All.Count > 0) Foreign(main.File); Id = Key.New(); Id.Add(Guid.NewGuid().ToString("N")); main.Add(delegate(Pen p) { p.Byte('N'); p.Key(Id); }); main.Write(true); } SavePlan();
             if (!Listed) { listEnd = 0; Next = 0; } else if (main.Damaged) More(); Index(); if (!Listed && All.Count > 0) Lost(); if (main.Damaged) foreach (CloneBatch b in All) if (b.Some == null ? b.Last > Items : b.Some.Length > 0 && b.Some.Max() >= Items) Lost(); foreach (CloneBatch b in All) if (b.Phase != Phase.Done) Open(b); if (main.Damaged) { Damage = Hurt; Audit(); if (Listed) { Added = Math.Max(1, Added); main.Add(delegate(Pen p) { PutList(p); p.Byte('H'); }); main.Write(true); } }
         }
-        const string Hurt = "The status of the clone was damaged. What is not certain is fetched and uploaded again. Files that are already in the new place are recognized and not copied twice.";
+        const string Hurt = "The status of the backup was damaged. What is not certain is fetched and uploaded again. Files that are already in the new place are recognized and not copied twice.";
         // The status does not say for certain how long the list is. Every whole part that follows belongs to it: what is there twice or too early does no harm, but what is cut off would be forgotten
         void More() { if (!System.IO.File.Exists(ListFile)) return; using (FileStream f = new FileStream(ListFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096)) { byte[] b = null; int n; f.Position = listEnd; while (f.Position < f.Length && Pen.Next(f, ref b, out n)) listEnd = f.Position; } }
         // The status has a hole. Everything in the list that no batch knows about is put on the list of files to fetch again
@@ -12611,7 +13629,7 @@ namespace Dm
                 List<CFile> l = b.L; if (l == null) { string file = FileOf(b); if (!System.IO.File.Exists(file)) continue; CloneBatch t = new CloneBatch(); t.L = new List<CFile>(); t.Ready = new HashSet<long>(); t.Nr = b.Nr; using (Ledger x = new Ledger(file)) ReadOne(t, x, null); if (!t.Own) continue; l = t.L; }
                 foreach (CFile f in l) if (f != null && !f.Is(CFile.Lost) && f.Item < Items) { if (!Plan.Dicom) { ok[(int)f.Item] = true; continue; } int n; images.TryGetValue(f.Item, out n); images[f.Item] = n + 1; }
             }
-            foreach (long i in misses.Keys) if (i < Items) ok[(int)i] = true; foreach (CloneItem x in Read(0, Math.Min(Next, Items))) { if (ok[(int)x.Nr]) continue; int n; if (x.Study != null && images.TryGetValue(x.Nr, out n) && x.Study.Images > 0 && n >= x.Study.Images) continue; Miss(x.Nr, "Not certain", x.Rel, "The status was damaged, so it is not known whether this was cloned", true); }
+            foreach (long i in misses.Keys) if (i < Items) ok[(int)i] = true; foreach (CloneItem x in Read(0, Math.Min(Next, Items))) { if (ok[(int)x.Nr]) continue; int n; if (x.Study != null && images.TryGetValue(x.Nr, out n) && x.Study.Images > 0 && n >= x.Study.Images) continue; Miss(x.Nr, "Not certain", x.Rel, "The status was damaged, so it is not known whether this was copied", true); }
         }
         internal static string Str(byte[] b, ref int p) { string s = Pack.Get(b, p); p = Pack.Next(b, p); return s; }
         CloneBatch Of(int nr) { return All.Find(delegate(CloneBatch b) { return b.Nr == nr; }); }
@@ -12621,7 +13639,7 @@ namespace Dm
             blocks.Clear(); Items = Files = Bytes = 0; if (!System.IO.File.Exists(ListFile)) { if (listEnd > 0) Lost(); return; }
             using (FileStream f = new FileStream(ListFile, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 4096)) { if (f.Length < listEnd) { Lost(); return; } if (f.Length > listEnd) f.SetLength(listEnd); byte[] h = new byte[40]; for (long at = 0; at < listEnd; ) { f.Position = at; if (f.Read(h, 0, 40) < 40) { Lost(); return; } Note(at, BitConverter.ToInt64(h, 16), BitConverter.ToInt64(h, 24), BitConverter.ToInt64(h, 32)); at += 16 + (uint)BitConverter.ToInt32(h, 4); } }
         }
-        void Lost() { throw new DmException("The list of the clone is damaged: " + ListFile + ". Remove the clone here and start it again. Files that are already in the new place are recognized and not copied twice"); }
+        void Lost() { throw new DmException("The list of the backup is damaged: " + ListFile + ". Remove the backup here and start it again. Files that are already in the new place are recognized and not copied twice"); }
         void Note(long at, long n, long bytes, long files) { Block b = new Block(); b.At = at; b.First = Items; b.N = n; b.Bytes = bytes; b.Files = files; blocks.Add(b); Items += n; Bytes += bytes; Files += files; }
         // Adds to the list. Every part begins with how much there is in it
         internal sealed class Writer : IDisposable
@@ -12686,7 +13704,7 @@ namespace Dm
         internal void Open(CloneBatch b)
         {
             b.L = new List<CFile>(); b.Ready = new HashSet<long>(); b.Taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase); b.Log = new Ledger(FileOf(b)); ReadOne(b, b.Log, null);
-            // The status of another clone or another batch says nothing about these files. It is put aside, and everything in the batch begins again
+            // The status of another backup or another batch says nothing about these files. It is put aside, and everything in the batch begins again
             if (!b.Own) { bool hurt = b.Log.Damaged; b.Log.Dispose(); string file = FileOf(b); if (new FileInfo(file).Length > 0) { System.IO.File.Move(file, file + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".other"); Damage = Hurt; } else { if (hurt || b.Got > 0) Damage = Hurt; System.IO.File.Delete(file); } b.L.Clear(); b.Ready.Clear(); b.Got = 0; b.Log = Fresh(b); b.Phase = Phase.Fetching; b.Approved = false; Save(b); } b.L.RemoveAll(delegate(CFile f) { return f == null; }); long said = b.Got; Count(b); foreach (CFile f in b.L) if (!f.Is(CFile.Lost)) b.Taken.Add(f.Rel);
             if (b.Log.Damaged || b.Phase != Phase.Fetching && b.Got < said) { b.Phase = Phase.Fetching; b.Approved = false; b.Ready.Clear(); Damage = Hurt; Save(b); }   // what is missing in the status is fetched again, the rest is kept
         }
@@ -12700,7 +13718,7 @@ namespace Dm
             b.Log.Add(delegate(Pen p) { p.Byte(op); p.Var((ulong)f.N); if ("CUW".IndexOf(op) >= 0) p.Str(s); if ("CAK".IndexOf(op) >= 0) p.Key(k); });
         }
         internal static void Finished(CloneBatch b, long item) { lock (b) b.Ready.Add(item); b.Log.Add(delegate(Pen p) { p.Byte('S'); p.Var((ulong)item); }); }
-        // The IDs of everything that has been cloned: what a PACS already has from us, and what has been fetched from a PACS
+        // The IDs of everything that has been copied: what a PACS already has from us, and what has been fetched from a PACS
         internal void LoadSops() { if (Sops != null) return; KeyMap m = new KeyMap(true); CloneBatch[] l; lock (gate) l = All.ToArray(); foreach (CloneBatch b in l) { if (b.L != null) { foreach (CFile f in b.L) Learn(m, f); continue; } string file = FileOf(b); if (!System.IO.File.Exists(file)) continue; CloneBatch t = new CloneBatch(); t.L = new List<CFile>(); t.Ready = new HashSet<long>(); t.Nr = b.Nr; using (Ledger x = new Ledger(file)) ReadOne(t, x, null); if (!t.Own) continue; foreach (CFile f in t.L) if (f != null) Learn(m, f); } Sops = m; }
         void Learn(KeyMap m, CFile f) { if (f.Sop.Length > 0 && !f.Is(CFile.Lost) && (Plan.Dicom || f.Is(CFile.Confirmed))) m.Set(Fetcher.KeyOf(f.Sop), (long)f.Sum.A); }
 
@@ -12708,12 +13726,12 @@ namespace Dm
         void Put(MissRow m) { List<MissRow> l; if (!misses.TryGetValue(m.Item, out l)) misses[m.Item] = l = new List<MissRow>(1); l.RemoveAll(delegate(MissRow x) { return x.Path == m.Path; }); l.Add(m); }
         void Drop(long item) { misses.Remove(item); }
         internal void Miss(long item, string what, string path, string why) { Miss(item, what, path, why, false); }
-        void Miss(long item, string what, string path, string why, bool many) { MissRow m = new MissRow(); m.Item = item; m.What = what; m.Path = path; m.Why = why; lock (gate) { Put(m); if (!many && misses.Count > 200000) throw new DmException("More than 200,000 files could not be read. Check the access to the server before the clone goes on. The last answer was: " + why); } main.Add(delegate(Pen p) { p.Byte('X'); p.Var((ulong)item); p.Str(what); p.Str(path); p.Str(why); }); }
+        void Miss(long item, string what, string path, string why, bool many) { MissRow m = new MissRow(); m.Item = item; m.What = what; m.Path = path; m.Why = why; lock (gate) { Put(m); if (!many && misses.Count > 200000) throw new DmException("More than 200,000 files could not be read. Check the access to the server before the backup goes on. The last answer was: " + why); } main.Add(delegate(Pen p) { p.Byte('X'); p.Var((ulong)item); p.Str(what); p.Str(path); p.Str(why); }); }
         internal void Found(long item) { lock (gate) { if (!misses.ContainsKey(item)) return; Drop(item); } main.Add(delegate(Pen p) { p.Byte('G'); p.Var((ulong)item); }); }
         internal bool Missed(long item) { lock (gate) return misses.ContainsKey(item); }
         internal long[] MissItems() { lock (gate) return misses.Keys.OrderBy(delegate(long x) { return x; }).ToArray(); }
         public int MissCount { get { lock (gate) { int n = 0; foreach (List<MissRow> l in misses.Values) n += l.Count; return n; } } } public int BadFolders { get { lock (gate) return badDirs.Count; } }
-        // Everything that is not cloned, with the reason. The list can be long, so at most max rows
+        // Everything that is not copied, with the reason. The list can be long, so at most max rows
         public List<MissRow> Problems(int max)
         {
             List<MissRow> o = new List<MissRow>(); lock (gate)
@@ -12741,7 +13759,7 @@ namespace Dm
     }
 
     // Opens a clone without freezing the window
-    public sealed class CloneOpen : Job { readonly string home; public Clone C; public CloneOpen(string home) { this.home = home; Title = "Opening the clone"; } protected override void Run() { C = new Clone(home, null); } }
+    public sealed class CloneOpen : Job { readonly string home; public Clone C; public CloneOpen(string home) { this.home = home; Title = "Opening the backup"; } protected override void Run() { C = new Clone(home, null); } }
     // Makes the list of everything the server has, or looks for what is new. Nothing is fetched
     public sealed class CloneList : Job
     {
@@ -12754,7 +13772,7 @@ namespace Dm
         {
             string other = Other(); if (other.Length > 0 && !Accept) throw new DmException(other + Clone.Ask); string[] from = c.From(); if (other.Length > 0) c.Meet('F', from);
             bool ok = false, first = !c.Listed; using (w = new Clone.Writer(c)) try { if (c.Listed) known = c.Known(); if (c.Plan.Dicom) Server(); else Folders(); if (!Stop) { w.Flush(); ok = true; } } finally { if (!ok) { w.Dispose(); c.Undo(w.Start); } }
-            CloneHooks.Hit("list"); if (ok) { c.Meet('F', from); Now = "Measuring the speed"; double g = c.Plan.Dicom || !first ? c.Guess : Measure(); if (links > 0) Log.Enqueue("warn|" + links + " links to other folders are not followed"); c.SaveList(c.Round + 1, added, g, bad); if (bad.Count > 0) Log.Enqueue("error|" + bad.Count + " places could not be listed. What is there is not cloned"); Log.Enqueue("info|" + (c.Round == 1 ? "The list has " + c.Items.ToString("N0", CultureInfo.InvariantCulture) + (c.Plan.Dicom ? " studies" : " files") : added.ToString("N0", CultureInfo.InvariantCulture) + " new since the last list")); }
+            CloneHooks.Hit("list"); if (ok) { c.Meet('F', from); Now = "Measuring the speed"; double g = c.Plan.Dicom || !first ? c.Guess : Measure(); if (links > 0) Log.Enqueue("warn|" + links + " links to other folders are not followed"); c.SaveList(c.Round + 1, added, g, bad); if (bad.Count > 0) Log.Enqueue("error|" + bad.Count + " places could not be listed. What is there is not copied"); Log.Enqueue("info|" + (c.Round == 1 ? "The list has " + c.Items.ToString("N0", CultureInfo.InvariantCulture) + (c.Plan.Dicom ? " studies" : " files") : added.ToString("N0", CultureInfo.InvariantCulture) + " new since the last list")); }
         }
         void Server()
         {
@@ -12779,7 +13797,7 @@ namespace Dm
                         }); if (away != null) throw away;
                     }
                 }
-                catch (ServerAway e) { throw new DmException("The server does not answer. " + e.Message + ". Try again when it can be reached"); } w.Put(p, n, b, im); foreach (string s in f.Cut) bad.Add(s + "|The server limits its answers"); string t; while (f.Log.TryDequeue(out t)) Log.Enqueue(t);
+                catch (ServerAway e) { throw new DmException("The server does not answer. " + e.Message + ". Try again when it can be reached"); } w.Put(p, n, b, im); foreach (string s in f.Cut) bad.Add(s + "|The server limits its answers"); foreach (string s in f.Odd) bad.Add(s + "|The study has no valid ID"); string t; while (f.Log.TryDequeue(out t)) Log.Enqueue(t);
             }
         }
         // Folders are listed by several threads. A folder with millions of files is written to the list while it is read, so memory stays flat
@@ -12809,8 +13827,8 @@ namespace Dm
                 flush();
             });
         }
-        // Links are not followed, because they can lead anywhere and in circles. What is behind them is not cloned, and that is said
-        void Links(List<string> l) { foreach (string s in l) { Interlocked.Increment(ref links); if (!o.Own(s)) lock (bad) bad.Add(s + "|This is a link to another place. What is there is not cloned"); } }
+        // Links are not followed, because they can lead anywhere and in circles. What is behind them is not copied, and that is said
+        void Links(List<string> l) { foreach (string s in l) { Interlocked.Increment(ref links); if (!o.Own(s)) lock (bad) bad.Add(s + "|This is a link to another place. What is there is not copied"); } }
         // Reads some files from all over the list for a few seconds, without saving anything
         double Measure()
         {
@@ -12827,7 +13845,7 @@ namespace Dm
         // Fetch: the next batch. Again: files that could not be fetched before. Release: a batch whose files the user wants to remove without an upload
         public bool Fetch, Again; public int Release; public Target Pacs; public Dictionary<string, string> Ae = new Dictionary<string, string>(), Clinic = new Dictionary<string, string>(), Aes = new Dictionary<string, string>(); public string DefaultAe = "", Homes = "", StateName = ""; public State Shared; public string SharedRoot = ""; public SqlFollow Sql; public FetchPace Pace = new FetchPace();   // Shared: the status that the window has open, for the folder SharedRoot
         public volatile string FetchSay = "", UpSay = "", FetchWait = "", UpWait = ""; public long InFiles, InBytes, OutFiles, OutBytes; public readonly Meter In = new Meter(), Out = new Meter(); public CloneBatch FetchAt, UpAt; volatile bool fetching; public long TotalBytes; public int Part;   // Part: a new number when the job begins to count something else
-        public CloneJob(Clone c) { this.c = c; plan = c.Plan; origin = new SourceFolder(plan.Folder); space = plan.Space; Title = "Cloning"; }
+        public CloneJob(Clone c) { this.c = c; plan = c.Plan; origin = new SourceFolder(plan.Folder); space = plan.Space; Title = "Backing up"; }
         bool Off() { return Stop; }
         bool Go() { while (Paused && !Stop) Thread.Sleep(40); return !Stop; }
         // Waits with a reason until ok says yes. False = stopped
@@ -12858,8 +13876,8 @@ namespace Dm
         public string Other() { string s = Release == 0 && (Fetch || Again) ? c.Other('F', c.From()) : ""; return s.Length == 0 && Aims ? c.Other('T', To()) : s; }
         protected override void Run()
         {
-            if (!c.Listed) throw new DmException("Make a list of the server first"); string other = Other(); if (other.Length > 0) { if (!Accept) throw new DmException(other + Clone.Ask); if (Fetch || Again) c.Meet('F', c.From()); if (Aims) c.Meet('T', To()); } if (space.Length < 3) throw new DmException("Choose where the batches are put"); if (!plan.Dicom && Homes.Length > 0 && Files.In(Homes, plan.Folder)) throw new DmException("The server that is cloned is only read, but the status would be saved in it: " + Homes); ground = new Ground(plan.Dicom ? "" : plan.Folder); ground.Add(space); if (plan.To == "folder") { if (plan.ToFolder.Length < 3) throw new DmException("Choose where the files are uploaded"); if (Files.In(plan.ToFolder, space) || Files.In(space, plan.ToFolder)) throw new DmException("The batches and the new place cannot be in each other"); ground.Add(plan.ToFolder); }
-            Win.ForgetFolders(); ground.Folder(space); if (plan.To == "folder" && !Win.Exists(plan.ToFolder)) Win.MakeDir(plan.ToFolder); used = c.Sum("LeftBytes"); floor = Math.Max(TestHooks.DiskFloor, Total2() / 20); if (plan.Dicom || plan.To == "pacs") { Now = "Reading what has been cloned"; c.LoadSops(); Now = ""; }
+            if (!c.Listed) throw new DmException("Make a list of the server first"); string other = Other(); if (other.Length > 0) { if (!Accept) throw new DmException(other + Clone.Ask); if (Fetch || Again) c.Meet('F', c.From()); if (Aims) c.Meet('T', To()); } if (space.Length < 3) throw new DmException("Choose where the batches are put"); if (!plan.Dicom && Homes.Length > 0 && Files.In(Homes, plan.Folder)) throw new DmException("The server that is backed up is only read, but the status would be saved in it: " + Homes); ground = new Ground(plan.Dicom ? "" : plan.Folder); ground.Add(space); if (plan.To == "folder") { if (plan.ToFolder.Length < 3) throw new DmException("Choose where the files are uploaded"); if (Files.In(plan.ToFolder, space) || Files.In(space, plan.ToFolder)) throw new DmException("The batches and the new place cannot be in each other"); ground.Add(plan.ToFolder); }
+            Win.ForgetFolders(); ground.Folder(space); if (plan.To == "folder" && !Win.Exists(plan.ToFolder)) Win.MakeDir(plan.ToFolder); used = c.Sum("LeftBytes"); floor = Math.Max(TestHooks.DiskFloor, Total2() / 20); if (plan.Dicom || plan.To == "pacs") { Now = "Reading what has been copied"; c.LoadSops(); Now = ""; }
             using (new Timer(Tick, null, 300, 300))
             {
                 try
@@ -12918,7 +13936,7 @@ namespace Dm
             // A half file from before
             Sweep(Win.Join(root, ".in"));
         }
-        // Only the half files of this clone, in its own folder for them
+        // Only the half files of this backup, in its own folder for them
         void Sweep(string dir) { if (!Win.Exists(dir)) return; List<string> l = new List<string>(); Win.List(dir, delegate(FindData d) { if (d.Name.EndsWith(".dmtmp", StringComparison.Ordinal)) l.Add(Win.Join(dir, d.Name)); }); foreach (string p in l) for (int i = 0; i < 20; i++) { int e = ground.Remove(p); if (e != 32 && e != 5) break; Thread.Sleep(100); } Win.ForgetFolders(); if (!ground.RemoveEmpty(dir)) Win.ForgetFolders(); }
         string half = "";
 
@@ -13004,7 +14022,7 @@ namespace Dm
         struct FileInfo2 { public readonly long Size; public FileInfo2(string p) { Info i; Size = Fs.Stat(p, out i) == 0 ? i.Size : -1; } }
         [DllImport("kernel32", SetLastError = true)] static extern bool ReadFile(SafeFileHandle h, IntPtr b, int n, out int got, IntPtr o);
         // The checksum of what is on the disk itself, not of what Windows remembers
-        static Key SumOf(string p, Tray w)
+        internal static Key SumOf(string p, Tray w)
         {
             int e; SafeFileHandle h = Fs.Open(p, 0x80000000, 7, 3, 0x28000000, out e); if (h.IsInvalid) { h.Dispose(); h = Win.OpenRead(p, out e); } Summer s = new Summer(); using (h) { if (h.IsInvalid) throw new DmException(Win.Text(e), e); IntPtr m = w.Aligned(); while (true) { int got; if (!ReadFile(h, m, Tray.Block, out got, IntPtr.Zero)) { e = Marshal.GetLastWin32Error(); if (e == 38) break; throw new DmException(Win.Text(e), e); } if (got == 0) break; s.Add(m, got); if (got < Tray.Block) break; } } return s.End();
         }
@@ -13059,7 +14077,7 @@ namespace Dm
         {
             if (plan.To != "pacs") return; string root = Win.Join(space, b.Folder); bool follows = Sql != null && Same(SharedRoot, root) && Same(Sql.Root, root);   // only the archive that is open hears what other computers do
             if (!follows && SqlFollow.Shares(home)) { SqlFollow.Keep(home); throw new BatchWaits(b.Folder + WaitText); } if (SqlHolds.IsFresh(home) || SqlFollow.Waits(home)) throw new BatchWaits(b.Folder + WaitText);
-            if (SharedRoot.Length > 0) { string open = HomeOf(SharedRoot); if (SqlHolds.IsFresh(open) || SqlFollow.Waits(open)) throw new DmException("Nothing is uploaded: what other computers have sent or hold in the open archive has not been read from the database. See Settings, Storage"); }
+            if (SharedRoot.Length > 0) { string open = HomeOf(SharedRoot); if (SqlHolds.IsFresh(open) || SqlFollow.Waits(open)) throw new DmException("Nothing is uploaded: what other computers have sent or hold in the open archive has not been read from the database. See Settings, Index database"); }
             SqlFollow f = Sql; if (f == null) return; if (f.Harm.Length > 0) throw new DmException("Nothing is uploaded: " + f.Harm); bool held; string who = f.MaySend(out held); if (who.Length > 0) throw new DmException(held ? "Nothing is uploaded: " + who + " works with the open archive now" : "Nothing is uploaded: the program is reading from the database what other computers have sent. Try again in a moment");
         }
         const string WaitText = " is not uploaded: what other computers have sent or hold in it has not been read from the database. Open it with Work with this batch, and look at Send"; static bool Same(string a, string b) { return string.Equals(a.TrimEnd('\\'), b, StringComparison.OrdinalIgnoreCase); }
@@ -13069,13 +14087,13 @@ namespace Dm
         public string WaitSay = ""; void Tell() { if (skip.Count == 0) return; List<CloneBatch> l = skip.OrderBy(delegate(CloneBatch b) { return b.Nr; }).ToList(); WaitSay = l[0].Waits + (l.Count > 1 ? ". The same for " + string.Join(", ", l.Skip(1).Select(delegate(CloneBatch b) { return b.Folder; }).ToArray()) : ""); }
         void Upload2(CloneBatch b)
         {
-            if (plan.To == "none") return; Known(b, HomeOf(Win.Join(space, b.Folder))); b.Waits = ""; b.Phase = Phase.Uploading; c.Save(b); c.Sure(b); CloneHooks.Hit("phase"); UpAt = b; string root = Win.Join(space, b.Folder); State own = null; try
+            if (plan.To == "none") return; Known(b, HomeOf(Win.Join(space, b.Folder))); Abroad(b); b.Waits = ""; b.Phase = Phase.Uploading; c.Save(b); c.Sure(b); CloneHooks.Hit("phase"); UpAt = b; string root = Win.Join(space, b.Folder); State own = null; try
             {
                 UpSay = "Looking for changes"; State st = null; string home = HomeOf(root); if (Shared != null && string.Equals(SharedRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase)) st = Shared; else if (plan.To == "pacs" || Directory.Exists(home) && (System.IO.File.Exists(Win.Join(home, "edited.dat")) || System.IO.File.Exists(Win.Join(home, State.HideName)) || Directory.GetFiles(home, "status-*.dat").Length > 0)) st = own = new State(home, StateName.Length > 0 ? StateName : "clone"); if (st != null && st.Problem.Length > 0) throw new DmException(st.Problem);
                 List<CFile> l; lock (b) l = b.L.Where(delegate(CFile f) { return f.Here; }).ToList(); Catalog cat = null; Dictionary<string, Rec> recs = new Dictionary<string, Rec>(StringComparer.OrdinalIgnoreCase);
                 if (st != null && l.Count > 0) { Scanner s = new Scanner(root, home, false, null); s.St = st; Sub(s, false); if (Stop) return; cat = s.Result; foreach (Rec r in cat.Files) if (Win.Inside(r.Path, root)) recs[r.Path.Substring(root.Length + 1)] = r; }
                 UpSay = ""; List<CFile> go = new List<CFile>(), sure = new List<CFile>(), same = new List<CFile>(); Dictionary<Key, CFile> fixd = new Dictionary<Key, CFile>(); b.Held = 0; HashSet<Key> over = new HashSet<Key>(); foreach (CFile f in l) { Rec r; if (recs.TryGetValue(f.Rel, out r) && (r.Size != f.Size || r.Time != f.Time)) over.Add(r.Sop); }
-                string hide = Hidden(root, st); if (hide.Length > 0) Log.Enqueue("warn|" + b.Folder + ": " + hide);
+                int cover = Cover(st); string hide = Hidden(root, st); if (hide.Length > 0) Log.Enqueue("warn|" + b.Folder + ": " + hide);
                 foreach (CFile f in l)
                 {
                     if (hide.Length > 0)
@@ -13092,18 +14110,42 @@ namespace Dm
                         else if (f.Alt.Length > 0) Clone.Mark(b, f, 'O', "", new Key());
                     }
                     if (f.Is(CFile.Confirmed)) { string p = f.Alt.Length > 0 ? f.Alt : Win.Join(root, f.Rel); if (!Win.Exists(Win.Join(root, f.Rel)) || CFile.Version(p).Equals(f.UpKey)) { sure.Add(f); continue; } Clone.Mark(b, f, 'Q', "", new Key()); if (c.Sops != null && !plan.Dicom && f.Sop.Length > 0) lock (c.Sops) c.Sops.Remove(Fetcher.KeyOf(f.Sop)); }   // another version than the one that is confirmed
+                    if (r != null && plan.To == "pacs") { string no = Elsewhere(r, root); if (no.Length > 0) { b.Held++; Clone.Mark(b, f, 'W', no, new Key()); continue; } }
                     go.Add(f);
                 }
-                Remove(b, root, sure); if (plan.To == "folder") ToFolder(b, root, go); else ToPacs(b, root, go, recs, cat, st); if (Stop) return;
+                Remove(b, root, sure); if (plan.To == "folder") ToFolder(b, root, go, st, cover); else ToPacs(b, root, go, recs, cat, st); if (Stop) return;
                 if (same.Count > 0) { List<CFile> gone = new List<CFile>(); Twins(b, root, same, fixd, gone); Remove(b, root, gone); foreach (CFile f in same) if (!f.Is(CFile.Confirmed)) Stay(b, f, "It is a copy of an image that is corrected, but the corrected one is not confirmed in the new place"); } if (Stop) return; c.Count(b); b.Approved = false; if (b.Left == 0) { b.Phase = Phase.Done; ground.RemoveEmpty(root); } else b.Phase = Phase.Rest; c.Save(b); c.Sure(b); CloneHooks.Hit("phase"); Log.Enqueue((b.Left == 0 ? "info|Batch " : "warn|Batch ") + b.Nr + ": " + b.Up.ToString("N0", CultureInfo.InvariantCulture) + " files are confirmed in the new place" + (b.Left > 0 ? ". " + b.Left.ToString("N0", CultureInfo.InvariantCulture) + " are not, and stay on this computer" : " and removed from this computer")); if (b.Phase == Phase.Done) c.Close(b);
             }
             finally { if (own != null) own.Dispose(); UpAt = null; UpSay = ""; }
         }
-        // Is anonymising on for the batch, for another batch of this clone, or in the window? Then a file goes on only as a copy that is anonymised with the choices of its own batch
+        // What is held or corrected in the other DICOM folders of this computer. Only for a PACS: a copy to a disk is a backup, and has everything
+        readonly HoldBook book = new HoldBook(); OpenWaits waits = new OpenWaits(""); string sharedOf = "";
+        bool OpenIs(string root) { return Shared != null && string.Equals(SharedRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase); }
+        HashSet<string> Mates() { HashSet<string> l = new HashSet<string>(StringComparer.OrdinalIgnoreCase); foreach (CloneBatch x in c.Batches) l.Add(HomeOf(Win.Join(plan.Space, x.Folder))); return l; }
+        void Abroad(CloneBatch b)
+        {
+            if (plan.To != "pacs") return; string root = Win.Join(space, b.Folder); HashSet<string> skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase); skip.Add(HomeOf(root)); bool open = Shared != null && SharedRoot.Length > 0; if (open) skip.Add(HomeOf(SharedRoot)); waits = new OpenWaits(open && !OpenIs(root) && Homes.Length > 0 ? HomeOf(SharedRoot) : "");
+            try { book.Read(Homes, skip, Mates(), Off); } catch (Exception e) { if (!(e is DmException || e is IOException || e is UnauthorizedAccessException)) throw; throw new BatchWaits(b.Folder + " is not uploaded: " + e.Message.TrimEnd('.')); }
+            string l = string.Join(", ", book.Others.ToArray()); if (l != sharedOf && l.Length > 0) Log.Enqueue("warn|What other computers have held or corrected in these DICOM folders since they were open here is not known, and is not looked at: " + l); sharedOf = l;
+        }
+        // "" or why this image waits. One that is corrected in the batch goes, unless it is held somewhere else
+        string Elsewhere(Rec r, string root)
+        {
+            bool mine = r.Changed; ulong known = 0; Func<ulong> sum = delegate() { if (known != 0) return known; int e; using (SafeFileHandle h = Win.OpenRead(r.Path, out e)) known = h.IsInvalid ? 1 : Fs.Hash(h, new byte[1 << 18]); return known; }; string s;
+            if (Shared != null && !OpenIs(root)) { bool wait, same; s = Shared.Bars(r.Sop, 0, out wait, out same); if (s.Length > 0 && !wait) s = mine ? "" : Shared.Bars(r.Sop, sum(), out wait, out same); if (s.Length > 0) return "The DICOM folder that is open (" + SharedRoot + ") has this image too. " + s; s = waits.Why(r.Sop); if (s.Length > 0) return s; }
+            return book.Why(r.Sop, mine, sum);
+        }
+        // Anonymise is on in a DICOM folder that has nothing to do with this backup
+        string Veiled() { string m; if (plan.To != "pacs" || Homes.Length == 0 || !Directory.Exists(Homes)) return ""; HashSet<string> no = Mates(); if (Shared != null && SharedRoot.Length > 0) no.Add(HomeOf(SharedRoot)); foreach (string d in Directory.GetDirectories(Homes)) if (!no.Contains(d) && State.HidingAt(d, out m) > 0) return "Anonymise is on in another DICOM folder on this computer: " + FolderHolds.NameOf(d) + ". Open that folder and switch Anonymise off under Change tags"; return ""; }
+        // Is anonymising on for the batch, for another batch of this backup, or in the window? Then a file goes on only as a copy that is anonymised with the choices of its own batch
+        const string OpenHides = "Anonymise is on under Change tags. Open the batch there and save anonymised copies, or switch Anonymise off";
+        // Has Anonymise been switched on, or its choices changed, since the files of the batch were looked at? was: Cover at that time
+        int Cover(State st) { return (st == null ? 0 : st.Hiding) * 4 + (Shared == null ? 0 : Shared.Hiding); }
+        bool Covered(State st, int was) { int n = Cover(st); return n != was && n != 0; }
         string Hidden(string root, State st)
         {
-            if (st != null && st.Hiding > 0) return State.HideWhy; if (Shared != null && Shared.Hiding > 0) return "Anonymise is on under Change tags. Open the batch there and save anonymised copies, or switch Anonymise off";
-            int nr = Plain ? 0 : Sibling(); return nr > 0 ? Other1(nr) : "";
+            if (st != null && st.Hiding > 0) return State.HideWhy; if (Shared != null && Shared.Hiding > 0) return OpenHides;
+            if (Plain) return ""; int nr = Sibling(); return nr > 0 ? Other1(nr) : Veiled();
         }
         // Plain: the user has said yes to upload this as it is, although another batch is anonymised
         public bool Plain; static string Other1(int nr) { return "Anonymise is on for batch " + nr + ". Open this batch too under Change tags and save anonymised copies"; }
@@ -13112,7 +14154,7 @@ namespace Dm
         public string HideText(int nr, out bool ask)
         {
             ask = false; string root = ""; foreach (CloneBatch x in c.Batches) if (x.Nr == nr) root = Win.Join(plan.Space, x.Folder); bool open = root.Length > 0 && Shared != null && string.Equals(SharedRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase); string m; int h = root.Length == 0 ? 0 : open ? Shared.Hiding : State.HidingAt(HomeOf(root), out m);
-            if (h == 1) return "Anonymise is on for this batch, but the anonymised copies are not saved. Nothing is uploaded before that"; if (h == 2) return ""; if (Shared != null && Shared.Hiding > 0) return "Anonymise is on under Change tags, so these files are not uploaded as they are. Open the batch there and save anonymised copies, or switch Anonymise off"; int s = Sibling(); ask = s > 0; return ask ? Other1(s) : "";
+            if (h == 1) return "Anonymise is on for this batch, but the anonymised copies are not saved. Nothing is uploaded before that"; if (h == 2) return ""; if (Shared != null && Shared.Hiding > 0) return "Anonymise is on under Change tags, so these files are not uploaded as they are. Open the batch there and save anonymised copies, or switch Anonymise off"; int s = Sibling(); string v = s > 0 ? Other1(s) : Veiled(); ask = v.Length > 0; return v;
         }
         static bool Bare(string p, State st) { Head h = new Head(); return st.Hiding != 2 || st.Veil.Length == 0 || h.Load(p) != Kind.Ok || h.Str(0x00120063) != st.Veil; }
         string HomeOf(string root) { if (Homes.Length == 0) return Win.Join(Win.Join(c.Home, "state"), root.Substring(root.LastIndexOf('\\') + 1)); using (System.Security.Cryptography.SHA256 h = System.Security.Cryptography.SHA256.Create()) return Win.Join(Homes, BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(root.ToLowerInvariant()))).Replace("-", "").Substring(0, 12)); }
@@ -13129,16 +14171,16 @@ namespace Dm
         }
 
         sealed class Lift { public CFile F; public NewFile N; public string Tmp, To, From; public Key Sum; public Info Was; public bool Ok; }
-        void ToFolder(CloneBatch b, string root, List<CFile> l)
+        void ToFolder(CloneBatch b, string root, List<CFile> l, State st, int cover)
         {
             string target = plan.ToFolder; Key hk = Key.New(); hk.Add(c.Home + "|" + Environment.MachineName); half = Win.Join(target, ".dm-" + hk.ToString().Substring(0, 12)); Sweep(half); if (l.Count > 0) { c.Meet('T', To()); long need = 0; foreach (CFile f in l) need += f.Size; long have = Win.Free(target); if (have >= 0 && have - TestHooks.DiskFloor < need) Log.Enqueue("warn|The new place has less room than this batch needs: " + target); } int next = -1;
             using (Tuner tune = Speed.Tune(delegate() { return Interlocked.Read(ref OutBytes) + Interlocked.Read(ref OutFiles) * 20000.0; })) All(Speed.Max, delegate(int i)
             {
                 using (Tray w = new Tray())
                 {
-                    Summer sum = new Summer(); List<Lift> g = new List<Lift>(); long held = 0; int since = 0; Action flush = delegate() { if (g.Count > 0) Land(b, root, g, w); g.Clear(); held = 0; }; try
+                    Summer sum = new Summer(); List<Lift> g = new List<Lift>(); long held = 0; int since = 0; Action<CFile> hold = delegate(CFile f) { Interlocked.Increment(ref b.Held); Clone.Mark(b, f, 'W', st != null && st.Hiding > 0 ? State.HideWhy : OpenHides, new Key()); }; Func<CFile, bool> veil = delegate(CFile f) { if (!Covered(st, cover)) return false; hold(f); return true; }; Action flush = delegate() { if (g.Count > 0) Land(b, root, g, w, veil); g.Clear(); held = 0; }; try
                     {
-                        while (Go() && Hours(false)) { if (i >= tune.Target) { flush(); if (Volatile.Read(ref next) >= l.Count) break; Thread.Sleep(30); continue; } int k = Interlocked.Increment(ref next); if (k >= l.Count) break; Lift x = Send(b, root, target, l[k], w, sum, flush); if (x != null) { if (g.Count == 0) since = Environment.TickCount; g.Add(x); held += x.F.Size; } if (g.Count >= 64 || held > 32 << 20 || g.Count > 0 && Environment.TickCount - since > 1500) flush(); }
+                        while (Go() && Hours(false)) { if (i >= tune.Target) { flush(); if (Volatile.Read(ref next) >= l.Count) break; Thread.Sleep(30); continue; } int k = Interlocked.Increment(ref next); if (k >= l.Count) break; if (veil(l[k])) continue; Lift x = Send(b, root, target, l[k], w, sum, flush); if (x != null) { if (g.Count == 0) since = Environment.TickCount; g.Add(x); held += x.F.Size; } if (g.Count >= 64 || held > 32 << 20 || g.Count > 0 && Environment.TickCount - since > 1500) flush(); }
                         flush();
                     }
                     finally { foreach (Lift x in g) x.N.Dispose(); }
@@ -13158,7 +14200,7 @@ namespace Dm
                     if (!Same(b, root, f, out x.From)) return null; int e; using (SafeFileHandle h = Win.OpenRead(x.From, out e))
                     {
                         if (h.IsInvalid) throw new DmException(Win.Text(e), e); if (!Fs.Get(h, out x.Was)) throw new DmException("The file cannot be read"); long size = x.Was.Size; if (!TargetRoom(size)) { before(); if (!Until(false, "The disk in the new place is almost full. Uploading is paused and continues when there is room.", delegate() { return TargetRoom(size); })) return null; }
-                        x.To = Win.Join(target, f.Rel); ground.Folder(half); x.Tmp = Win.Join(half, Guid.NewGuid().ToString("N") + ".dmtmp"); x.N = ground.New(x.Tmp, size); CloneHooks.Hit("upload"); sum.Clear(); int got; while ((got = Win.Read(h, w.Buf, 0, w.Buf.Length)) > 0) { sum.Add(w.Buf, got); x.N.Write(w.Buf, got); if (got < w.Buf.Length || Stop) break; } if (Stop) return null; Info now; if (x.N.Size != size || !Fs.Get(h, out now) || Changing(x.Was, now)) throw new DmException("The file was changed while it was read"); if (f.Is(CFile.Changed) && (f.Kind == Kind.Ok || size == 0 && f.Size > 0)) { Win.Seek(h, 0); if (w.H.Load(h) != Kind.Ok || w.H.CheckEnd(h) != Kind.Ok) { if (f.Alt.Length > 0) Stay(b, f, "The corrected copy is not a whole image: " + f.Alt); else Refetch(b, f, "The file has been changed on this computer and is not a whole image any more. It is left where it is"); return null; } }
+                        x.To = Win.Join(target, f.Rel); ground.Folder(half); x.Tmp = Win.Join(half, Guid.NewGuid().ToString("N") + ".dmtmp"); x.N = ground.New(x.Tmp, size); CloneHooks.Hit("upload"); sum.Clear(); int got; while ((got = Win.Read(h, w.Buf, 0, w.Buf.Length)) > 0) { sum.Add(w.Buf, got); x.N.Write(w.Buf, got); if (got < w.Buf.Length || Stop) break; } if (Stop) return null; Info now; if (x.N.Size != size || !Fs.Get(h, out now) || Changing(x.Was, now)) throw new DmException("The file was changed while it was read"); if (f.Is(CFile.Changed) && (f.Kind == Kind.Ok || size == 0 && f.Size > 0)) { Win.Seek(h, 0); if (w.H.Load(h) != Kind.Ok || w.H.CheckEnd(h) != Kind.Ok) { if (f.Alt.Length > 0) Stay(b, f, "The corrected copy is not a whole image: " + f.Alt); else Refetch(b, f, "The file has been changed on this computer and is not a whole image any more. It is left where it is"); return null; } if (Anon.Stale(w.H.Str(0x00120063))) { Stay(b, f, State.OldWhy); return null; } }
                         x.Sum = sum.End(); if (!f.Is(CFile.Changed) && !x.Sum.Equals(f.Sum)) { Refetch(b, f, "The file has been damaged on this computer. It is left where it is"); return null; } x.N.Basic(x.Was, true); keep = true; return x;
                     }
                 }
@@ -13172,17 +14214,18 @@ namespace Dm
         // On the disk, read back and compared, given its name, written down, and only then removed here
         // Uploaded just before a stop or a correction, so nothing says that it is ours. The clone removes nothing in the new place, and two versions there would be a trap
         static bool OtherVersion(string mine, string there, Tray w) { if (w.H.Load(mine) != Kind.Ok) return false; string sop = w.H.Str(0x00080018); return sop.Length > 0 && w.H.Load(there) == Kind.Ok && w.H.Str(0x00080018) == sop; }
-        void Land(CloneBatch b, string root, List<Lift> g, Tray w)
+        // veil: asked before a file gets its name. True = Anonymise has been switched on, the file waits and is written down
+        void Land(CloneBatch b, string root, List<Lift> g, Tray w, Func<CFile, bool> veil)
         {
             bool[] ok = Fs.FlushAll(g.Select(delegate(Lift p) { return new KeyValuePair<Rec, NewFile>(null, p.N); }).ToList()); List<Lift> named = new List<Lift>();
             for (int i = 0; i < g.Count; i++)
             {
-                Lift x = g[i]; try
+                Lift x = g[i]; if (veil(x.F)) { x.N.Dispose(); continue; } try
                 {
                     if (!ok[i]) throw new DmException("The file could not be saved in the new place"); if (Win.Size(x.N.H) != x.Was.Size || !SumOf(x.Tmp, w).Equals(x.Sum)) throw new DmException("The copy in the new place is not the same as the file here");
                     ground.Folder(Win.Parent(x.To)); for (int k = 1; ; k++) { string to = Fs.NumberedPath(x.To, k); if (x.N.TryName(to, false)) { if (k > 1) Log.Enqueue("warn|Another file has this name in the new place. Both are kept: " + to); x.To = to; named.Add(x); break; } if (!Ground.Linked(to) && new FileInfo2(to).Size == x.Was.Size && SumOf(to, w).Equals(x.Sum)) { Fs.FlushPath(to); x.To = to; x.Ok = true; break; } if (x.F.Is(CFile.Fixed) && OtherVersion(x.From, to, w)) throw new DmException("The new place already has another version of this image, from before the correction. Remove it there, then upload again: " + to); }
                 }
-                catch (DmException e) { x.N.Dispose(); if (Win.Look(plan.ToFolder) != 0) { if (!TargetBack(delegate() { })) return; Lift y = Send(b, root, plan.ToFolder, x.F, w, new Summer(), delegate() { }); if (y != null) { List<Lift> one = new List<Lift>(); one.Add(y); Land(b, root, one, w); } } else Stay(b, x.F, e.Message); }
+                catch (DmException e) { x.N.Dispose(); if (Win.Look(plan.ToFolder) != 0) { if (!TargetBack(delegate() { })) return; Lift y = Send(b, root, plan.ToFolder, x.F, w, new Summer(), delegate() { }); if (y != null) { List<Lift> one = new List<Lift>(); one.Add(y); Land(b, root, one, w, veil); } } else Stay(b, x.F, e.Message); }
             }
             CloneHooks.Hit("uploaded"); if (named.Count > 0) { ok = Fs.FlushAll(named.Select(delegate(Lift p) { return new KeyValuePair<Rec, NewFile>(null, p.N); }).ToList()); for (int i = 0; i < named.Count; i++) if (ok[i]) named[i].Ok = true; else Stay(b, named[i].F, "The file could not be saved in the new place"); }
             List<CFile> gone = new List<CFile>(); foreach (Lift x in g) { x.N.Dispose(); if (!x.Ok) continue; Clone.Mark(b, x.F, 'U', x.To.Substring(Win.Join(plan.ToFolder, "").Length), new Key()); Clone.Mark(b, x.F, 'K', "", CFile.Version(x.From, x.Was.Size, x.Was.Written)); Clone.Mark(b, x.F, 'V', "", new Key()); Interlocked.Increment(ref OutFiles); Interlocked.Add(ref OutBytes, x.Was.Size); Info i; if (Fs.Stat(x.From, out i) == 0 && !Changing(i, x.Was)) gone.Add(x.F); else Clone.Mark(b, x.F, 'W', "It was changed here after it was uploaded", new Key()); } if (gone.Count > 0) Remove(b, root, gone);
@@ -13201,8 +14244,8 @@ namespace Dm
             if (Pacs == null) throw new DmException("Choose the PACS under Send first"); List<Rec> send = new List<Rec>(); Dictionary<Rec, Key> src = new Dictionary<Rec, Key>(); Dictionary<Rec, CFile> of = new Dictionary<Rec, CFile>(); Dictionary<Key, CFile> first = new Dictionary<Key, CFile>(); List<CFile> twins = new List<CFile>(); Dictionary<string, string> aes = Parts(HomeOf(root), cat);
             foreach (CFile f in l)
             {
-                string p; Rec r; if (!Same(b, root, f, out p)) continue; Key ver = CFile.Version(p); if (!recs.TryGetValue(f.Rel, out r)) { Stay(b, f, "The file cannot be read"); continue; } if (r.Kind == Kind.Clash) { Stay(b, f, r.HasCopy ? "It has a copy with a new image ID, and Clone does not upload that copy. Send it from the Send page" : r.Decided ? r.Why : "Another image has the same ID but other content. Only one of them can be in a PACS"); continue; } if (!r.Ok) { Stay(b, f, r.Kind == Kind.NotDicom || r.Kind == Kind.Empty || r.Kind == Kind.Zip ? "This is not an image, so it cannot be sent to a PACS" : "The image is damaged: " + r.Why); continue; }
-                long v; if (r.Dup) { twins.Add(f); continue; } if (Apart.Contains(r.M.Named) && !aes.ContainsKey(r.M.Place)) { Stay(b, f, "The clinic name " + Splits.Text(r.M.Place) + " is split under Clinics, and it is not known which AE title this image needs. Open the batch, split the name there too and link the parts to clinics. Or put the name together again where it is split"); continue; } if (c.Sops.Get(r.Sop, out v) && v != (long)f.Sum.A && !(plan.Dicom)) { Stay(b, f, "Another image with the same ID but other content is already cloned"); continue; } of[r] = f; src[r] = ver; first[r.Sop] = f; send.Add(r);
+                string p; Rec r; if (!Same(b, root, f, out p)) continue; Key ver = CFile.Version(p); if (!recs.TryGetValue(f.Rel, out r)) { Stay(b, f, "The file cannot be read"); continue; } if (r.Kind == Kind.Clash) { Stay(b, f, r.HasCopy ? "It has a copy with a new image ID, and Back up PACS does not upload that copy. Send it from the Send page" : r.Decided ? r.Why : "Another image has the same ID but other content. Only one of them can be in a PACS"); continue; } if (!r.Ok) { Stay(b, f, r.Kind == Kind.NotDicom || r.Kind == Kind.Empty || r.Kind == Kind.Zip ? "This is not an image, so it cannot be sent to a PACS" : "The image is damaged: " + r.Why); continue; }
+                long v; if (r.Dup) { twins.Add(f); continue; } if (Apart.Contains(r.M.Named) && !aes.ContainsKey(r.M.Place)) { Stay(b, f, "The clinic name " + Splits.Text(r.M.Place) + " is split under Clinics, and it is not known which AE title this image needs. Open the batch, split the name there too and link the parts to clinics. Or put the name together again where it is split"); continue; } if (c.Sops.Get(r.Sop, out v) && v != (long)f.Sum.A && !(plan.Dicom)) { Stay(b, f, "Another image with the same ID but other content is already copied"); continue; } of[r] = f; src[r] = ver; first[r.Sop] = f; send.Add(r);
             }
             // The files on this computer are compared with what was fetched before they are sent
             UpSay = "Checking the files"; int next = -1; HashSet<Rec> no = new HashSet<Rec>(); All(Math.Min(8, Speed.Max), delegate(int t) { using (Tray w = new Tray()) { int k; while (Go() && (k = Interlocked.Increment(ref next)) < send.Count) { CFile f = of[send[k]]; if (f.Is(CFile.Changed)) continue; if (!SumOf(Win.Join(root, f.Rel), w).Equals(f.Sum)) { Refetch(b, f, "The file has been damaged on this computer. It is left where it is"); lock (no) no.Add(send[k]); } } } }); if (Stop) return; send.RemoveAll(delegate(Rec r) { return no.Contains(r); });
@@ -13213,7 +14256,7 @@ namespace Dm
                 UpSay = "Asking what the PACS has already"; foreach (IGrouping<string, Rec> ae in ask.GroupBy(aeOf).ToList()) AskPacs(ae.Key, Groups(ae), of, true, delegate(List<Rec> l2, HashSet<Key> have) { foreach (Rec r in l2) if (have.Contains(r.Sop)) { Stay(b, of[r], r.Sent || of[r].Is(CFile.Asked) ? "An image with this ID has been sent before, and it is not known whether the PACS has this version. Compare them in the PACS" : "The PACS already has an image with this ID. It is not known whether it is the same image, so this one is not sent"); no.Add(r); } else { c.Meet('T', To()); Clone.Mark(b, of[r], 'A', "", src[r]); } },
                     delegate(List<Rec> l2, string why) { foreach (Rec r in l2) { Stay(b, of[r], "The PACS cannot be asked which images it has, so this one is not sent. " + why); no.Add(r); } }); if (Stop) return; send.RemoveAll(delegate(Rec r) { return no.Contains(r); }); while (!c.Sure(null) || !c.Sure(b)) if (!Until(false, c.Problem, delegate() { return c.Sure(null) && c.Sure(b); })) return;
             }
-            if (!Hours(false)) return; CloneHooks.Hit("upload"); Known(b, HomeOf(root)); Sender s = new Sender(Pacs, send, aes, DefaultAe, root, st); if (send.Exists(delegate(Rec r) { return !r.Sent; })) Sub(s, true); st.Safe(); if (Stop) return; CloneHooks.Hit("uploaded"); foreach (Rec r in send) if (r.Sent) Clone.Mark(b, of[r], 'U', r.Kept ? "The PACS had it already" : "Accepted by the PACS", new Key()); else { string why = st.WhyBad(r); Stay(b, of[r], why.Length > 0 ? why : (r.Kept ? State.KeptWhy : "The PACS did not take it")); }
+            if (!Hours(false)) return; CloneHooks.Hit("upload"); Known(b, HomeOf(root)); Dictionary<Rec, string> late = new Dictionary<Rec, string>(); Sender s = new Sender(Pacs, send, aes, DefaultAe, root, st); s.Bar = delegate(Rec r) { string w = Shared != null && Shared.Hiding > 0 && st.Hiding == 0 ? OpenHides : Elsewhere(r, root); if (w.Length > 0) lock (late) late[r] = w; return w; }; if (send.Exists(delegate(Rec r) { return !r.Sent; })) Sub(s, true); st.Safe(); if (Stop) return; CloneHooks.Hit("uploaded"); foreach (Rec r in send) if (r.Sent) Clone.Mark(b, of[r], 'U', r.Kept ? "The PACS had it already" : "Accepted by the PACS", new Key()); else if (late.ContainsKey(r)) { b.Held++; Clone.Mark(b, of[r], 'W', late[r], new Key()); } else { string why = st.WhyBad(r); Stay(b, of[r], why.Length > 0 ? why : (r.Kept ? State.KeptWhy : "The PACS did not take it")); }
             UpSay = "Checking that the PACS has the images"; List<CFile> gone = new List<CFile>(); foreach (IGrouping<string, Rec> ae in send.Where(delegate(Rec r) { return r.Sent; }).GroupBy(aeOf).ToList())
             {
                 // All studies are asked about once. Some PACS need a moment before a new image can be found, so what is missing is asked for again a little later
@@ -13281,6 +14324,996 @@ namespace Dm
         }
     }
 }
+namespace Dm
+{
+    // The mark that the program is running, with what it does. It is taken away when the program is closed. When it is still there afterwards the program ended without being closed.
+    // When Windows signs out or shuts down the mark gets another name, because that is not a crash
+    public static class Life
+    {
+        delegate IntPtr Proc(IntPtr w, uint m, IntPtr a, IntPtr b);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr Set64(IntPtr w, int i, Proc p); [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] static extern IntPtr Set32(IntPtr w, int i, Proc p); [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CallWindowProcW(IntPtr old, IntPtr w, uint m, IntPtr a, IntPtr b);
+        static readonly object gate = new object(); static string file = "", ended = ""; static bool over; static IntPtr old; static Proc keep; static string last = "";
+        public static void Begin(string mark, string signedOut) { lock (gate) { file = mark; ended = signedOut; over = false; last = ""; } }
+        public static string Say(string text) { lock (gate) { if (over || file.Length == 0 || text == last) return ""; try { Saver.Write(file, text); last = text; return ""; } catch (Exception e) { return e.Message; } } }
+        public static void Clear() { lock (gate) { over = true; if (file.Length > 0) Gone(file); } }
+        static void Gone(string f) { foreach (string s in new string[] { "", ".bak", ".tmp" }) try { File.Delete(f + s); } catch (Exception) { } }
+        public static void SignOut() { lock (gate) { if (over || file.Length == 0) return; over = true; try { File.Delete(ended); File.Move(file, ended); } catch (Exception) { } Gone(file); } }
+        // Windows says to the window itself that the session ends
+        public static void Follow(IntPtr window) { if (keep != null || window == IntPtr.Zero) return; keep = delegate(IntPtr w, uint m, IntPtr a, IntPtr b) { if (m == 0x16 && a != IntPtr.Zero) SignOut(); return CallWindowProcW(old, w, m, a, b); }; old = IntPtr.Size == 8 ? Set64(window, -4, keep) : Set32(window, -4, keep); }
+    }
+}
+namespace Dm
+{
+    // Moves images from one PACS to another without handling files. The old PACS is only asked, never changed.
+    // A study is done only when the new place has answered that every image is there. What has happened is written down, so a stop at any moment costs at most that something is sent again.
+
+    // Which studies are wanted. Empty = no limit
+    public sealed class RelayPick
+    {
+        public string From = "", To = "", Text = ""; public string[] Modality = new string[0], Clinic = new string[0], Station = new string[0], Ids = new string[0]; public string What = "missing";   // dates as yyyyMMdd. Ids: patient IDs or accession numbers. What: missing, failed or all
+        public bool Any { get { return From.Length + To.Length + Text.Length + Modality.Length + Clinic.Length + Station.Length + Ids.Length > 0; } }
+        // A pasted list or the text of a file: one on each line, or with commas, semicolons or tabs between them
+        public static string[] Read(string text) { return (text ?? "").Split(new char[] { '\r', '\n', ',', ';', '\t' }, StringSplitOptions.RemoveEmptyEntries).Select(delegate(string s) { return s.Trim().Trim('"').Trim(); }).Where(delegate(string s) { return s.Length > 0; }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(); }
+    }
+
+    // From where, to where and how
+    public sealed class RelayPlan
+    {
+        public Source From = new Source(); public string FromName = "", To = "pacs", ToName = "", Way = "through", Hosts = "", ToAe = "", Calling = "MIGRATOR", Thumb = "", Folder = "", Levels = "Clinic;Patient ID;Study date", FileName = "sop"; public bool Tls, Names, Rules, ByClinic, Oldest; public int Timeout = 60, ToConnections; public RelayPick Pick = new RelayPick();
+        // To: pacs or folder. Way: through this computer or straight between the servers. Hosts: address:port of the new PACS, with ; between. Names: the clinic names of the program are written into the images. Rules: the changes under Change tags are made. ByClinic: every clinic has its own AE title
+        public bool Files { get { return To == "folder"; } } public bool Straight { get { return !Files && Way == "straight"; } } public bool Changes { get { return !Files && !Straight && (Names || Rules || ByClinic); } } public bool PerClinic { get { return ByClinic && !Files && !Straight; } }
+        static string E(string s) { return Uri.EscapeDataString(s ?? ""); } static string J(string[] a) { return string.Join("\n", a); }
+        public void Save(string file)
+        {
+            StringBuilder b = new StringBuilder(); CultureInfo c = CultureInfo.InvariantCulture; string[] v = { "from", FromName, "host", From.Host, "port", From.Port.ToString(c), "called", From.Called, "calling", From.Calling, "listen", From.Listen.ToString(c), "get", From.Get ? "1" : "0", "also", From.Also, "tls", From.Tls ? "1" : "0", "thumb", From.Thumb, "wait", From.Timeout.ToString(c), "conn", From.Connections.ToString(c),
+                "to", To, "toname", ToName, "way", Way, "hosts", Hosts, "toae", ToAe, "me", Calling, "tothumb", Thumb, "totls", Tls ? "1" : "0", "towait", Timeout.ToString(c), "toconn", ToConnections.ToString(c), "folder", Folder, "levels", Levels, "fname", FileName, "names", Names ? "1" : "0", "rules", Rules ? "1" : "0", "clinics", ByClinic ? "1" : "0", "oldest", Oldest ? "1" : "0",
+                "pfrom", Pick.From, "pto", Pick.To, "ptext", Pick.Text, "pmod", J(Pick.Modality), "pclinic", J(Pick.Clinic), "pstation", J(Pick.Station), "pids", J(Pick.Ids), "pwhat", Pick.What };
+            for (int i = 0; i < v.Length; i += 2) b.Append(v[i] + "\t" + E2(v[i + 1]) + "\r\n"); Saver.Write(file, b.ToString());
+        }
+        static string E2(string s) { if ((s ?? "").Length < 30000) return E(s); StringBuilder b = new StringBuilder(); for (int i = 0; i < s.Length; i += 30000) { int n = Math.Min(30000, s.Length - i); if (i + n < s.Length && char.IsHighSurrogate(s[i + n - 1])) { b.Append(E(s.Substring(i, n - 1))); i--; } else b.Append(E(s.Substring(i, n))); } return b.ToString(); }
+        public static RelayPlan Load(string file)
+        {
+            RelayPlan p = new RelayPlan(); Dictionary<string, string> d = new Dictionary<string, string>(); foreach (string l in File.ReadAllLines(file)) { int t = l.IndexOf('\t'); if (t > 0) d[l.Substring(0, t)] = Uri.UnescapeDataString(l.Substring(t + 1)); }
+            Func<string, string, string> S = delegate(string k, string n) { string v; return d.TryGetValue(k, out v) ? v : n; }; Func<string, int, int> I = delegate(string k, int n) { int v; return int.TryParse(S(k, ""), out v) ? v : n; }; Func<string, bool> Y = delegate(string k) { return S(k, "0") == "1"; }; Func<string, string[]> A = delegate(string k) { return S(k, "").Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries); };
+            Source f = p.From; p.FromName = S("from", ""); f.Host = S("host", ""); f.Port = I("port", 104); f.Called = S("called", ""); f.Calling = S("calling", ""); f.Listen = I("listen", 11112); f.Get = Y("get"); f.Also = S("also", ""); f.Tls = Y("tls"); f.Thumb = S("thumb", ""); f.Timeout = I("wait", 60); f.Connections = I("conn", 0);
+            p.To = S("to", "pacs"); p.ToName = S("toname", ""); p.Way = S("way", "through"); p.Hosts = S("hosts", ""); p.ToAe = S("toae", ""); p.Calling = S("me", p.Calling); p.Thumb = S("tothumb", ""); p.Tls = Y("totls"); p.Timeout = I("towait", 60); p.ToConnections = I("toconn", 0); p.Folder = S("folder", ""); p.Levels = S("levels", p.Levels); p.FileName = S("fname", p.FileName); p.Names = Y("names"); p.Rules = Y("rules"); p.ByClinic = Y("clinics"); p.Oldest = Y("oldest");
+            RelayPick q = p.Pick; q.From = S("pfrom", ""); q.To = S("pto", ""); q.Text = S("ptext", ""); q.Modality = A("pmod"); q.Clinic = A("pclinic"); q.Station = A("pstation"); q.Ids = A("pids"); q.What = S("pwhat", "missing"); return p;
+        }
+        // The same two places always have the same list, whatever else is chosen
+        public string Key { get { Key k = Dm.Key.New(); k.Add((From.Called + "|" + From.Host + ":" + From.Port + "|" + (Files ? "folder|" + Folder.TrimEnd('\\') : "pacs|" + ToAe + "|" + Hosts)).ToLowerInvariant()); return k.ToString().Substring(0, 16); } }
+        internal List<KeyValuePair<string, int>> Ends { get { List<KeyValuePair<string, int>> l = new List<KeyValuePair<string, int>>(); foreach (string s in Hosts.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries)) { int i = s.LastIndexOf(':'), n; if (i > 0 && int.TryParse(s.Substring(i + 1), out n) && n > 0 && n < 65536) l.Add(new KeyValuePair<string, int>(s.Substring(0, i).Trim(), n)); } return l; } }
+        internal Source Target(string ae, int nr) { List<KeyValuePair<string, int>> l = Ends; Source s = new Source(); if (l.Count == 0) throw new DmException("Choose the new PACS"); s.Host = l[nr % l.Count].Key; s.Port = l[nr % l.Count].Value; s.Called = ae; s.Calling = Calling; s.Thumb = Thumb; s.Tls = Tls; s.Timeout = Timeout; s.Get = true; return s; }
+        // "" or what is missing
+        public string Wrong()
+        {
+            Source f = From; if (f.Host.Trim().Length == 0 || f.Port < 1 || f.Port > 65535) return "Fill in the address and the port of the old PACS."; if (f.Called.Length == 0) return "Fill in the AE title of the old PACS."; if (f.Calling.Length == 0) return "Fill in the AE title of this computer."; if (f.Called.Length > 16 || f.Calling.Length > 16 || ToAe.Length > 16 || Calling.Length > 16) return "An AE title has at most 16 characters.";
+            if (Files) return Folder.Trim().Length < 3 ? "Choose the folder that the images are saved in." : ""; if (Ends.Count == 0) return "Choose the new PACS."; if (ToAe.Length == 0) return "Fill in the AE title of the new PACS."; foreach (KeyValuePair<string, int> e in Ends) if (e.Value == f.Port && string.Equals(e.Key, f.Host.Trim(), StringComparison.OrdinalIgnoreCase) && ToAe == f.Called) return "The old and the new PACS are the same."; return "";
+        }
+    }
+
+    // Which clinic an image belongs to. A name can stand for several clinics, and is then split by something in the image. What is not known is never guessed
+    // What was running when the program ended. Left: the chosen studies that are not done. Print: what was changed on the way, and how the files are named
+    public sealed class RelayRun { public int Trial, All; public bool Join; public string Print = ""; public int[] Left; }
+    public sealed class RelayPlaces
+    {
+        internal void Print(ref Key k) { foreach (Dictionary<string, string> d in new Dictionary<string, string>[] { By, Clinic, Ae }) { foreach (string s in d.Keys.OrderBy(delegate(string x) { return x; }, StringComparer.Ordinal)) k.Add(s + ">" + d[s]); k.Add("|"); } }
+        const char Sep = '\u001f'; public readonly Dictionary<string, string> By = new Dictionary<string, string>(StringComparer.Ordinal), Clinic = new Dictionary<string, string>(StringComparer.Ordinal), Ae = new Dictionary<string, string>(StringComparer.Ordinal);   // By: written name -> station, serial, address, vet or folder. Clinic: written name, or a part of it -> the name of the clinic. Ae: clinic -> AE title
+        public static bool IsPart(string s) { return s.IndexOf(Sep) >= 0; } static string Tidy(string s) { return (s ?? "").Replace("\r", " ").Replace("\n", " ").Trim().Replace(Sep, ' '); }
+        const string Far = "far"; static uint TagOf(string kind) { return kind == "station" ? 0x00081010u : (kind == "serial" ? 0x00181000u : (kind == "address" ? 0x00080081u : (kind == "vet" ? 0x00080090u : 0u))); }
+        // Names that are split in another DICOM folder on this computer. There the name alone does not tell the clinic, so it does not here either. homes: the folder with a folder for each of them
+        public void Learn(string homes) { foreach (string s in Splits.Everywhere(homes)) if (!By.ContainsKey(s)) By[s] = Far; }
+        // "" and the clinic, or why it is not known. value: a tag of the image, null = the tag is not known here
+        internal string Find(string name, Func<uint, string> value, out string clinic)
+        {
+            string kind; clinic = ""; name = (name ?? "").Trim().Replace(Sep, ' '); if (!By.TryGetValue(name, out kind)) { if (!Clinic.TryGetValue(name, out clinic) || clinic.Length == 0) clinic = name; return ""; }
+            string shown = name.Length == 0 ? "The empty clinic name" : "The clinic name " + name; if (kind == Far) return shown + " is split under Clinics in another DICOM folder, so the name alone does not tell the clinic. Open that folder in the program and try again"; uint t = TagOf(kind); if (t == 0) return shown + " is split by folder, and an image from a PACS has no folder. Split the name in another way under Clinics";
+            string v = value(t); if (v == null) return shown + " is split by " + Said(kind) + ", which the PACS does not tell"; v = Tidy(v); if (Clinic.TryGetValue(name + Sep + kind + ":" + v, out clinic) && clinic.Length > 0) return ""; clinic = ""; return shown + " stands for several clinics, and none is chosen for " + (v.Length == 0 ? "images without " + Said(kind) : Said(kind) + " " + v);
+        }
+        static string Said(string kind) { return kind == "station" ? "station name" : (kind == "serial" ? "serial number" : kind); }
+    }
+
+    public enum RelayState : byte { New = 0, Part = 1, There = 2, Done = 3, Failed = 4, Held = 5, Gone = 6, Hole = 7 }
+    // Part: some images are there. There: every image was in the new place already, and the image IDs on both sides have been compared. As many images are not enough for that. Held: only images that must not be sent are left. Gone: the old PACS does not have it any more
+    public sealed class RelayTrouble { public string Study, Sop, Why; public bool Held; }
+
+    // The list of studies and what has happened to each of them. Made for millions: texts are packed and a study costs about 150 bytes
+    public sealed class Relay : IDisposable
+    {
+        public readonly string Home; public RelayPlan Plan; readonly Ledger list, status, claim; readonly object gate = new object();
+        readonly List<byte[]> blocks = new List<byte[]>(); int used; long[] at = new long[64]; int[] images = new int[64], there = new int[64], mod = new int[64], clinic = new int[64], station = new int[64], text = new int[64], why = new int[64]; byte[] state = new byte[64], seen = new byte[64]; int[] slots = new int[128]; int count; internal bool[] Off = new bool[64];
+        public readonly List<string> Values = new List<string>(); readonly Dictionary<string, int> value = new Dictionary<string, int>(StringComparer.Ordinal); readonly Dictionary<int, List<RelayTrouble>> bad = new Dictionary<int, List<RelayTrouble>>(); int badN; const int BadMost = 300000;
+        public int Count { get { return count; } } public bool Listed, Compared, Limited; public DateTime ListedAt; public int Round; internal readonly HashSet<string> Parts = new HashSet<string>(StringComparer.Ordinal), ToParts = new HashSet<string>(StringComparer.Ordinal); int[] now = new int[64]; public readonly List<string> Cut = new List<string>(); public int Version;
+        public string Problem { get { return list.Problem.Length > 0 ? list.Problem : status.Problem; } } public bool Damaged { get; private set; }
+
+        public static bool Exists(string home) { return File.Exists(Win.Join(home, "plan.txt")); }
+        // plan: null = the one that is saved
+        public Relay(string home, RelayPlan plan)
+        {
+            Home = home; Directory.CreateDirectory(home); string f = Win.Join(home, "plan.txt"); if (plan == null) Plan = RelayPlan.Load(f); else { Plan = plan; plan.Save(f); }
+            try { list = new Ledger(Win.Join(home, "list.dat")); status = new Ledger(Win.Join(home, "status.dat")); claim = new Ledger(Win.Join(home, "images.dat")); } catch (IOException) { Close(); throw new DmException("Another window of the program works with this list"); } Name(""); list.Read(ReadList); if (list.Damaged) { Listed = false; Parts.Clear(); Damaged = true; } status.Read(ReadStatus); if (status.Damaged) Damaged = true; if (Damaged) Compared = false; Ticks(false);
+        }
+        public void SavePlan() { Plan.Save(Win.Join(Home, "plan.txt")); }
+
+        // ---- the texts
+        int Name(string s) { int i; if (value.TryGetValue(s, out i)) return i; i = Values.Count; Values.Add(s); value[s] = i; return i; }
+        static uint Hash(byte[] b, int p) { int e = Pack.Next(b, p); uint h = 2166136261; for (; p < e; p++) h = (h ^ b[p]) * 16777619; return h ^ h >> 15; }
+        int Find(byte[] b, int p) { uint h = Hash(b, p); int n = slots.Length; for (int i = (int)(h % (uint)n); ; ) { int k = slots[i]; if (k == 0) return ~i; k--; if (Pack.Compare(blocks[(int)(at[k] >> 32)], (int)at[k], b, p) == 0) return k; if (++i == n) i = 0; } }
+        public int Of(string uid) { byte[] b = new byte[Pack.Size(uid)]; Pack.Put(b, 0, uid); lock (gate) { int i = Find(b, 0); return i < 0 ? -1 : i; } }
+        void Room(int n)
+        {
+            if (n > at.Length) { int k = Math.Max(n, at.Length + (at.Length >> 1)); Array.Resize(ref at, k); Array.Resize(ref images, k); Array.Resize(ref there, k); Array.Resize(ref mod, k); Array.Resize(ref clinic, k); Array.Resize(ref station, k); Array.Resize(ref text, k); Array.Resize(ref why, k); Array.Resize(ref state, k); Array.Resize(ref seen, k); Array.Resize(ref now, k); Array.Resize(ref Off, k); }
+            if (n * 3L > slots.Length * 2L) { slots = new int[Math.Max(n * 2, slots.Length * 2)]; for (int i = 0; i < count; i++) if (state[i] != 7) { int s = Find(blocks[(int)(at[i] >> 32)], (int)at[i]); if (s < 0) slots[~s] = i + 1; } }
+        }
+        string[] Own(int i) { byte[] b = blocks[(int)(at[i] >> 32)]; int p = (int)at[i]; string[] o = new string[6]; for (int k = 0; k < 6; k++) { o[k] = Pack.Get(b, p); p = Pack.Next(b, p); } return o; }
+        string One(int i, int k) { byte[] b = blocks[(int)(at[i] >> 32)]; int p = (int)at[i]; while (k-- > 0) p = Pack.Next(b, p); return Pack.Get(b, p); }
+        void Put(int i, string[] v) { int n = 0; foreach (string s in v) n += Pack.Size(s); if (blocks.Count == 0 || used + n > blocks[blocks.Count - 1].Length) { blocks.Add(new byte[Math.Max(n, 1 << 20)]); used = 0; } byte[] b = blocks[blocks.Count - 1]; at[i] = (long)(blocks.Count - 1) << 32 | (uint)used; foreach (string s in v) used = Pack.Put(b, used, s); }
+        // Everything about one study, for the window and for the transfer
+        public PacsStudy Study(int i) { lock (gate) { string[] v = Own(i); PacsStudy s = new PacsStudy(); s.Uid = v[0]; s.Date = v[1]; s.Time = v[2]; s.PatientId = v[3]; s.Patient = v[4]; s.Accession = v[5]; s.Modality = Values[mod[i]]; s.Clinic = Values[clinic[i]]; s.Station = Values[station[i]]; s.Text = Values[text[i]]; s.Images = images[i]; return s; } }
+        internal IEnumerable<Meta> Patients() { int n = Array.IndexOf(Meta.T, 0x00100020u); for (int i = 0; i < count; i++) { if (state[i] == 7) continue; Meta m = new Meta(); m.V = new string[Meta.T.Length]; for (int k = 0; k < m.V.Length; k++) m.V[k] = ""; m.V[n] = PatientId(i); yield return m; } }
+        internal PacsStudy Study(int i, int n) { PacsStudy s = Study(i); s.Images = n; return s; }
+        public string Uid(int i) { return One(i, 0); } public string Date(int i) { return One(i, 1); } public string PatientId(int i) { return One(i, 3); } public string Patient(int i) { return One(i, 4); } public string Accession(int i) { return One(i, 5); }
+        public string Modality(int i) { return Values[mod[i]]; } public string Clinic(int i) { return Values[clinic[i]]; } public string Station(int i) { return Values[station[i]]; } public string Text(int i) { return Values[text[i]]; } public int Images(int i) { return images[i]; } public int There(int i) { return there[i]; } public RelayState State(int i) { return (RelayState)state[i]; } public string Why(int i) { return Values[why[i]]; }
+        internal int ModalityNr(int i) { return mod[i]; } internal int ClinicNr(int i) { return clinic[i]; } internal int StationNr(int i) { return station[i]; } internal int TextNr(int i) { return text[i]; }
+        public string DateOf(int i) { string d = Date(i); return d.Length == 8 ? d.Substring(0, 4) + "-" + d.Substring(4, 2) + "-" + d.Substring(6, 2) : d; }
+
+        // ---- reading off
+        static string Tidy(string s) { return s.Length > 400 ? s.Substring(0, 400) : s; }
+        internal int Add(PacsStudy s)
+        {
+            string[] v = { s.Uid, Tidy(s.Date), Tidy(s.Time), Tidy(s.PatientId), Tidy(s.Patient), Tidy(s.Accession) }; string[] w = { Tidy(s.Modality), Tidy(s.Clinic), Tidy(s.Station), Tidy(s.Text) }; lock (gate)
+            {
+                int i = Set(-1, v, w, s.Images, true); list.Add(delegate(Pen p) { p.Byte('S'); p.Var((ulong)i); foreach (string x in v) p.Str(x); foreach (string x in w) p.Str(x); p.Var((ulong)s.Images); }); return i;
+            }
+        }
+        int Set(int i, string[] v, string[] w, int n, bool live)
+        {
+            byte[] b = new byte[Pack.Size(v[0])]; Pack.Put(b, 0, v[0]); int f = Find(b, 0); bool fresh = f < 0; if (i < 0) i = fresh ? count : f; if (!fresh && f != i) return f;
+            if (fresh) { Room(i + 1); for (; count < i; count++) state[count] = 7; if (i == count) count++; Put(i, v); f = Find(b, 0); if (f < 0) slots[~f] = i + 1; state[i] = 0; there[i] = 0; } else { string[] o = Own(i); if (!o.SequenceEqual(v)) Put(i, v); if (w[1].Length == 0) w[1] = Values[clinic[i]]; if (w[2].Length == 0) w[2] = Values[station[i]]; }
+            mod[i] = Name(w[0]); clinic[i] = Name(w[1]); station[i] = Name(w[2]); text[i] = Name(w[3]); bool grown = !fresh && (n > Math.Max(images[i], there[i]) || n == 0); images[i] = n; seen[i] = 1; if (state[i] == 6) state[i] = 0; if (live && grown && (state[i] == 2 || state[i] == 3)) Mark(i, there[i] > 0 && n > 0 ? RelayState.Part : RelayState.New, there[i], n == 0 ? "" : "It has got more images in the old PACS"); return i;
+        }
+        // The clinic of a study, which the list of the PACS did not tell
+        internal void Learned(int i, string c, string s) { lock (gate) { clinic[i] = Name(Tidy(c)); station[i] = Name(Tidy(s)); list.Add(delegate(Pen p) { p.Byte('L'); p.Var((ulong)i); p.Str(Tidy(c)); p.Str(Tidy(s)); }); } }
+        internal readonly HashSet<int> Asked = new HashSet<int>();
+        internal void Begin() { lock (gate) { if (Round > 0 && !Listed) return; Round++; Listed = Compared = false; Parts.Clear(); ToParts.Clear(); Cut.Clear(); Array.Clear(seen, 0, seen.Length); list.Add(delegate(Pen p) { p.Byte('R'); p.Var((ulong)Round); }); } }
+        internal HashSet<Key> Had() { HashSet<Key> h = new HashSet<Key>(); lock (gate) for (int i = 0; i < count; i++) if (seen[i] == 1) h.Add(Fetcher.KeyOf(One(i, 0))); return h; }
+        internal void Part(string name, IEnumerable<string> cut) { lock (gate) { List<string> l = new List<string>(); foreach (string s in cut) if (!Cut.Contains(s)) { Cut.Add(s); l.Add(s); } Parts.Add(name); list.Add(delegate(Pen p) { foreach (string s in l) { p.Byte('C'); p.Str(s); } p.Byte('P'); p.Str(name); }); } CloneHooks.Hit("relay-part"); list.Write(false); CloneHooks.Hit("relay-listed"); }
+        internal void Flush() { list.Write(false); status.Write(false); }
+        // The list has everything. Studies that were not in it are gone from the old PACS, but only when nothing was left out
+        internal int End(List<string> cut) { int gone = 0; lock (gate) { Cut.Clear(); Cut.AddRange(cut); Listed = true; Limited = Cut.Count > 0; ListedAt = DateTime.Now; if (cut.Count == 0) for (int i = 0; i < count; i++) if (seen[i] == 0 && state[i] < 6 && state[i] != 3) { state[i] = 6; gone++; } list.Add(delegate(Pen p) { p.Byte('E'); p.Long((ulong)ListedAt.ToBinary()); p.Var((ulong)cut.Count); foreach (string s in cut) p.Str(s); }); Version++; } list.Write(true); return gone; }
+        // The new PACS. What it has is kept beside until all of it has been asked for
+        internal void Now(int i, int n) { lock (gate) { now[i] = Math.Max(now[i], n + 1); list.Add(delegate(Pen p) { p.Byte('T'); p.Var((ulong)i); p.Var((ulong)n); }); } }
+        internal void ToPart(string name) { lock (gate) { ToParts.Add(name); list.Add(delegate(Pen p) { p.Byte('Q'); p.Str(name); }); } list.Write(false); }
+        // Returns the number of studies that were complete and have fewer images now
+        internal int Compare(bool sure) { int lost; lock (gate) { lost = Judge(sure, true); list.Add(delegate(Pen p) { p.Byte('U'); p.Byte(sure ? 1 : 0); }); Version++; } list.Write(true); status.Write(true); return lost; }
+        int Judge(bool sure, bool live)
+        {
+            int lost = 0; for (int i = 0; i < count; i++)
+            {
+                if (state[i] >= 6) { now[i] = 0; continue; } int n = now[i] - 1; now[i] = 0; if (n < 0) { if (!sure) continue; n = 0; } if (state[i] == 2 || state[i] == 3) { if (n < there[i] && live) { lost++; Mark(i, n > 0 ? RelayState.Part : RelayState.New, n, "The new PACS had all images before, but has fewer now"); } continue; }
+                there[i] = n; if (state[i] < 2) state[i] = (byte)(n == 0 ? 0 : 1);
+            }
+            Compared = true; return lost;
+        }
+        bool ReadList(byte[] b, int n)
+        {
+            try
+            {
+                for (int p = 0; p < n; ) switch ((char)b[p++])
+                    {
+                        case 'S': { int i = (int)Pen.GetVar(b, ref p); string[] v = new string[6], w = new string[4]; for (int k = 0; k < 10; k++) { string s = Pack.Get(b, p); p = Pack.Next(b, p); if (k < 6) v[k] = s; else w[k - 6] = s; } Set(i, v, w, (int)Pen.GetVar(b, ref p), false); break; }
+                        case 'L': { int i = (int)Pen.GetVar(b, ref p); string c = Pack.Get(b, p); p = Pack.Next(b, p); string s = Pack.Get(b, p); p = Pack.Next(b, p); if (i < count) { clinic[i] = Name(c); station[i] = Name(s); Asked.Add(i); } break; }
+                        case 'R': Round = (int)Pen.GetVar(b, ref p); Listed = Compared = false; Parts.Clear(); ToParts.Clear(); Cut.Clear(); Array.Clear(seen, 0, seen.Length); break;
+                        case 'C': Cut.Add(Pack.Get(b, p)); p = Pack.Next(b, p); break; case 'P': Parts.Add(Pack.Get(b, p)); p = Pack.Next(b, p); break; case 'Q': ToParts.Add(Pack.Get(b, p)); p = Pack.Next(b, p); break;
+                        case 'E': { ListedAt = DateTime.FromBinary((long)Pen.Get(b, ref p)); int k = (int)Pen.GetVar(b, ref p); Cut.Clear(); while (k-- > 0) { Cut.Add(Pack.Get(b, p)); p = Pack.Next(b, p); } Listed = true; Limited = Cut.Count > 0; if (!Limited) for (int i = 0; i < count; i++) if (seen[i] == 0 && state[i] < 6 && state[i] != 3) state[i] = 6; break; }
+                        case 'T': { int i = (int)Pen.GetVar(b, ref p), k = (int)Pen.GetVar(b, ref p); if (i < count) now[i] = Math.Max(now[i], k + 1); break; }
+                        case 'U': Judge(b[p++] == 1, false); break; default: return false;
+                    }
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // ---- what has happened
+        // Called with the lock held
+        void Mark(int i, RelayState s, int n, string w) { state[i] = (byte)s; there[i] = n; why[i] = Name(w); uint h = Sign(i); status.Add(delegate(Pen p) { p.Byte('D'); p.Var((ulong)i); p.Byte((int)s); p.Var(h); p.Var((ulong)n); p.Str(w); }); }
+        uint Sign(int i) { return Hash(blocks[(int)(at[i] >> 32)], (int)at[i]); }   // so that a line never counts for another study, whatever has been lost
+        internal void Finish(int i, RelayState s, int n, string w, List<RelayTrouble> l)
+        {
+            lock (gate) { Clear(i); Mark(i, s, n, w); foreach (RelayTrouble t in l) { Keep(i, t); RelayTrouble x = t; status.Add(delegate(Pen p) { p.Byte('B'); p.Var((ulong)i); p.Byte(x.Held ? 1 : 0); p.Str(x.Sop); p.Str(x.Why); }); } Version++; }
+        }
+        void Clear(int i) { List<RelayTrouble> l; if (bad.TryGetValue(i, out l)) { badN -= l.Count; bad.Remove(i); } }
+        void Keep(int i, RelayTrouble t) { if (badN >= BadMost) return; List<RelayTrouble> l; if (!bad.TryGetValue(i, out l)) bad[i] = l = new List<RelayTrouble>(); l.Add(t); badN++; }
+        bool ReadStatus(byte[] b, int n)
+        {
+            try { for (int p = 0; p < n; ) { char c = (char)b[p++]; int i = (int)Pen.GetVar(b, ref p), k = b[p++]; if (c == 'D') { uint sign = (uint)Pen.GetVar(b, ref p); int m = (int)Pen.GetVar(b, ref p); string w = Pack.Get(b, p); p = Pack.Next(b, p); bad2 = i >= count || state[i] == 7 || Sign(i) != sign; if (!bad2) { Clear(i); if (state[i] != 6 || k == 3) state[i] = (byte)k; there[i] = m; why[i] = Name(w); if ((k == 2 || k == 3) && images[i] > m && w != LeftOut) state[i] = 1; } } else if (c == 'B') { RelayTrouble t = new RelayTrouble(); t.Held = k == 1; t.Sop = Pack.Get(b, p); p = Pack.Next(b, p); t.Why = Name2(Pack.Get(b, p)); p = Pack.Next(b, p); if (!bad2) Keep(i, t); } else return false; } return true; }
+            catch (Exception) { return false; }
+        }
+        bool bad2; string Name2(string s) { return Values[Name(s)]; }
+        public List<RelayTrouble> Troubles(int i) { lock (gate) { List<RelayTrouble> l; return bad.TryGetValue(i, out l) ? new List<RelayTrouble>(l) : new List<RelayTrouble>(); } }
+        // The images that were held may be left as they are: the new PACS keeps what it has
+        public void Accept(int i) { lock (gate) if (state[i] == 5) { Clear(i); Mark(i, RelayState.Done, there[i], LeftOut); Version++; } status.Write(true); }
+        const string LeftOut = "Some images were left out. The new PACS keeps what it had";
+        // All that were held are tried once more, for example after a change under Clinics
+        public int AgainHeld() { int n = 0; lock (gate) { for (int i = 0; i < count; i++) if (state[i] == 5) { Clear(i); Mark(i, RelayState.New, 0, ""); n++; } Version++; } status.Write(true); return n; }
+        public void Again(int i) { lock (gate) if (state[i] >= 2 && state[i] < 6) { Clear(i); Mark(i, RelayState.New, 0, ""); Version++; } }
+        public void Save() { status.Write(true); }
+
+        // ---- which image belongs to which study. Two studies with the same image ID would push each other out of the new PACS
+        KeyMap owner; const int OwnerMost = 60000000;
+        internal void LoadOwners() { lock (gate) { if (owner != null) return; owner = new KeyMap(true); if (Damaged) return; claim.Read(delegate(byte[] b, int n) { try { for (int p = 0; p < n; ) { int i = (int)Pen.GetVar(b, ref p), k = (int)Pen.GetVar(b, ref p); while (k-- > 0) { Key x = Pen.GetKey(b, ref p); if (owner.Count < OwnerMost && !owner.Has(x)) owner.Set(x, i); } } return true; } catch (Exception) { return false; } }); } }
+        // Returns the images that another study has already
+        internal Dictionary<string, int> Claim(int i, IEnumerable<string> sops)
+        {
+            Dictionary<string, int> other = new Dictionary<string, int>(StringComparer.Ordinal); List<Key> mine = new List<Key>(); lock (owner) foreach (string s in sops) { Key k = Fetcher.KeyOf(s); long v; if (owner.Get(k, out v)) { if (v != i) other[s] = (int)v; } else if (owner.Count < OwnerMost) { owner.Set(k, i); mine.Add(k); } }
+            if (mine.Count > 0) { claim.Add(delegate(Pen p) { p.Var((ulong)i); p.Var((ulong)mine.Count); foreach (Key k in mine) p.Key(k); }); claim.Write(false); } return other;
+        }
+        // ---- which patient got which new ID. A change that gives two patients the same ID would make them one in the new PACS
+        Ledger who; Dictionary<string, string> newId; HashSet<Key> oldIds;
+        internal void LoadPatients()
+        {
+            lock (gate)
+            {
+                if (newId != null) return; Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal); if (who == null) who = new Ledger(Win.Join(Home, "patients.dat")); who.Read(delegate(byte[] b, int n) { try { for (int p = 0; p < n; ) { string a = Pack.Get(b, p); p = Pack.Next(b, p); string h = Pack.Get(b, p); p = Pack.Next(b, p); if (h != a || !d.ContainsKey(a)) d[a] = h; } return true; } catch (Exception) { return false; } });
+                oldIds = new HashSet<Key>(); for (int i = 0; i < count; i++) if (state[i] != 7) oldIds.Add(Fetcher.KeyOf(PatientId(i).Trim())); newId = d;
+            }
+        }
+        // had: who the image belongs to now, id: the ID it has now, to: the ID it gets. "" or why it must not be sent
+        internal string Joins(string had, string id, string to)
+        {
+            lock (newId)
+            {
+                string other; if (newId.TryGetValue(to, out other)) { if (other == had) return ""; return Both(had, other, to); } if (id == to) { if (to.Length > 0 && !oldIds.Contains(Fetcher.KeyOf(to))) Same(to); return ""; } if (to.Length > 0 && oldIds.Contains(Fetcher.KeyOf(to))) return Both(had, to, to);
+                newId[to] = had; who.Add(delegate(Pen p) { p.Str(to); p.Str(had); }); who.Write(false); return "";
+            }
+        }
+        // An image has kept its ID, and the list of the old PACS does not have that ID. A later change must not give it to another patient
+        void Same(string id) { newId[id] = id; who.Add(delegate(Pen p) { p.Str(id); p.Str(id); }); who.Write(false); }
+        readonly HashSet<Key> own = new HashSet<Key>(); internal void Own(string id) { id = id.Trim(); if (id.Length == 0) return; Key k = Fetcher.KeyOf(id); lock (own) if (!own.Add(k)) return; LoadPatients(); lock (newId) if (!newId.ContainsKey(id) && !oldIds.Contains(k)) Same(id); }
+        static string Both(string a, string b, string to) { if (string.CompareOrdinal(a, b) > 0) { string x = a; a = b; b = x; } return "The changes would make one patient of two: " + a + " and " + b + " would both " + (to.Length == 0 ? "lose their ID" : "get the ID " + to); }
+        void Close() { if (who != null) who.Dispose(); if (list != null) list.Dispose(); if (status != null) status.Dispose(); if (claim != null) claim.Dispose(); }
+
+        // ---- choosing
+        // Studies that the user has taken away by hand
+        public void SaveTicks() { Ticks(true); }
+        void Ticks(bool save) { string f = Win.Join(Home, "off.dat"); try { if (save) { byte[] b; lock (gate) { b = new byte[(count + 7) / 8]; for (int i = 0; i < count; i++) if (Off[i]) b[i >> 3] |= (byte)(1 << (i & 7)); } string t = f + ".tmp"; File.WriteAllBytes(t, b); if (File.Exists(f)) File.Delete(f); File.Move(t, f); } else if (File.Exists(f)) { byte[] b = File.ReadAllBytes(f); for (int i = 0; i < count && i >> 3 < b.Length; i++) Off[i] = (b[i >> 3] >> (i & 7) & 1) != 0; } } catch (IOException) { } }
+        // The studies that a choice gives, the newest first. Takes less than a second for a million
+        public int[] Find(RelayPick q, RelayPlaces places) { return Find(q, places, null); }
+        internal int[] Find(RelayPick q, RelayPlaces places, Func<bool> stop)
+        {
+            lock (gate)
+            {
+                bool[] m = Yes(q.Modality), s = Yes(q.Station), d = null; HashSet<string> ids = q.Ids.Length == 0 ? null : new HashSet<string>(q.Ids, StringComparer.OrdinalIgnoreCase), cl = q.Clinic.Length == 0 ? null : new HashSet<string>(q.Clinic, StringComparer.Ordinal); string t = q.Text.Trim(); if (t.Length > 0) { d = new bool[Values.Count]; for (int i = 0; i < d.Length; i++) d[i] = Values[i].IndexOf(t, StringComparison.OrdinalIgnoreCase) >= 0; }
+                Dictionary<long, bool> place = new Dictionary<long, bool>(); List<int> o = new List<int>(); List<int> day = new List<int>(); bool dates = q.From.Length + q.To.Length > 0; for (int i = 0; i < count; i++)
+                {
+                    if ((i & 0xFFFF) == 0 && stop != null && stop()) return new int[0]; byte st = state[i]; if (st >= 6 || q.What == "missing" && (st == 2 || st == 3 || st == 5) || q.What == "failed" && st != 4 && st != 5) continue; if (m != null && !m[mod[i]] && !Mixed(mod[i], q.Modality) || s != null && !s[station[i]] || d != null && !d[text[i]]) continue;
+                    if (cl != null) { long k = (long)clinic[i] << 32 | (uint)station[i]; bool yes; if (!place.TryGetValue(k, out yes)) place[k] = yes = cl.Contains(Shown(places, i)); if (!yes) continue; } string date = Date(i); if (dates && (date.Length != 8 || q.From.Length > 0 && string.CompareOrdinal(date, q.From) < 0 || q.To.Length > 0 && string.CompareOrdinal(date, q.To) > 0)) continue; if (ids != null && !ids.Contains(PatientId(i)) && !ids.Contains(Accession(i))) continue; int n; o.Add(i); day.Add(int.TryParse(date, out n) ? -n : 0);
+                }
+                int[] a = o.ToArray(), by = day.ToArray(); long[] keys = new long[a.Length]; for (int i = 0; i < a.Length; i++) keys[i] = (long)by[i] << 32 | (uint)i; Array.Sort(keys, a); return a;
+            }
+        }
+        bool[] Yes(string[] l) { if (l.Length == 0) return null; bool[] b = new bool[Values.Count]; foreach (string s in l) { int i; if (value.TryGetValue(s, out i)) b[i] = true; } return b; }
+        // A study can have several modalities: CT\SR
+        bool Mixed(int v, string[] l) { string s = Values[v]; return s.IndexOf('\\') > 0 && s.Split('\\').Intersect(l).Any(); }
+        // The clinic as the program knows it. "?" at the end: the name stands for several clinics
+        public string Shown(RelayPlaces p, int i) { string c = Clinic(i); if (p == null) return c; string s = Station(i), n; string no = p.Find(c, delegate(uint t) { return t == 0x00081010 && s.Length > 0 ? s : null; }, out n); return no.Length == 0 ? n : (c.Trim().Length == 0 ? "No name" : c) + " ?"; }
+        // How many studies each value has: 0 modality, 1 clinic, 2 station
+        public List<KeyValuePair<string, int>> Tally(int what, RelayPlaces places)
+        {
+            Dictionary<string, int> d = new Dictionary<string, int>(StringComparer.Ordinal); lock (gate) { Dictionary<long, int> by = new Dictionary<long, int>(), first = new Dictionary<long, int>(); for (int i = 0; i < count; i++) { if (state[i] >= 6) continue; long k = what == 0 ? mod[i] : (what == 2 ? station[i] : (long)clinic[i] << 32 | (uint)station[i]); int n; if (!by.TryGetValue(k, out n)) first[k] = i; by[k] = n + 1; } foreach (KeyValuePair<long, int> x in by) { int i = first[x.Key]; foreach (string s in what == 0 ? Modality(i).Split('\\') : new string[] { what == 1 ? Shown(places, i) : Station(i) }) { int n; d.TryGetValue(s, out n); d[s] = n + x.Value; } } }
+            return d.OrderByDescending(delegate(KeyValuePair<string, int> x) { return x.Value; }).ThenBy(delegate(KeyValuePair<string, int> x) { return x.Key; }, StringComparer.CurrentCultureIgnoreCase).ToList();
+        }
+        // Studies in every state, then images: index is RelayState, unknown images are not counted
+        public long[] Sums() { long[] o = new long[16]; lock (gate) for (int i = 0; i < count; i++) { o[state[i]]++; o[8 + state[i]] += images[i]; } return o; }
+        public bool NoClinics { get { lock (gate) { for (int i = 0; i < count; i++) if (state[i] < 6 && Values[clinic[i]].Length == 0 && !Asked.Contains(i)) return true; return false; } } }
+        // As many images are there, but nobody knows yet if they are the same ones
+        public bool Alike(int i) { return state[i] == 1 && images[i] > 0 && there[i] >= images[i]; }
+        public const string AlikeSay = "Not compared yet"; public string Said(int i) { return Alike(i) ? AlikeSay : Say((RelayState)state[i]); }
+        // Everything that is not in the new place, with the reason
+        public string Export()
+        {
+            StringBuilder b = new StringBuilder("Study date,Patient ID,Patient,Accession number,Modality,Description,Status,Reason,Study ID,Image ID\r\n"); lock (gate) for (int i = 0; i < count; i++) { if (state[i] == 2 || state[i] == 3 || state[i] >= 6) continue; List<RelayTrouble> l; bad.TryGetValue(i, out l); for (int k = 0; k < (l == null ? 1 : l.Count); k++) { string[] v = { DateOf(i), PatientId(i), Patient(i), Accession(i), Modality(i), Text(i), Said(i), l == null ? Values[why[i]] : l[k].Why, Uid(i), l == null ? "" : l[k].Sop }; for (int j = 0; j < v.Length; j++) { string s = v[j]; if (s.Length > 0 && "=+-@\t".IndexOf(s[0]) >= 0) s = "'" + s; b.Append(j > 0 ? "," : "").Append('"').Append(s.Replace("\"", "\"\"")).Append('"'); } b.Append("\r\n"); } } return b.ToString();
+        }
+        public static string Say(RelayState s) { switch (s) { case RelayState.New: return "Not there"; case RelayState.Part: return "Partly there"; case RelayState.There: return "There already"; case RelayState.Done: return "Copied"; case RelayState.Failed: return "Not complete"; case RelayState.Held: return "Look at it"; default: return "Gone from the old PACS"; } }
+        public void Dispose() { Ticks(true); Close(); }
+
+        // ---- what is being moved now, so that it can go on after a crash with the same studies and never with more. The file is there only while the work runs
+        string RunFile { get { return Win.Join(Home, "run.dat"); } }
+        internal void SaveRun(int[] todo, int trial, bool join, string print)
+        {
+            StringBuilder b = new StringBuilder("1\t" + trial.ToString(CultureInfo.InvariantCulture) + "\t" + (join ? "1" : "0") + "\t" + print + "\t"); Key k = Key.New(); foreach (int i in todo) k.Add(Uid(i)); b.Append(k + "\t" + todo.Length.ToString(CultureInfo.InvariantCulture) + "\r\n"); foreach (int i in todo) b.Append(i.ToString(CultureInfo.InvariantCulture)).Append(' '); b.Append("\r\nend\r\n"); Saver.Write(RunFile, b.ToString()); CloneHooks.Hit("relay-run");
+        }
+        internal void DropRun() { foreach (string e in new string[] { "", ".tmp", ".bak" }) try { File.Delete(RunFile + e); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        // Null when nothing was running, or when it cannot be known for certain which studies it was
+        public RelayRun LoadRun()
+        {
+            try
+            {
+                if (!File.Exists(RunFile)) return null; string[] l = File.ReadAllLines(RunFile); if (l.Length < 3 || l[2] != "end") return null; string[] h = l[0].Split('\t'); if (h.Length != 6 || h[0] != "1") return null; string[] v = l[1].Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries); int n = int.Parse(h[5], CultureInfo.InvariantCulture); if (v.Length != n) return null;
+                RelayRun r = new RelayRun(); r.Trial = int.Parse(h[1], CultureInfo.InvariantCulture); r.Join = h[2] == "1"; r.Print = h[3]; r.All = n; List<int> left = new List<int>(); Key k = Key.New(); foreach (string s in v) { int i = int.Parse(s, CultureInfo.InvariantCulture); if (i < 0 || i >= count || state[i] == 7) return null; k.Add(Uid(i)); if (state[i] < 2 || state[i] == 4) left.Add(i); } if (k.ToString() != h[4]) return null; r.Left = left.ToArray(); return r;
+            }
+            catch (IOException) { return null; } catch (UnauthorizedAccessException) { return null; } catch (FormatException) { return null; } catch (OverflowException) { return null; }
+        }
+    }
+
+    // Reads off which studies the old PACS has, and then what the new one has of them. No image is fetched. Goes on where it was after a stop
+    public sealed class RelayRead : Job
+    {
+        readonly Relay r; readonly RelayPlaces places; public int RetrySeconds = 30; public bool Fresh; public int Gone, Lost; public volatile bool Second;   // Fresh: everything from the beginning. Second: the new PACS is asked now
+        public RelayRead(Relay r, RelayPlaces places) { this.r = r; this.places = places ?? new RelayPlaces(); Title = "Reading the list of studies"; }
+        // The part that a date belongs to, as Fetcher.Studies divides the time
+        internal static string PartOf(string d) { DateTime t; if (d.Length != 8 || !DateTime.TryParseExact(d, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out t)) return "none"; return t.Year < 1990 ? "before" : (t.Year < 2000 ? t.ToString("yyyy", CultureInfo.InvariantCulture) : (new DateTime(t.Year, t.Month, 1) > DateTime.Today.AddDays(1) ? "after" : t.ToString("yyyy-MM", CultureInfo.InvariantCulture))); }
+        void Again(Action work, string who) { bool said = false; while (!Stop) try { work(); Wait = ""; if (said) Log.Enqueue("info|The " + who + " PACS answers again"); return; } catch (ServerAway e) { if (!said) Log.Enqueue("warn|The " + who + " PACS does not answer: " + e.Message + ". It is tried again"); said = true; Wait = "The " + who + " PACS does not answer: " + e.Message + ". Tried again every " + RetrySeconds + " seconds."; for (int i = 0; i < RetrySeconds * 20 && !Stop; i++) Thread.Sleep(50); } }
+        void Notes(Fetcher f) { string t; while (f.Log.TryDequeue(out t)) Log.Enqueue(t); }
+        protected override void Run()
+        {
+            string no = r.Plan.Wrong(); if (no.Length > 0) throw new DmException(no); if (!r.Listed || Fresh || !(!r.Compared && r.Listed)) Old(); if (Stop || r.Plan.Files) { if (!Stop) r.Compare(false); r.Flush(); return; } New();
+        }
+        void Old()
+        {
+            r.Begin(); Done = r.Count; List<string> known = new List<string>(r.Cut); using (Fetcher f = new Fetcher(r.Plan.From, delegate() { return Stop; }))
+            {
+                f.More = true; f.Cut.AddRange(known); int n = 0; Again(delegate() { HashSet<Key> had = r.Parts.Count == 0 && r.Round > 1 ? new HashSet<Key>() : r.Had(); Done = had.Count; bool one = false; f.Studies(delegate(PacsStudy s) { if (s.Uid.Length > 64) { f.Strange(s); return; } r.Add(s); Interlocked.Increment(ref Done); if (++n % 4000 == 0) r.Flush(); }, delegate(string t) { Now = "Asking the old PACS: " + t; Notes(f); }, r.Parts.Contains, delegate(string p) { r.Part(p, f.Cut.Concat(f.Odd)); if (p == "*") one = true; }, had); if (one) Log.Enqueue("info|All studies came in one answer"); }, "old"); Notes(f); if (Stop) return;
+                List<string> cut = new List<string>(f.Cut); foreach (string s in f.Odd) if (!cut.Contains(s)) cut.Add(s); Gone = r.End(cut); foreach (string c in f.Cut) Log.Enqueue("warn|" + c); Log.Enqueue("info|The old PACS has " + r.Count.ToString("N0", CultureInfo.InvariantCulture) + " studies"); if (Gone > 0) Log.Enqueue("info|" + Gone + " studies are no longer in the old PACS"); CloneHooks.Hit("relay-end");
+            }
+        }
+        void New()
+        {
+            Second = true; HashSet<string> parts = new HashSet<string>(); for (int i = 0; i < r.Count; i++) if (r.State(i) < RelayState.Gone) parts.Add(PartOf(r.Date(i))); bool sure = true; List<string> aes = new List<string>(); aes.Add(r.Plan.ToAe); if (r.Plan.PerClinic) foreach (string a in places.Ae.Values) if (a.Length > 0 && !aes.Contains(a)) aes.Add(a); Total = parts.Count * aes.Count; Done = 0;
+            foreach (string ae in aes)
+            {
+                string at = ae; int nr = 0; Again(delegate()
+                {
+                    using (Fetcher f = new Fetcher(r.Plan.Target(at, nr++), delegate() { return Stop; })) { f.More = false; f.Studies(delegate(PacsStudy s) { int i = r.Of(s.Uid); if (i >= 0 && Mine(i, at, aes.Count)) r.Now(i, Math.Max(1, s.Images)); }, delegate(string t) { Now = "Asking the new PACS: " + t; Notes(f); }, delegate(string p) { return !parts.Contains(p) || r.ToParts.Contains(at + "|" + p); }, delegate(string p) { r.ToPart(at + "|" + p); Interlocked.Increment(ref Done); }, null); Notes(f); if (f.Cut.Count > 0 && !Stop) sure = false; }
+                }, "new"); if (Stop) { r.Flush(); return; }
+            }
+            Lost = r.Compare(sure); if (Lost > 0) Log.Enqueue("error|" + Lost + " studies that were complete have fewer images in the new PACS now. They are chosen again"); if (!sure) Log.Enqueue("info|The new PACS did not list everything. What it already has is noticed for each study before anything is sent");
+        }
+        // With an AE title for each clinic only the right one counts
+        bool Mine(int i, string ae, int n) { if (n == 1) return true; string c, s = r.Station(i); if (places.Find(r.Clinic(i), delegate(uint t) { return t == 0x00081010 && s.Length > 0 ? s : null; }, out c).Length > 0) return false; string a; return (places.Ae.TryGetValue(c, out a) && a.Length > 0 ? a : r.Plan.ToAe) == ae; }
+    }
+
+    // Learns the clinic of the studies whose clinic the PACS did not tell in its list. Asks for the series first, and reads one image when that says nothing. Nothing is saved but the name
+    public sealed class RelayLearn : Job
+    {
+        readonly Relay r; public int RetrySeconds = 30; public RelayLearn(Relay r) { this.r = r; Title = "Reading the clinic of the studies"; }
+        protected override void Run()
+        {
+            List<int> l = new List<int>(); for (int i = 0; i < r.Count; i++) if (r.State(i) < RelayState.Gone && r.Clinic(i).Length == 0 && !r.Asked.Contains(i)) l.Add(i); Total = l.Count; if (l.Count == 0) return; int next = -1; int blank = 0; ConcurrentDictionary<string, string[]> got = new ConcurrentDictionary<string, string[]>(); string fatal = null;
+            using (Fetcher f = new Fetcher(r.Plan.From, delegate() { return Stop || fatal != null; }))
+            {
+                f.Into = delegate(DicomLine w, Msg m, string ts, string from) { byte[] top = Taker.TopOf(m.Cls, m.Sop, ts, from), b = new byte[256 * 1024]; int n = top.Length; Buffer.BlockCopy(top, 0, b, 0, n); w.Data(delegate(byte[] d, int at, int k) { k = Math.Min(k, b.Length - n); if (k > 0) { Buffer.BlockCopy(d, at, b, n, k); n += k; } }); Head h = new Head(); h.LoadPart(b, n); string study = h.Str(0x0020000D); Order o = f.Of(study); if (o == null) return "This image was not asked for"; got[study] = new string[] { h.Str(0x00080080), h.Str(0x00081010) }; f.Arrived(o, m.Sop, m.Cls, n); return ""; }; f.Begin("");
+                All(Math.Min(r.Plan.From.Connections > 0 ? r.Plan.From.Connections : 6, l.Count), delegate(int z)
+                {
+                    while (!Stop && fatal == null)
+                    {
+                        if (!Hold2()) return; int k = Interlocked.Increment(ref next); if (k >= l.Count) return; int i = l[k]; PacsStudy s = r.Study(i); while (!Stop && fatal == null) try
+                        {
+                            s.Clinic = ""; if (blank < 20) { f.Clinic(s); if (s.Clinic.Length == 0) Interlocked.Increment(ref blank); else blank = 0; }   // a PACS that never tells is not asked for ever
+                            if (s.Clinic.Length == 0) { bool a, c; List<Picture> p = f.Pictures(s, out a, out c); if (p.Count > 0) { Order o = new Order(); o.Study = s; o.Want = p; o.Listed = o.Counted = true; HashSet<string> skip = new HashSet<string>(); for (int j = 1; j < p.Count; j++) skip.Add(p[j].Sop); o.Skip = skip; f.Fetch(o); string[] v; if (got.TryRemove(s.Uid, out v)) { s.Clinic = v[0]; if (v[1].Length > 0) s.Station = v[1]; } } }
+                            if (Stop) return; if (f.Setup.Length > 0) { fatal = f.Setup; return; } r.Learned(i, s.Clinic, s.Station); lock (r.Asked) r.Asked.Add(i); if (Interlocked.Increment(ref Done) % 200 == 0) r.Flush(); break;
+                        }
+                        catch (ServerAway e) { Wait = "The old PACS does not answer: " + e.Message + ". Tried again every " + RetrySeconds + " seconds."; for (int q = 0; q < RetrySeconds * 20 && !Stop; q++) Thread.Sleep(50); Wait = ""; }
+                    }
+                });
+            }
+            r.Flush(); if (fatal != null) throw new DmException(fatal);
+        }
+        bool Hold2() { while (Paused && !Stop) Thread.Sleep(50); return !Stop; }
+    }
+
+    // ---------------------------------------------------------------- the transfer
+    // One image that is held in memory between the two servers
+    sealed class RelayImage { public RelayCase C; public Loaded L; public long Kept; public string Ae = ""; public int Tries, Cuts, Full; public bool Maybe; public long Mark; public DateTime After; public Picture P; public List<Change> Ch; }   // Maybe: it was on its way when a connection was lost, so the new PACS may have it
+    // One study on its way
+    sealed class RelayCase
+    {
+        public const byte Memory = 1, Sent = 2, There = 3, Held = 4, Bad = 5, Proven = 6;   // what has happened to an image. Sent: the new PACS said yes, but has not been asked
+        public int I; public PacsStudy S; public Order O; public string Ae; public readonly Dictionary<string, byte> Now = new Dictionary<string, byte>(StringComparer.Ordinal); public readonly Dictionary<string, string> AeOf = new Dictionary<string, string>(StringComparer.Ordinal), Why = new Dictionary<string, string>(StringComparer.Ordinal); public readonly Queue<RelayImage> Q = new Queue<RelayImage>(); public readonly Dictionary<string, Dictionary<string, Picture>> At = new Dictionary<string, Dictionary<string, Picture>>(StringComparer.Ordinal);
+        public readonly Dictionary<string, Got> Files = new Dictionary<string, Got>(StringComparer.Ordinal); public readonly Dictionary<string, RelayImage> Dups = new Dictionary<string, RelayImage>(StringComparer.Ordinal); public int Lanes, Live, Rounds, Passes, Closing; public bool Fetched, Looked, Again, Outage, Short, Closed, Force; public int SentN = -1, WholeBad, Extra; public string Fault = ""; public DateTime After; public string Error = "", Last = ""; public long Counted;
+        public int N(byte s) { int n = 0; lock (this) foreach (byte b in Now.Values) if (b == s) n++; return n; }
+    }
+
+    // Moves the chosen studies. Fetching, sending and asking go on at the same time, and what is between them is held in memory with a limit: a slow target makes the fetching slower
+    public sealed class RelayJob : Job
+    {
+        readonly Relay r; readonly RelayPlan plan; readonly RelayPlaces places; int[] todo; readonly object gate = new object();
+        public List<Rule> Rules; public FetchPace Pace = new FetchPace(); public int Trial, RetrySeconds = 30, Window = 16, Rounds = 3; public long MemoryMost; public double[] AskAfter = { 0, 1, 3, 10, 30 };   // Trial: only this many studies, as different as possible. AskAfter: seconds between the questions whether the images have come
+        public int Studies, StudiesDone, StudiesThere, StudiesBad, StudiesHeld;   // StudiesThere: those of StudiesDone that were there from before
+        // Shared: what the window knows about the open DICOM folder, Home: where that is saved. While anonymising is on there nothing is copied. MayJoin: the user has said yes to changes that make one patient of two
+        public volatile int Room = int.MaxValue, Part = int.MaxValue;   // Room: the most connections that send now. Part: the share of the user's limit, less while Auto send uses the same PACS
+        // Images that are sent on while they come (Flood) take their places from the same share. Of two places or more one is for the others, and of one they take turns
+        int floodWait, floodOpen; bool floodLast; int Most { get { return Math.Min(Room, Part); } }
+        int Mine { get { int r = Most, f = floodWait + floodOpen; if (f == 0 || r <= 0) return r; return Math.Max(r > 1 || floodLast && Interlocked.Read(ref ready) > 0 ? 1 : 0, r - f); } }
+        bool FloodMay(DateTime since) { lock (gate) { int r = Most; if (r <= 0) return false; bool others = Interlocked.Read(ref ready) > 0; return !others || (r > 1 ? floodOpen < r - 1 : !floodLast || (Mono.Now - since).TotalSeconds > 2 * r); } }
+        bool AnySeat() { foreach (End e in ends) if (e.Seat.May) return true; return false; }
+        void Sit() { bool on = !Off() && (!Paused && !Shut || floodWait > 0); int n = int.MaxValue; foreach (End e in ends) { e.Seat.Wants = on; n = Math.Min(n, e.Seat.Share); } Part = n; }
+        public State Shared; public string Home = "", Homes = ""; public SqlFollow Sql; public bool MayJoin; bool ids;
+        // Homes: the folder with what is saved about every DICOM folder. Sql: what other computers do with the open one
+        FolderHolds holds = new FolderHolds(); OpenWaits waits = new OpenWaits(""); volatile string news = "";
+        string Apart(string sop) { Key k = Fetcher.KeyOf(sop); string d = Shared != null ? Shared.Apart(k) : ""; if (d.Length > 0) return d; d = waits.Why(k); if (d.Length > 0) return d; d = holds.Why(k); return d.Length > 0 ? d + ". The one in the old PACS is not corrected" : ""; }
+        bool Aparts { get { return holds.Count > 0 || Shared != null && Shared.Aparts || waits.Any; } }
+        // The same questions as Clone and Send ask before they send: is everything known here that other computers have sent or hold?
+        string News() { if (plan.Files) return ""; SqlFollow f = Sql; if (Home.Length > 0 && Shared != null && (SqlHolds.IsFresh(Home) || SqlFollow.Waits(Home))) return "What other computers have sent or hold in the open DICOM folder has not been read from the database. See Settings, Index database"; if (f == null) return ""; if (f.Harm.Length > 0) return f.Harm; bool held; string who = f.MaySend(out held); return who.Length == 0 ? "" : (held ? who + " works with the open DICOM folder now" : "The program is reading from the database what other computers have sent"); }
+        void ReadHolds()
+        {
+            // The open folder is asked directly. When it could not be opened, it is read as the others are
+            string home = Home.TrimEnd('\\'); try { FolderHolds h = FolderHolds.Of(Homes, Shared != null ? home : "", plan.Files, delegate() { return Stop; }); if (Stop) return; if (Shared == null && home.Length > 0 && Directory.Exists(home) && !string.Equals(Path.GetDirectoryName(home), Homes.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) h.Read(home, plan.Files); holds = h; if (Shared != null && !plan.Files) waits = new OpenWaits(home); }
+            catch (DmException e) { throw new DmException("Nothing is copied: " + char.ToLowerInvariant(e.Message[0]) + e.Message.Substring(1)); }
+            if (holds.Veil.Length > 0) throw new DmException("Anonymise is on in another DICOM folder on this computer: " + holds.Veil + ". PACS to PACS copies the images as they are, with the names in them, so nothing is copied. Open that folder and switch Anonymise off under Change tags to copy them"); if (!plan.Files) foreach (string s in holds.Others) Log.Enqueue("warn|The DICOM folder " + s + " is shared with other computers and is not open here. What they have held or corrected in it since it was open here is not known, and is not looked at");
+        }
+        public const string Veiled = "Anonymise is on under Change tags. PACS to PACS copies the images as they are, with the names in them, so nothing is copied. Switch Anonymise off to copy them, or make anonymised copies of files and send those";
+        // "" or why nothing may be moved now
+        public static string Hidden(State s, string home) { string m; return (s != null ? s.Hiding : (home.Length > 0 ? State.HidingAt(home, out m) : 0)) > 0 ? Veiled : ""; }
+        public long Passed, Confirmed, Already, HeldN, Refetched; public readonly Meter In = new Meter(), Out = new Meter(); public long InFiles { get { return src == null ? 0 : Interlocked.Read(ref src.Files); } } public long InBytes { get { return src == null ? 0 : Interlocked.Read(ref src.Bytes); } }
+        // Already: images that were in the new PACS before. Passed: the new PACS said yes. Confirmed: it has answered that it has them. HeldN: must not be sent
+        public volatile string Fatal = ""; public string InWait = "", OutWait = ""; public int InOpen, OutOpen; public long MemoryUsed { get { return Interlocked.Read(ref mem); } } public long MemoryTop; public readonly List<int> Tried = new List<int>();
+        Fetcher src; readonly List<RelayCase> open = new List<RelayCase>(), look = new List<RelayCase>(), fetch = new List<RelayCase>(), check = new List<RelayCase>(); readonly Dictionary<string, RelayCase> cases = new Dictionary<string, RelayCase>(StringComparer.Ordinal); readonly List<RelayImage> later = new List<RelayImage>(); int next; long ready; volatile bool ended; readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew(); int streak, odd; public long Streamed;
+        public RelayJob(Relay r, RelayPlaces places, int[] studies) { this.r = r; plan = r.Plan; this.places = places ?? new RelayPlaces(); todo = studies; Title = "PACS to PACS"; }
+        bool Off() { return Stop || Fatal.Length > 0; }
+        void Halt(string why) { lock (gate) { if (Fatal.Length > 0) return; Fatal = why; Monitor.PulseAll(gate); } }
+        void Nap(int ms) { for (int i = 0; i < ms && !Off(); i += 25) Thread.Sleep(25); }
+
+        // ---- the memory. A place is set aside before an image comes, so that a full memory makes the old PACS wait and never stops halfway
+        long mem, most, slot, stalls; int waiters; readonly object purse = new object();
+        bool Shut { get { return Pace.Shut || news.Length > 0; } }
+        bool Space()
+        {
+            bool waited = false; DateTime from = Mono.Now; try { while (true) { lock (purse) { if (!Paused && !Shut && !DownAll() && (mem == 0 || mem + slot <= most)) { mem += slot; MemoryTop = Math.Max(MemoryTop, mem); return true; } if (!waited) { waited = true; Interlocked.Increment(ref waiters); } if (Off()) return false; Monitor.Wait(purse, 50); } } } finally { if (waited) { if ((Mono.Now - from).TotalSeconds > 5) Interlocked.Increment(ref stalls); src.TouchAll(); Interlocked.Decrement(ref waiters); } }
+        }
+        void Give(long n) { lock (purse) { mem -= n; Monitor.PulseAll(purse); } }
+
+        // ---- the old PACS
+        volatile string srcAway = ""; DateTime srcAt; volatile int srcCap = int.MaxValue; DateTime srcCapAt; bool probing; Flow inFlow, outFlow;
+        // It did not answer. Is it away, or is it only this study?
+        bool Away(ServerAway e)
+        {
+            Rejected no = e.InnerException as Rejected; if (no != null && no.Code == "busy") { lock (gate) { srcCap = Math.Max(1, Math.Min(srcCap, InOpen) - 1); srcCapAt = Mono.Now.AddSeconds(20); } Nap(500); return true; }
+            if (srcAway.Length > 0) return true; string t = src.Test(); if (t.Length == 0) return false; lock (gate) { if (srcAway.Length == 0) { srcAway = e.Message; srcAt = Mono.Now.AddSeconds(RetrySeconds); Log.Enqueue("warn|The old PACS does not answer: " + e.Message + ". It is tried again every " + RetrySeconds + " seconds"); } } return true;
+        }
+        void Probe()
+        {
+            lock (gate) { if (srcAway.Length == 0 || probing || Mono.Now < srcAt) return; probing = true; } ThreadPool.QueueUserWorkItem(delegate(object o) { try { string t = src.Test(); lock (gate) { if (t.Length == 0) { srcAway = ""; Log.Enqueue("info|The old PACS answers again"); Monitor.PulseAll(gate); } srcAt = Mono.Now.AddSeconds(RetrySeconds); } } catch (Exception) { } finally { probing = false; } });
+        }
+
+        // ---- the new PACS
+        sealed class End { public Seat Seat; public int Nr; public string Host; public int Port, Fails; public bool Down, Busy, NoWindow, WindowOk; public DateTime At; public string Why = ""; public readonly HashSet<string> Plain = new HashSet<string>(); }
+        readonly List<End> ends = new List<End>(); readonly Dictionary<string, Fetcher> asks = new Dictionary<string, Fetcher>(); volatile int outCap = int.MaxValue; DateTime outCapAt, fullAt; volatile string full = ""; readonly HashSet<string> badAe = new HashSet<string>(); readonly Dictionary<string, DateTime> aeNo = new Dictionary<string, DateTime>(); readonly HashSet<string> goodAe = new HashSet<string>(), pairs = new HashSet<string>();
+        bool DownAll() { if (ends.Count == 0) return askAway.Length > 0; foreach (End e in ends) if (!e.Down) return false; return true; }
+        volatile string askAway = ""; DateTime tight;   // tight: until then the new PACS takes few connections, and none is kept waiting for a question
+        // How many connections only ask at the same time, for each server and whatever the AE title. Those that are open without being used count too
+        readonly object askGate = new object(); readonly Dictionary<string, int> asking = new Dictionary<string, int>(); int AskMost { get { int n = Seats.Now(plan.ToConnections); return n > 0 ? Math.Min(14, n) : 14; } }   // as many as may send, so never more than twice the limit together
+        bool AskMay(string server, string key)
+        {
+            int most = AskMost, sum = 0, mine; asking.TryGetValue(key, out mine); if (mine >= most) return false; List<Fetcher> others = new List<Fetcher>(); lock (asks) foreach (KeyValuePair<string, Fetcher> a in asks) if (a.Key.StartsWith(server, StringComparison.Ordinal))
+            {
+                int b; asking.TryGetValue(a.Key, out b); int held = a.Value.Held; if (a.Key == key) { sum += a.Value.Closing + Math.Max(mine + 1, mine + held - a.Value.Closing); continue; } sum += b + held; if (held > 0) others.Add(a.Value);
+            }
+            if (sum <= most) return true; foreach (Fetcher o in others) o.Tidy(0); return false;
+        }
+        T Asking<T>(string server, string key, Func<T> work)
+        {
+            lock (askGate) { while (!AskMay(server, key)) { if (Off()) throw new Halt(); Monitor.Wait(askGate, 20); } int n; asking.TryGetValue(key, out n); asking[key] = n + 1; }
+            try { return work(); } finally { lock (askGate) { asking[key]--; Monitor.Pulse(askGate); } }
+        }
+        // Asks the new PACS and waits for it when it is away. Throws DmException when it cannot be asked at all
+        T Ask<T>(string ae, Func<Fetcher, T> work)
+        {
+            for (int k = 0; ; k++)
+            {
+                if (Off()) throw new Halt(); Fetcher f; int nr = ends.Count > 0 ? k % ends.Count : 0; string key = nr + "|" + ae; lock (asks) if (!asks.TryGetValue(key, out f)) { f = new Fetcher(plan.Target(ae, nr), Off); f.More = true; asks[key] = f; }
+                try { T x = Asking(nr + "|", key, delegate() { return work(f); }); if (Off()) throw new Halt(); if (askAway.Length > 0) { askAway = ""; Log.Enqueue("info|The new PACS answers questions again"); } return x; }
+                catch (DmException e) { throw new DmException(e.Message.Replace("The server", "The new PACS")); }
+                catch (ServerAway e) { Rejected no = e.InnerException as Rejected; if (no != null && no.Code == "busy") { tight = Mono.Now.AddSeconds(30); Nap(500); continue; } if (askAway.Length == 0) Log.Enqueue("warn|The new PACS does not answer a question: " + e.Message + ". It is tried again"); askAway = e.Message; Nap(k < 2 ? 500 : RetrySeconds * 1000); }
+            }
+        }
+        // What the new PACS has of a study
+        Dictionary<string, Picture> List(RelayCase c, string ae)
+        {
+            Dictionary<string, Picture> d; lock (c.At) if (c.At.TryGetValue(ae, out d)) return d; d = Ask<Dictionary<string, Picture>>(ae, delegate(Fetcher f)
+            {
+                bool all; Dictionary<string, Picture> o = f.There(c.S.Uid, out all); if (!all) foreach (string s in f.Has(c.S.Uid, c.O.Want.Select(delegate(Picture p) { return p.Sop; }).ToArray(), true)) if (!o.ContainsKey(s)) { Picture p = new Picture(); p.Sop = s; o[s] = p; } return o;
+            });
+            lock (c.At) c.At[ae] = d; return d;
+        }
+        // "" when nothing says that these are different images. What is not told is not a difference
+        static string Differs(Picture a, Picture b)
+        {
+            string w = Unlike(a.Series, b.Series) ? "in another series" : (Unlike(a.Cls, b.Cls) ? "of another type" : (Unlike(Num(a.Rows), Num(b.Rows)) || Unlike(Num(a.Columns), Num(b.Columns)) ? "with another size" : (Unlike(Num(a.Frames), Num(b.Frames)) ? "with another number of frames" : (Unlike(Num(a.Number), Num(b.Number)) ? "with another image number" : "")))); return w.Length == 0 ? "" : "The new PACS has another image with the same ID, " + w + ". Nothing was sent, so nothing is replaced";
+        }
+        static bool Unlike(string a, string b) { return a.Length > 0 && b.Length > 0 && a != b; } static string Num(string s) { int n; return int.TryParse(s, out n) ? n.ToString() : ""; }
+
+        // ---- the steps of a study: look, fetch, send, check, done
+        void Set(RelayCase c, string sop, byte s, string why)
+        {
+            byte was; lock (c) { c.Now.TryGetValue(sop, out was); if (was == s) return; if (s == 0) c.Now.Remove(sop); else c.Now[sop] = s; if (why != null && why.Length > 0) c.Why[sop] = why; else c.Why.Remove(sop); }
+            int a = was >= 2 ? 1 : 0, b = s >= 2 ? 1 : 0; Interlocked.Add(ref Done, b - a); if (was == RelayCase.Bad) Interlocked.Decrement(ref Failed); if (s == RelayCase.Bad) Interlocked.Increment(ref Failed); if (s == RelayCase.Held) Interlocked.Increment(ref HeldN); if (s == RelayCase.There) Interlocked.Increment(ref Already); if (s == RelayCase.Proven) Interlocked.Increment(ref Confirmed);
+        }
+        // An image that will not work however often it is tried. When nothing at all works, the reason is not the images
+        void Lose(RelayCase c, string sop, string why) { Set(c, sop, RelayCase.Bad, why); Log.Enqueue("error|" + sop + ": " + why); if (Interlocked.Increment(ref streak) >= 200) Halt("Nothing can be copied. The last 200 images were not taken: " + why); }
+        void Queue(List<RelayCase> q, RelayCase c, double seconds) { lock (gate) { c.After = Mono.Now.AddSeconds(seconds); q.Add(c); Monitor.PulseAll(gate); } }
+        RelayCase Pull(List<RelayCase> q) { DateTime now = Mono.Now; for (int i = 0; i < q.Count; i++) if (q[i].After <= now) { RelayCase c = q[i]; q.RemoveAt(i); return c; } return null; }
+        int maxOpen = 32;
+        RelayCase NextLook() { lock (gate) { RelayCase c = Pull(look); if (c != null) return c; if (next >= todo.Length || open.Count >= maxOpen || fetch.Count > maxOpen / 2 || Paused || Shut || srcAway.Length > 0) return null; c = new RelayCase(); c.I = todo[next++]; c.S = r.Study(c.I); c.Counted = c.S.Images; open.Add(c); cases[c.S.Uid] = c; return c; } }
+        bool Finished { get { return next >= todo.Length && open.Count == 0; } }
+        void Loop(Func<int, bool> step, int id) { while (!Off()) { bool did; try { did = step(id); } catch (Halt) { continue; } catch (ServerAway e) { Log.Enqueue("warn|" + e.Message); Nap(1000); continue; } if (did) continue; lock (gate) { if (Finished) return; Monitor.Wait(gate, 40); } } }
+
+        bool Look(int id)
+        {
+            RelayCase c = NextLook(); if (c == null) return false;
+            try
+            {
+                if (c.O == null)
+                {
+                    Order o = new Order(); o.Study = c.S; try { Interlocked.Increment(ref InOpen); o.Want = src.Pictures(c.S, out o.Listed, out o.Counted); } catch (ServerAway e) { if (!Away(e)) { if (++c.Rounds >= Rounds) { c.Error = "The old PACS does not answer about this study: " + e.Message; Close(c); return true; } } Queue(look, c, 1); return true; } finally { Interlocked.Decrement(ref InOpen); }
+                    if (Off()) return true; c.O = o; c.Force = r.State(c.I) == RelayState.Failed && r.Troubles(c.I).Count == 0; long was = c.Counted; c.Counted = Math.Max(o.Want.Count, c.S.Images); Interlocked.Add(ref Total, c.Counted - was); if (o.Want.Count == 0 && c.S.Images == 0 && o.Listed) { c.Error = "The old PACS lists no images in this study"; Close(c); return true; }
+                    foreach (KeyValuePair<string, int> x in r.Claim(c.I, o.Want.Select(delegate(Picture p) { return p.Sop; }))) Set(c, x.Key, RelayCase.Held, Twice(x.Value)); foreach (Picture p in o.Want) if (p.Twin && Had(c, p.Sop) == 0) Set(c, p.Sop, RelayCase.Held, "The old PACS has this image ID in two series of the study. Only one of the images can be in the new PACS"); CloneHooks.Hit("relay-claimed");
+                }
+                if (!plan.Files)
+                {
+                    c.Ae = plan.Straight ? plan.ToAe : Guess(c.S); if (c.Ae != null) { Dictionary<string, Picture> there = List(c, c.Ae); if (there.Count > 0) foreach (Picture p in c.O.Want) { Picture q; if (!there.TryGetValue(p.Sop, out q) || Had(c, p.Sop) != 0) continue; string d = Differs(p, q); Set(c, p.Sop, d.Length > 0 ? RelayCase.Held : RelayCase.There, d); lock (c) c.AeOf[p.Sop] = c.Ae; } if (Aparts) foreach (Picture p in c.O.Want) if (Had(c, p.Sop) == 0) { string d = Apart(p.Sop); if (d.Length > 0) Set(c, p.Sop, RelayCase.Held, d); } }
+                }
+                CloneHooks.Hit("relay-looked"); c.Looked = true; c.Rounds = 0; odd = 0; if (c.O.Counted && Left(c).Count == 0 && !c.Force) Close(c); else Queue(fetch, c, 0);
+            }
+            catch (DmException e) { c.Error = e.Message; if (e.Message.IndexOf("AE title", StringComparison.Ordinal) >= 0 || e.Message.IndexOf("allow searching", StringComparison.Ordinal) >= 0) Halt(e.Message.Replace("The server", "One of the servers")); else if (Interlocked.Increment(ref odd) >= 20) Halt(e.Message); else Close(c); }
+            return true;
+        }
+        string Twice(int i) { return "Another study in the old PACS has an image with the same ID (study from " + r.DateOf(i) + ", patient " + r.PatientId(i) + "). Only one of them can be in the new PACS"; }
+        static byte Had(RelayCase c, string sop) { byte b; lock (c) return c.Now.TryGetValue(sop, out b) ? b : (byte)0; }
+        static List<Picture> Left(RelayCase c) { lock (c) return c.O.Want.FindAll(delegate(Picture p) { return !c.Now.ContainsKey(p.Sop); }); }
+        // The AE title a study will be sent to, null when it is only known from the images
+        string Guess(PacsStudy s) { if (!plan.PerClinic) return plan.ToAe; if (s.Clinic.Length == 0) return null; string c; if (places.Find(s.Clinic, delegate(uint t) { return t == 0x00081010 && s.Station.Length > 0 ? s.Station : null; }, out c).Length > 0) return null; return AeFor(c); }
+        string AeFor(string clinic) { string a; return places.Ae.TryGetValue(clinic, out a) && a.Length > 0 ? a : plan.ToAe; }
+
+        // Everything that is needed to ask for the images once more
+        Order Renew(RelayCase c) { Order o = new Order(); o.Study = c.S; o.Want = c.O.Want; o.Listed = c.O.Listed; o.Counted = c.O.Counted; o.Force = c.Force; lock (c) o.Skip = new HashSet<string>(c.Now.Keys, StringComparer.Ordinal); return o; }
+        bool Fetch(int id)
+        {
+            if (id >= Math.Min(inFlow.Target, srcCap) || srcAway.Length > 0 || Paused || Shut || DownAll() || diskAway.Length > 0) return false; RelayCase c; lock (gate) { c = Pull(fetch); if (c == null) return false; c.Fetched = false; c.Closing = 0; c.Again = c.Outage = c.Short = false; } long still = Interlocked.Read(ref stalls);
+            Interlocked.Increment(ref InOpen); try
+            {
+                if (plan.Straight) { Push(c); return true; } Order o = c.O = Renew(c); int before; lock (c) before = c.Now.Count; src.Fetch(o); if (Off()) return true;
+                if (src.Setup.Length > 0 && src.Files == 0) { Halt(src.Setup); return true; } if (c.Outage || diskAway.Length > 0) { c.Again = true; } else
+                {
+                    foreach (KeyValuePair<string, string> m in o.Missing) lock (c) if (!c.Now.ContainsKey(m.Key)) { c.Why[m.Key] = m.Value; c.Again = true; } c.Last = o.Error; if (o.Error.Length > 0) { bool more; lock (c) more = c.Now.Count > before; if (o.Missing.Count > 0 || more && !o.Listed) c.Again = true; else c.Short = true; } if (srcAway.Length > 0) c.Outage = true; else if (c.Again) { c.Rounds++; lock (c) if (c.Now.Count == before) c.Rounds++; }   // each time has four tries of its own, so a study that stands still is given up soon
+                }
+            }
+            catch (ServerAway e) { c.Again = true; c.Last = e.Message; if (Away(e)) c.Outage = true; else c.Rounds++; }
+            catch (DmException e) { c.Last = e.Message; if (e.Message.IndexOf("AE title", StringComparison.Ordinal) >= 0 || e.Message.IndexOf("C-MOVE", StringComparison.Ordinal) >= 0 || e.Message.IndexOf("C-GET", StringComparison.Ordinal) >= 0) { Halt(e.Message); return true; } c.Again = true; c.Rounds++; }
+            finally { Interlocked.Decrement(ref InOpen); }
+            if (c.Again && !c.Outage && (Interlocked.Read(ref stalls) != still || waiters > 0 || Paused || Shut)) { c.Outage = true; c.Rounds--; }   // we stood still for long, so it is not the fault of the study that the old PACS gave up
+            lock (gate) c.Fetched = true; Turn(c); return true;
+        }
+        // Nothing more happens to the study by itself: fetch again, or ask whether everything has come
+        void Turn(RelayCase c)
+        {
+            lock (gate) { if (!c.Fetched || c.Live > 0 || c.Closing != 0 || c.Closed) return; if (Off()) return; c.Closing = 1; }
+            if (c.Again && (c.Rounds < Rounds || c.Outage)) { Interlocked.Add(ref Refetched, Left(c).Count); Queue(fetch, c, c.Outage ? 2 : Math.Min(60, 1 << c.Rounds)); return; }
+            if (c.N(RelayCase.Sent) > 0) { c.Passes = 0; Queue(check, c, AskAfter[0]); } else if (!Once(c)) Close(c);
+        }
+
+        // ---- what comes from the old PACS
+        [ThreadStatic] static Head head; [ThreadStatic] static int usual;
+        static byte[] Bigger(byte[] b, int n, long need) { if (need > 0x7FFFFFC7L) throw new DmException("The image is too large to be held in memory"); byte[] x = Pool.Rent((int)Math.Min(0x7FFFFFC7L, Math.Max(need, 2L * n))); Buffer.BlockCopy(b, 0, x, 0, n); Pool.Return(b); return x; }
+        string Catch(DicomLine w, Msg m, string ts, string from)
+        {
+            if (!Space()) { w.Data(null); return "Stopped"; } long kept = slot; byte[] b = null; Flood big = null; bool alone = false; string why = ""; try
+            {
+                byte[] top = Taker.TopOf(m.Cls, m.Sop, ts, from); int n = top.Length; b = Pool.Rent(Math.Max(usual, 60000)); Buffer.BlockCopy(top, 0, b, 0, n); Head h = head ?? (head = new Head());
+                try
+                {
+                    w.Data(delegate(byte[] d, int at, int k)
+                    {
+                        if (why.Length > 0) return; try
+                        {
+                            if (big != null) { why = big.Add(d, at, k); return; } if (n + k + 16 > b.Length) b = Bigger(b, n, (long)n + k + 16); Buffer.BlockCopy(d, at, b, n, k); n += k; if (n < slot || alone) return;
+                            // Too large to be held: it is sent on while it comes. Only when the tags themselves are that large it is held after all, one at a time
+                            Kind g = ts == Assoc.Deflated ? Kind.CutOff : h.LoadPart(b, n); if (g == Kind.Ok) { big = new Flood(this, h, b, top.Length, n, m, ts); b = null; why = big.Open(); } else if (g != Kind.CutOff) why = "The image that came is not complete: " + h.Why; else { alone = true; while (!Monitor.TryEnter(huge, 200)) if (Off()) { alone = false; why = "Stopped"; return; } }
+                        }
+                        catch (DmException e) { why = e.Message; }
+                    });
+                }
+                catch (Exception) { if (big != null) big.Broken(); throw; }
+                CloneHooks.Hit("relay-came"); if (big != null) { if (why.Length == 0) why = big.Finish(); return why.Length == 0 ? "" : src.Refuse(big.Order, m.Sop, why); } if (why.Length > 0) return src.Refuse(null, m.Sop, why);
+                Kind kind = h.Load(b, n); if (kind == Kind.Ok) kind = h.CheckEnd(null); if (kind != Kind.Ok) return src.Refuse(null, m.Sop, "The image that came is not complete: " + h.Why); if (h.Str(0x00080018) != m.Sop) return src.Refuse(null, m.Sop, "The image has another ID than the server said");
+                Order o; RelayCase c; RelayImage x = Accept(h, m, out o, out c, out why); if (x == null) return why; usual = Math.Min(n + 4096, 16 << 20); x.L = new Loaded(); x.L.Hold(b, top.Length, n, h, m.Cls, m.Sop, ts); b = null; why = Change(h, x.L, x.Ch); if (why.Length > 0) { x.L.Free(); Lose(c, m.Sop, why); src.Arrived(o, m.Sop, m.Cls, n); return ""; }
+                long real = Math.Min(kept, x.L.B.Length); Give(kept - real); kept = 0; x.Kept = real; if (alone) { lock (purse) mem += x.L.B.Length - real; x.Kept = x.L.B.Length; }
+                if (!Pace.Take(n, delegate() { return Off(); })) { x.L.Free(); Give(x.Kept); return "Stopped"; } bool late; lock (gate) { late = c.Fetched; if (!late) { Set(c, m.Sop, RelayCase.Memory, null); c.Live++; c.Q.Enqueue(x); ready++; Monitor.Pulse(gate); } } if (late) { Set(c, m.Sop, 0, null); x.L.Free(); Give(x.Kept); return "This image was not asked for"; } src.Arrived(o, m.Sop, m.Cls, n); CloneHooks.Hit("relay-held"); return "";
+            }
+            finally { if (alone) Monitor.Exit(huge); if (b != null) Pool.Return(b); if (kept > 0) Give(kept); }
+        }
+        readonly object huge = new object();
+        // Is this an image that we want, and may it be sent? null: no, and why is what the old PACS is told ("" = thank you)
+        RelayImage Accept(Head h, Msg m, out Order o, out RelayCase c, out string why)
+        {
+            why = ""; c = null; string study = h.Str(0x0020000D); o = src.Of(study); if (o != null) lock (gate) cases.TryGetValue(study, out c); if (o == null || c == null) { why = "This image was not asked for"; return null; }
+            byte had = Had(c, m.Sop); if (had != 0 || o.Have.ContainsKey(m.Sop)) { src.Arrived(o, m.Sop, m.Cls, 0); return null; } string sop = m.Sop;
+            if (!o.Want.Exists(delegate(Picture p) { return p.Sop == sop; })) foreach (KeyValuePair<string, int> z in r.Claim(c.I, new string[] { sop })) { Keep(o, c, m, Twice(z.Value)); return null; }   // it has come to the old PACS after the list
+            RelayImage x = new RelayImage(); x.C = c; x.Ae = plan.ToAe; x.P = new Picture(); x.P.Sop = sop; x.P.Cls = m.Cls; x.P.Series = h.Str(0x0020000E); x.P.Number = h.Str(0x00200013); x.P.Rows = Two(h, 0x00280010); x.P.Columns = Two(h, 0x00280011); x.P.Frames = h.Str(0x00280008);
+            x.Ch = null; string pid = h.Str(0x00100020) ?? ""; if (pid.Trim() != c.S.PatientId.Trim()) r.Own(pid); if (plan.Changes)
+            {
+                List<Rule> l = new List<Rule>(); if (plan.Rules && Rules != null) l.AddRange(Rules); if (plan.Names || plan.ByClinic) { string name = h.Str(0x00080080), clinic; string no = places.Find(name, h.Str, out clinic); if (no.Length > 0) { Keep(o, c, m, no); return null; } if (plan.ByClinic) x.Ae = AeFor(clinic); if (plan.Names && clinic != name) l.Add(Rule.Make(0x00080080, "set", "", clinic)); }
+                if (l.Count > 0) { string e; x.Ch = Editor.Plan(h, l, out e); if (e.Length > 0) { Keep(o, c, m, "The tags could not be changed on the way: " + e); return null; } if (ids && !MayJoin) { e = Joins(h, x.Ch); if (e.Length > 0) { Keep(o, c, m, e); return null; } } }
+            }
+            lock (badAe) if (badAe.Contains(x.Ae)) { Lose(c, sop, "The new PACS does not accept the AE title " + x.Ae); src.Arrived(o, sop, m.Cls, 0); return null; }
+            lock (c) c.AeOf[sop] = x.Ae; Dictionary<string, Picture> there = List(c, x.Ae); Picture q; if (there.TryGetValue(sop, out q)) { string d = Differs(x.P, q); Set(c, sop, d.Length > 0 ? RelayCase.Held : RelayCase.There, d); src.Arrived(o, sop, m.Cls, 0); return null; }
+            { string d = Apart(sop); if (d.Length > 0) { Keep(o, c, m, d); return null; } }
+            // Two connections can bring the same image at the same time. Only the first of them has it
+            lock (c) { if (!c.Now.ContainsKey(sop)) { c.Now[sop] = RelayCase.Memory; return x; } } src.Arrived(o, sop, m.Cls, 0); return null;
+        }
+        // Two patients never become one without a yes
+        string Joins(Head h, List<Change> ch)
+        {
+            string id = h.Str(0x00100020).Trim(), to = id; foreach (Change q in ch) if (q.Tag == 0x00100020) to = (q.New ?? "").Trim(); if (to.Length == 0 && id.Length == 0) return "";
+            string name = StudyList.Person(h.Str(0x00100010)), had = id.Length > 0 ? id : (name.Length > 0 ? name : "a patient") + " without an ID" + (h.Str(0x00102297).Length > 0 ? ", owner " + StudyList.Person(h.Str(0x00102297)) : "") + (h.Str(0x00100030).Length > 0 ? ", born " + h.Str(0x00100030) : "") + (name.Length > 0 ? "" : ", study " + h.Str(0x0020000D)); return r.Joins(had, id, to);
+        }
+        static string Two(Head h, uint t) { int i = h.Find(t); if (i < 0 || h.E[i].Len < 2) return ""; int p = h.E[i].Val; return (h.Big ? h.B[p] << 8 | h.B[p + 1] : h.B[p] | h.B[p + 1] << 8).ToString(); }
+        void Keep(Order o, RelayCase c, Msg m, string why) { Set(c, m.Sop, RelayCase.Held, why); src.Arrived(o, m.Sop, m.Cls, 0); }
+        static string Change(Head h, Loaded l, List<Change> ch)
+        {
+            if (ch == null || ch.Count == 0) return ""; if (h.Deflated) return "The image is compressed as a whole (deflate), so its tags cannot be changed on the way"; try { byte[] n = Editor.Build(h, ch); int k = h.DataStart; Buffer.BlockCopy(n, k, n, 0, n.Length - k); l.ReplaceHead(n, n.Length - k, Editor.BodyStart(h)); return ""; } catch (DmException e) { return "The tags could not be changed on the way: " + e.Message; }
+        }
+
+        // An image that is too large for the memory: it goes to the new PACS while it comes from the old one, on the same thread, so the slower of them decides
+        sealed class Flood
+        {
+            const int Size = 2 << 20; readonly RelayJob J; readonly Head h; readonly byte[] b; readonly int start, n; readonly Msg m; readonly string ts; Assoc a; byte[] part; int k; long all, pix; bool drop, simple, frag, ended; long skip; int have; readonly byte[] hd = new byte[8]; Loaded l; RelayCase c; End e; RelayImage img; public Order Order;
+            public Flood(RelayJob j, Head h, byte[] b, int start, int n, Msg m, string ts) { J = j; this.h = h; this.b = b; this.start = start; this.n = n; this.m = m; this.ts = ts; }
+            // Follows the parts of a compressed image to the mark at its end
+            bool Walk(byte[] d, int p, int c2) { while (c2 > 0 && !ended) { if (skip > 0) { int s = (int)Math.Min(skip, c2); p += s; c2 -= s; skip -= s; continue; } hd[have++] = d[p++]; c2--; if (have < 8) continue; have = 0; uint len = BitConverter.ToUInt32(hd, 4); if (hd[0] != 0xFE || hd[1] != 0xFF || hd[3] != 0xE0) return false; if (hd[2] == 0xDD) ended = true; else if (hd[2] == 0 && len != 0xFFFFFFFF) skip = len; else return false; } return true; }
+            public string Open()
+            {
+                bool own = true; try
+                {
+                    if (h.Str(0x00080018) != m.Sop) return "The image has another ID than the server said"; string why; Order o; RelayImage x = J.Accept(h, m, out o, out c, out why); Order = o; img = x; if (x == null) { drop = why.Length == 0; return why; } frag = h.PixelLen == 0xFFFFFFFF; if (frag && !Walk(b, (int)h.PixelPos, n - (int)h.PixelPos)) return "The image data is damaged"; long after = n - h.PixelPos; pix = frag ? -1L : (long)h.PixelLen; all = after;
+                    int odd = n - start & 1; byte last = b[n - 1]; l = new Loaded(); l.Hold(b, start, n - odd, h, m.Cls, m.Sop, ts); own = false; why = RelayJob.Change(h, l, x.Ch); if (why.Length > 0) { J.Lose(c, m.Sop, why); J.src.Arrived(Order, m.Sop, m.Cls, 0); drop = true; return ""; } part = Pool.Rent(Loaded.Front + Size + 16); if (odd == 1) part[Loaded.Front + k++] = last;
+                    a = J.Line(x.Ae, l.Pair, out e); if (a == null) return "Stopped"; if (!a.Accepts(l.Pair)) { string plain = ts == Assoc.ExplicitVr && !frag ? l.Cls + "|" + Assoc.ImplicitVr : ""; if (plain.Length == 0 || !a.Accepts(plain) || !l.Simplify(true)) { J.Lose(c, m.Sop, Form(ts)); J.src.Arrived(Order, m.Sop, m.Cls, 0); drop = true; Cut(); return ""; } simple = true; }
+                    if (J.Veil()) { Cut(); J.Set(c, m.Sop, 0, null); return "Stopped"; } lock (c) c.AeOf[m.Sop] = x.Ae; a.Begin(l); Interlocked.Increment(ref J.Streamed); return "";
+                }
+                catch (Exception x) { if (!Net(x)) throw; return Lost(x); } finally { if (own) Pool.Return(b); }
+            }
+            string Lost(Exception x) { Cut(); J.Set(c, m.Sop, 0, null); if (e != null) J.Trouble(e, x, false); c.Again = c.Outage = true; return "The connection to the new PACS was cut"; }
+            public string Add(byte[] d, int at, int count)
+            {
+                if (drop) return ""; if (frag && !Walk(d, at, count)) { Cut(); J.Set(c, m.Sop, 0, null); return "The image data is damaged"; } all += count; try { while (count > 0) { if (k == Size) { a.Part(part, Loaded.Front, k, false, 0); k = 0; } int s = Math.Min(count, Size - k); Buffer.BlockCopy(d, at, part, Loaded.Front + k, s); k += s; at += s; count -= s; } return ""; } catch (Exception x) { if (!Net(x)) throw; return Lost(x); }
+            }
+            public string Finish()
+            {
+                if (drop) return ""; if (frag ? !ended : all < pix) { Cut(); J.Set(c, m.Sop, 0, null); return "The image that came is not complete"; } if (simple && all > pix + (pix & 1)) { Cut(); J.Lose(c, m.Sop, Form(ts)); J.src.Arrived(Order, m.Sop, m.Cls, 0); return ""; }
+                try
+                {
+                    if ((k & 1) == 1) part[Loaded.Front + k++] = 0; a.Part(part, Loaded.Front, k, true, all); int id; string text; int st = a.Stored(out id, out text); a.Release(); Shut();
+                    if (st == 0 || st >= 0xB000 && st < 0xC000) { J.Stored(c, m.Sop, all); J.src.Arrived(Order, m.Sop, m.Cls, all); J.Pace.Take(all, J.Off); return ""; } if (st == 0x0111) { J.Double(c, img); J.src.Arrived(Order, m.Sop, m.Cls, all); return ""; } if (st >= 0xA700 && st < 0xA800) { J.Full(Assoc.Text(st, text)); J.Set(c, m.Sop, 0, null); c.Again = c.Outage = true; return "The new PACS is out of space"; } J.Lose(c, m.Sop, Assoc.Text(st, text)); J.src.Arrived(Order, m.Sop, m.Cls, 0); return "";
+                }
+                catch (Exception x) { if (!Net(x)) throw; return Lost(x); }
+            }
+            void Shut() { if (a != null) { a.Dispose(); a = null; lock (J.gate) { J.OutOpen--; J.floodOpen--; } e.Seat.Leave(); } if (l != null) { l.Free(); l = null; } if (part != null) { Pool.Return(part); part = null; } }
+            public void Broken() { Cut(); if (c != null && !drop) J.Set(c, m.Sop, 0, null); }
+            public void Cut() { if (a != null) a.Abort(); Shut(); }
+        }
+        const string Dup = "The new PACS says that it already has an image with this ID (0111), but it is not in this study there. Nothing was replaced";
+        static string Form(string ts) { return "The new PACS does not accept images in the form " + PicForm(ts) + ". The image was not changed or sent"; }
+        internal static string PicForm(string ts) { switch (ts) { case "1.2.840.10008.1.2": case "1.2.840.10008.1.2.1": return "uncompressed (" + ts + ")"; case "1.2.840.10008.1.2.2": return "uncompressed, big endian (" + ts + ")"; case "1.2.840.10008.1.2.1.99": return "deflate (" + ts + ")"; case "1.2.840.10008.1.2.5": return "RLE (" + ts + ")"; case "1.2.840.10008.1.2.4.50": case "1.2.840.10008.1.2.4.51": return "JPEG (" + ts + ")"; case "1.2.840.10008.1.2.4.57": case "1.2.840.10008.1.2.4.70": return "JPEG lossless (" + ts + ")"; case "1.2.840.10008.1.2.4.80": case "1.2.840.10008.1.2.4.81": return "JPEG-LS (" + ts + ")"; case "1.2.840.10008.1.2.4.90": case "1.2.840.10008.1.2.4.91": return "JPEG 2000 (" + ts + ")"; default: return ts; } }
+
+        // ---- sending
+        static bool Net(Exception e) { return e is SocketException || e is IOException || e is ObjectDisposedException || e is System.Security.Authentication.AuthenticationException || e is Rejected; }
+        void Trouble(End e, Exception x, bool connecting) { string why = Sender.Clean(x); lock (gate) { if (e.Down) return; if (!connecting && ++e.Fails < 4 && !Sender.TimedOut(x)) return; e.Down = true; e.Why = why; e.At = Mono.Now.AddSeconds(Math.Min(RetrySeconds, connecting && e.Fails < 3 ? 1 : RetrySeconds)); e.Fails++; } if (e.Fails < 4) return; if (e.Fails == 4 || e.Fails % 200 == 0) Log.Enqueue("warn|" + e.Host + ":" + e.Port + " does not answer: " + why + ". It is tried again every " + RetrySeconds + " seconds"); }
+        // The new PACS was cut off while nothing waited to be sent. Nobody would try it again, and the fetching waits for it, so it is asked here
+        void Knock()
+        {
+            foreach (End e in ends)
+            {
+                lock (gate) { if (!e.Down || e.Busy || Mono.Now < e.At || Paused || Shut || !e.Seat.Enter()) continue; e.Busy = true; } End x = e;
+                ThreadPool.QueueUserWorkItem(delegate(object o) { bool up = false; string why = ""; try { string im = "1.2.840.10008.5.1.4.1.1.2|" + Assoc.ImplicitVr; using (Assoc a = new Assoc(x.Host, x.Port, plan.Tls, plan.Thumb, plan.Calling, plan.ToAe, new List<string>(new string[] { im }), 10000)) a.Release(); up = true; } catch (Rejected) { up = true; } catch (Exception q) { why = Sender.Clean(q); } finally { x.Seat.Leave(); } lock (gate) { x.Busy = false; if (up) { if (x.Down && x.Fails > 3) Log.Enqueue("info|" + x.Host + ":" + x.Port + " answers again"); x.Down = false; } else { x.Why = why; x.At = Mono.Now.AddSeconds(RetrySeconds); } Monitor.PulseAll(gate); } });
+            }
+        }
+        void Works(End e) { if (e.Down || e.Fails > 0) lock (gate) { if (e.Down && e.Fails > 3) Log.Enqueue("info|" + e.Host + ":" + e.Port + " answers again"); e.Down = false; e.Fails = 0; Monitor.PulseAll(gate); } }
+        // A connection to one of the servers of the new PACS. null = stopped. Waits while none of them answers
+        Assoc Line(string ae, string pair, out End e) {
+            Assoc a = null; e = null; DateTime since = Mono.Now; lock (gate) floodWait++; try { while (!Off()) { if (FloodMay(since)) { a = Connect(0, ae, pair, out e); if (a != null) { lock (gate) { floodOpen++; floodLast = true; } return a; } } Nap(50); } return null; } finally { lock (gate) floodWait--; }
+        }
+        Assoc Connect(int id, string ae, string first, out End e)
+        {
+            e = null; DateTime now = Mono.Now; lock (gate) { for (int i = 0; i < ends.Count && e == null; i++) { End x = ends[(id + i) % ends.Count]; if (!x.Down) e = x; } if (e == null) for (int i = 0; i < ends.Count; i++) { End x = ends[(id + i) % ends.Count]; if (x.Down && !x.Busy && now >= x.At) { e = x; x.Busy = true; break; } } if (e == null) return null; pairs.Add(first); }
+            bool sits = false; List<string> p = new List<string>(); p.Add(first); if (first.EndsWith("|" + Assoc.ExplicitVr, StringComparison.Ordinal)) p.Add(first.Substring(0, first.IndexOf('|') + 1) + Assoc.ImplicitVr); lock (gate) foreach (string s in pairs) if (p.Count < 120) p.Add(s); try
+            {
+                if (!e.Seat.Enter()) return null; sits = true; Assoc a; int w = e.NoWindow ? 1 : Math.Max(1, Window), ms = Math.Min(plan.Timeout, 30) * 1000; try { a = new Assoc(e.Host, e.Port, plan.Tls, plan.Thumb, plan.Calling, ae, p, ms, w); if (w > 1) e.WindowOk = true; } catch (NoDicom x) { if (w == 1 || e.WindowOk || Sender.TimedOut(x.InnerException)) throw; a = new Assoc(e.Host, e.Port, plan.Tls, plan.Thumb, plan.Calling, ae, p, ms, 1); e.NoWindow = true; }
+                a.Limit(plan.Timeout * 1000); a.Keep = true; lock (gate) { OutOpen++; goodAe.Add(ae); aeNo.Remove(ae); } if (e.Down) lock (gate) { if (e.Fails > 3) Log.Enqueue("info|" + e.Host + ":" + e.Port + " answers again"); e.Down = false; Monitor.PulseAll(gate); } sits = false; return a;
+            }
+            catch (Rejected x)
+            {
+                if (!x.Permanent) lock (gate) { outCap = Math.Max(1, OutOpen > 1 ? OutOpen - 1 : 1); outCapAt = now.AddSeconds(10); } else { bool give = false; lock (gate) { DateTime since; if (!aeNo.TryGetValue(ae, out since)) aeNo[ae] = since = now; give = x.Ae && !goodAe.Contains(ae) || (now - since).TotalSeconds > 60; } if (give) { if (!plan.ByClinic || ae == plan.ToAe) Halt("Nothing more is sent. " + x.Message.Replace("The PACS", "The new PACS")); else { lock (badAe) badAe.Add(ae); Log.Enqueue("error|The new PACS does not accept the AE title " + ae); } } } Nap(300); return null;
+            }
+            catch (Exception x) { if (!Net(x)) throw; Trouble(e, x, true); return null; }
+            finally { if (sits) e.Seat.Leave(); e.Busy = false; }
+        }
+        void Full(string why) { if (full.Length == 0) Log.Enqueue("warn|" + why + ". It is tried again"); full = why; fullAt = Mono.Now.AddSeconds(Math.Min(60, RetrySeconds * 2)); }
+        void Stored(RelayCase c, string sop, long size) { Set(c, sop, RelayCase.Sent, null); Interlocked.Increment(ref Passed); Interlocked.Add(ref Bytes, size); streak = 0; if (full.Length > 0) { full = ""; Log.Enqueue("info|The new PACS saves images again"); } CloneHooks.Hit("relay-stored"); }
+        // The next image for a connection. Every connection stays with one study as long as it has images, because many PACS can only save one image at a time in a study
+        RelayImage Take(ref RelayCase cur)
+        {
+            lock (gate)
+            {
+                if (later.Count > 0) { DateTime now = Mono.Now; for (int i = later.Count - 1; i >= 0; i--) if (later[i].After <= now) { later[i].C.Q.Enqueue(later[i]); ready++; later.RemoveAt(i); } }
+                if (ready == 0 || full.Length > 0 && Mono.Now < fullAt) return null; if (cur != null && cur.Q.Count == 0) { cur.Lanes--; cur = null; } if (cur == null) { RelayCase best = null; foreach (RelayCase c in open) if (c.Q.Count > 0 && (best == null || c.Lanes < best.Lanes)) best = c; if (best == null) return null; cur = best; cur.Lanes++; } ready--; if (full.Length > 0) fullAt = Mono.Now.AddSeconds(Math.Min(60, RetrySeconds * 2)); return cur.Q.Dequeue();
+            }
+        }
+        // The image leaves the memory
+        void Drop(RelayImage x) { x.L.Free(); Give(x.Kept); RelayCase c = x.C; lock (gate) c.Live--; Turn(c); }
+        void Back(RelayImage x, double seconds) { lock (gate) { if (seconds > 0) { x.After = Mono.Now.AddSeconds(seconds); later.Add(x); } else { x.C.Q.Enqueue(x); ready++; } Monitor.Pulse(gate); } }
+        void Answer(RelayImage x, int st, string text)
+        {
+            string sop = x.L.Sop; long size = x.L.N - x.L.Start; if (st == 0 || st >= 0xB000 && st < 0xC000 ) { if (st >= 0xB000) Log.Enqueue("info|The new PACS saved " + sop + " with a remark (" + st.ToString("X4") + (text.Length > 0 ? ", " + text : "") + ")"); Stored(x.C, sop, size); Drop(x); return; }
+            if (st == 0x0111) { Double(x.C, x); Drop(x); return; } string why = Assoc.Text(st, text).Replace("The PACS", "The new PACS"); if (st >= 0xA700 && st < 0xA800) { if (x.Mark != Passed && Passed > 0) x.Full++; x.Mark = Passed; if (x.Full < 20) { outFlow.Slow(clock.Elapsed.TotalSeconds); Full(why); Back(x, 1); return; } }
+            else if (++x.Tries < (st == 0x0110 ? 5 : (st >= 0xC000 && st < 0xD000 || st < 0 ? 2 : 1))) { Back(x, 2 * x.Tries); return; } Lose(x.C, sop, why); Drop(x);
+        }
+        // The new PACS has an image with this ID. It can be the same one, that came between or whose answer was lost, so that is looked at before the study is closed. Nothing counts as moved here
+        void Double(RelayCase c, RelayImage x) { lock (c) c.Dups[x.P.Sop] = x; Set(c, x.P.Sop, RelayCase.Sent, null); }
+        // Nobody knows whether it was saved, so it is sent again. An image that cuts the connection every time while others get through is given up
+        void Cut(RelayImage x, string why) { x.Maybe = true; if (x.Cuts == 0 || x.Mark != Passed) x.Cuts++; x.Mark = Passed; if (x.Cuts > 4) { Lose(x.C, x.L.Sop, "The connection is lost every time this image is sent: " + why); Drop(x); } else Back(x, x.Cuts > 1 ? 1 : 0); }
+        // Anonymise was switched on just now. Asked before every image, because the loop that looks after the job can be late on a busy computer
+        bool Veil() { if (Shared == null || Shared.Hiding == 0) return false; Halt(Veiled); return true; }
+        void Send(int id)
+        {
+            Assoc a = null; End e = null; RelayCase cur = null; List<KeyValuePair<int, RelayImage>> outs = new List<KeyValuePair<int, RelayImage>>(); RelayImage x = null;
+            Action<bool> close = delegate(bool nice) { if (a == null) return; if (nice) a.Release(); else a.Abort(); a = null; lock (gate) OutOpen--; e.Seat.Leave(); };
+            Action answer = delegate() { int no; string text; int st = a.Stored(out no, out text), k = outs.FindIndex(delegate(KeyValuePair<int, RelayImage> f) { return f.Key == no; }); if (k < 0) throw new IOException("The new PACS answered about an image that was not sent"); RelayImage y = outs[k].Value; outs.RemoveAt(k); if (e.Fails > 0) lock (gate) e.Fails = 0; CloneHooks.Hit("relay-answered"); Answer(y, st, text); };
+            Action<Exception> broken = delegate(Exception ex) { close(false); string why = Sender.Clean(ex); KeyValuePair<int, RelayImage>[] l = outs.ToArray(); outs.Clear(); foreach (KeyValuePair<int, RelayImage> f in l) Cut(f.Value, why); if (e != null) Trouble(e, ex, false); };
+            try
+            {
+                while (true)
+                {
+                    x = null; bool rest = Fatal.Length > 0 || Stop || id >= Math.Min(Mine, Math.Min(outFlow.Target, outCap)) || a == null && !AnySeat(); if (!rest) x = Take(ref cur);
+                    if (x == null)
+                    {
+                        if (outs.Count > 0) { try { answer(); } catch (Exception ex) { if (!Net(ex)) throw; broken(ex); } continue; } if (cur != null && rest) { lock (gate) cur.Lanes--; cur = null; } if (Off() || ended) return;
+                        if (a != null && (id >= Mine || (Mono.Now - a.Used).TotalSeconds > 8)) close(true); lock (gate) if (ready == 0 || rest) Monitor.Wait(gate, rest ? 100 : 30); else Monitor.Wait(gate, 5); continue;
+                    }
+                    bool sending = false; try
+                    {
+                        string pair = x.L.Pair; if (a != null && (a.Called != x.Ae || !a.Asked(pair))) { while (outs.Count > 0) answer(); close(true); } if (a != null && outs.Count == 0 && a.Gone) close(false);
+                        if (a == null) { a = Connect(id, x.Ae, pair, out e); if (a != null) lock (gate) floodLast = false; if (a == null) { bool dead; lock (badAe) dead = badAe.Contains(x.Ae); if (dead) { Lose(x.C, x.L.Sop, "The new PACS does not accept the AE title " + x.Ae); Drop(x); } else { Back(x, 0); Nap(150); } x = null; continue; } }
+                        if (!a.Accepts(pair)) { string plain = x.L.Ts == Assoc.ExplicitVr ? x.L.Cls + "|" + Assoc.ImplicitVr : ""; if (plain.Length == 0 || !a.Accepts(plain) || !x.L.Simplify()) { Lose(x.C, x.L.Sop, Form(x.L.Ts)); Drop(x); x = null; continue; } }   // the pixels are the same, only the tags are written in another way
+                        int max = x.Cuts > 0 ? 1 : a.Window; while (outs.Count > 0 && (outs.Count >= max || a.Ready)) answer(); if (Veil()) { Back(x, 0); x = null; continue; } string bar = Aparts ? Apart(x.L.Sop) : ""; if (bar.Length > 0) { Set(x.C, x.L.Sop, RelayCase.Held, bar); Drop(x); x = null; continue; } sending = true; int no = a.Store(x.L); outs.Add(new KeyValuePair<int, RelayImage>(no, x)); x = null; sending = false; CloneHooks.Hit("relay-sent"); if (max == 1) answer();
+                    }
+                    catch (Exception ex) { if (!Net(ex)) { if (x != null) { Lose(x.C, x.L.Sop, "The image could not be sent: " + ex.Message); Drop(x); x = null; } close(false); KeyValuePair<int, RelayImage>[] l = outs.ToArray(); outs.Clear(); foreach (KeyValuePair<int, RelayImage> f in l) Cut(f.Value, "The connection was closed"); continue; } if (x != null) { if (sending) outs.Add(new KeyValuePair<int, RelayImage>(-1, x)); else Back(x, 0); x = null; } broken(ex); }
+                }
+            }
+            finally { try { while (a != null && outs.Count > 0) answer(); } catch (Exception) { } close(true); }
+        }
+
+        // ---- straight between the servers: the old PACS is asked to send, and the new one whether it has come
+        void Push(RelayCase c)
+        {
+            // The whole study is only asked for when nothing at all is held here. The old PACS can have more images than it lists, and one of those may be held
+            List<Picture> left = Left(c); bool held = c.N(RelayCase.Held) > 0 || Aparts, whole = !held && (left.Count == 0 || c.Rounds == 0 && left.Count == c.O.Want.Count || !c.O.Counted && c.SentN < 0); if (left.Count == 0 && !whole) { if (c.Fault.Length > 0) lock (c) left = c.O.Want.FindAll(delegate(Picture p) { byte b; return c.Now.TryGetValue(p.Sop, out b) && b == RelayCase.Proven; }); if (left.Count == 0) { c.Rounds = Math.Max(c.Rounds, 3); c.Outage = false; lock (gate) c.Fetched = true; Turn(c); return; } } int had = -1; Func<bool> alive = delegate() { try { int n = Ask<int>(plan.ToAe, delegate(Fetcher f) { return f.Has(c.S.Uid, new string[0], false).Count; }); bool more = n > had; had = n; return more; } catch (DmException) { return false; } }; string why = "";
+            try
+            {
+                List<List<Picture>> groups = new List<List<Picture>>(); if (whole) { groups.Add(null); c.SentN = -1; c.WholeBad = c.Extra = 0; } else foreach (IGrouping<string, Picture> g in left.GroupBy(delegate(Picture p) { return p.Series; })) { List<Picture> l = g.ToList(); for (int i = 0; i < l.Count; i += 50) groups.Add(l.GetRange(i, Math.Min(50, l.Count - i))); }
+                foreach (List<Picture> g in groups)
+                {
+                    if (Off()) return; if (!Pace.Take(0, Off)) return; int told = 0; Msg m = src.Push(c.S.Uid, g, plan.ToAe, alive, delegate(Msg q) { if (q.Good > told) { Interlocked.Add(ref src.Files, q.Good - told); told = q.Good; } }); if (m == null) return; if (m.Status == 0xA801) { Halt("The old PACS does not know the new one. IT must add it to the old PACS: AE title " + plan.ToAe + ", address " + plan.Hosts.Replace(":", " port ")); return; } bool bad = m.Bad > 0 || m.Status != 0 && !(m.Status == 0xB000 && m.Bad == 0); if (g == null) { c.SentN = Math.Max(m.Good, told > 0 ? told : -1); c.WholeBad = m.Bad > 0 ? m.Bad : (bad ? 1 : 0); } else if (m.Good > g.Count) c.O.Error = "The old PACS sent " + m.Good + " images when it was asked for " + g.Count + ", so nobody knows which ones"; if (bad) why = "The old PACS could not send " + (m.Bad > 0 ? m.Bad + (m.Bad == 1 ? " image" : " images") : "the images") + " to the new one (status " + (m.Status < 0 ? "missing" : m.Status.ToString("X4")) + (m.Text.Length > 0 ? ", " + m.Text : "") + ")"; if (m.Good > told) Interlocked.Add(ref src.Files, m.Good - told);
+                }
+            }
+            catch (ServerAway e) { if (Away(e)) c.Outage = true; else c.Rounds++; why = e.Message; }
+            CloneHooks.Hit("relay-pushed"); c.Last = c.Fault = why; foreach (Picture p in left) { lock (c) c.AeOf[p.Sop] = plan.ToAe; if (Had(c, p.Sop) == 0) Set(c, p.Sop, RelayCase.Sent, null); } c.Rounds++; lock (gate) c.Fetched = true; Turn(c);
+        }
+        // Every image in the list has come, but the old PACS could not send something. Is it asked once more?
+        bool Once(RelayCase c) { if (!plan.Straight || c.O == null || c.Error.Length > 0 || c.Fault.Length == 0 && c.Extra == 0 || c.Rounds >= 3 && !c.Outage) return false; Queue(fetch, c, c.Outage ? 2 : 1); return true; }
+        // Straight between the servers no image is seen here, so a study is complete only when everything that the old PACS says fits with what the new one has. "" = it does
+        string Doubt(RelayCase c, int have)
+        {
+            if (!plan.Straight || c.O == null) return ""; if (c.O.Error.Length > 0) return c.O.Error; if (!c.O.Listed) return "The old PACS did not list all images of the study" + (c.S.Images > 0 ? " (" + c.O.Want.Count + " of " + c.S.Images + ")" : "") + (c.Fault.Length > 0 ? ". " + c.Fault : ", so nobody knows whether all have come"); if (c.Fault.Length > 0) return c.Fault + ". Every image in its list is in the new PACS. To know whether there are more, copy the study through this computer";
+            if (c.Extra > 0) return "The old PACS says that " + c.Extra + (c.Extra == 1 ? " image" : " images") + " could not be sent, but not which. " + (c.Extra == 1 ? "It is" : "They are") + " not in its list of images"; if (c.SentN > have) return "The old PACS says that it sent " + c.SentN + " images, but the new one is only known to have " + have; if (!c.O.Counted && c.SentN < 0) return "The old PACS does not say how many images the study has" + (c.N(RelayCase.Held) > 0 || Aparts ? ". Images are held on this computer, so it was only asked for the images in its list. Copy the study through this computer" : ", so nobody knows whether all have come"); return "";
+        }
+
+        // ---- files
+        volatile string diskAway = "";
+        void Disk() { if (plan.Files && !Win.Exists(plan.Folder)) { if (diskAway.Length == 0) Log.Enqueue("warn|The folder cannot be reached: " + plan.Folder + ". Continues when it is back"); diskAway = plan.Folder; } else if (diskAway.Length > 0) { diskAway = ""; Win.ForgetFolders(); Log.Enqueue("info|The folder is back: " + plan.Folder); } }
+        // What was left of files that were not complete when the program was stopped
+        static void Sweep(string dir) { List<string> l = new List<string>(); long old = DateTime.Now.AddHours(-1).ToFileTime(); Win.List(dir, delegate(FindData d) { if (d.Name.EndsWith(".dmtmp", StringComparison.Ordinal) && ((long)d.WtHigh << 32 | d.WtLow) < old) l.Add(d.Name); }); foreach (string n in l) Win.Delete(Win.Join(dir, n)); }
+        // The folders and the names are the choices of Sort. A number, or the name that a file has, does not exist here: then the name is the image ID
+        SortPlan sort; bool byPlace; readonly ConcurrentDictionary<string, SortPlan> sorts = new ConcurrentDictionary<string, SortPlan>(StringComparer.Ordinal);
+        void Shelves()
+        {
+            string[] l = SortPlan.Split(plan.Levels), n = plan.FileName.IndexOf(':') >= 0 ? SortPlan.Split(plan.FileName.Substring(plan.FileName.IndexOf(':') + 1)) : new string[0]; bool own = n.Length > 0 && Array.IndexOf(n, "Number") < 0 && SortPlan.GoodName(plan.FileName); sort = new SortPlan(l, own ? plan.FileName : "sop"); sort.Ae = places.Ae; sort.DefaultAe = plan.ToAe; sort.Tidy = true; byPlace = l.Concat(own ? n : new string[0]).Any(delegate(string x) { return x == "Clinic" || x == "AE title"; }); sort.Learn(r.Patients());
+        }
+        string FileOf(Head h)
+        {
+            SortPlan p = sort; Tagged t = new Tagged(); t.H = h; if (byPlace)
+            {
+                string name = (h.Str(0x00080080) ?? "").Trim(), clinic, no = places.Find(name, h.Str, out clinic); if (no.Length > 0) throw new DmException(no); string key = name + "\n" + clinic; if (!sorts.TryGetValue(key, out p)) { Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal); d[name] = clinic; sorts[key] = p = sort.With(d); }
+            }
+            string f = p.Folder(t, 0); return (f.Length == 0 ? "" : f + "\\") + p.FileName(t, "", 0, 0);
+        }
+        void Saved(Order o, Got g) { RelayCase c; lock (gate) cases.TryGetValue(g.Study, out c); if (c == null) throw new DmException("This image was not asked for"); foreach (KeyValuePair<string, int> z in r.Claim(c.I, new string[] { g.Sop })) throw new DmException(Twice(z.Value)); lock (c) c.Files[g.Sop] = g; Set(c, g.Sop, RelayCase.Sent, null); Interlocked.Increment(ref Passed); Interlocked.Add(ref Bytes, g.Size); streak = 0; CloneHooks.Hit("relay-file"); }
+        [ThreadStatic] static Tray tray;
+        void ReadBack(RelayCase c)
+        {
+            List<Got> l; lock (c) l = c.Files.Values.ToList(); foreach (Got g in l) { if (Off()) return; if (Had(c, g.Sop) != RelayCase.Sent) continue; string p = Win.Join(plan.Folder, g.Path); bool same = false; string why = ""; try { same = CloneJob.SumOf(p, tray ?? (tray = new Tray())).Equals(g.Sum); } catch (DmException e) { why = e.Message; if (!Win.Exists(plan.Folder)) { Disk(); Queue(check, c, 2); return; } } if (same) { Set(c, g.Sop, RelayCase.Proven, null); continue; } Win.Delete(p); lock (c) c.Files.Remove(g.Sop); Set(c, g.Sop, 0, null); lock (c) c.Why[g.Sop] = "The file was not the same when it was read back" + (why.Length > 0 ? ": " + why : ""); c.Again = true; }
+            if (c.Again && c.Rounds < Rounds) { c.Rounds++; Queue(fetch, c, 1); return; } Close(c);
+        }
+
+        // ---- proof
+        bool Check(int id)
+        {
+            RelayCase c; lock (gate) { c = Pull(check); if (c == null) return false; } if (plan.Files) { c.Again = false; ReadBack(c); return true; }
+            try
+            {
+                List<IGrouping<string, string>> by; lock (c) by = c.Now.Where(delegate(KeyValuePair<string, byte> x) { return x.Value == RelayCase.Sent; }).Select(delegate(KeyValuePair<string, byte> x) { return x.Key; }).GroupBy(delegate(string s) { return c.AeOf[s]; }).ToList(); int gone = 0;
+                foreach (IGrouping<string, string> g in by) { List<string> l = g.ToList(); HashSet<string> have = Ask<HashSet<string>>(g.Key, delegate(Fetcher f) { return f.Has(c.S.Uid, l, false); }); Dictionary<string, Picture> now = null; foreach (string s in l)
+                    {
+                        if (!have.Contains(s)) { gone++; continue; } RelayImage x; lock (c) c.Dups.TryGetValue(s, out x); if (x == null) { Set(c, s, RelayCase.Proven, null); continue; }
+                        if (now == null) { lock (c.At) c.At.Remove(g.Key); now = List(c, g.Key); } Picture q; string d = now.TryGetValue(s, out q) ? Differs(x.P, q) : ""; Set(c, s, d.Length > 0 ? RelayCase.Held : (x.Maybe ? RelayCase.Proven : RelayCase.There), d);
+                    }
+                }
+                CloneHooks.Hit("relay-checked"); if (gone == 0) { if (!Once(c)) Close(c); return true; } lock (c) if (c.Passes >= 2 && c.Now.All(delegate(KeyValuePair<string, byte> x) { return x.Value != RelayCase.Sent || c.Dups.ContainsKey(x.Key); })) c.Passes = AskAfter.Length; if (++c.Passes < AskAfter.Length && !(c.Outage && plan.Straight)) { Queue(check, c, AskAfter[c.Passes]); return true; }
+                if (plan.Straight && c.WholeBad > 0) { c.Extra = Math.Max(0, c.WholeBad - gone); c.WholeBad = 0; } if (plan.Straight && (c.Rounds < 3 || c.Outage)) { c.Again = false; Again(c, c.Last); Queue(fetch, c, c.Outage ? 2 : 1); return true; }
+                string[] lost; HashSet<string> dups; lock (c) { lost = c.Now.Where(delegate(KeyValuePair<string, byte> x) { return x.Value == RelayCase.Sent; }).Select(delegate(KeyValuePair<string, byte> x) { return x.Key; }).ToArray(); dups = new HashSet<string>(c.Dups.Keys, StringComparer.Ordinal); }
+                foreach (string s in lost) if (dups.Contains(s)) Set(c, s, RelayCase.Held, Dup); else Lose(c, s, plan.Straight ? (c.Last.Length > 0 ? c.Last : "The old PACS says that it has sent the image, but the new one does not have it") : "The new PACS said yes, but it does not have the image"); Close(c);
+            }
+            catch (DmException e) { c.Error = "The new PACS cannot tell what it has, so nothing is proven: " + e.Message; Close(c); }
+            return true;
+        }
+        void Again(RelayCase c, string why) { lock (c) foreach (string s in c.Now.Where(delegate(KeyValuePair<string, byte> x) { return x.Value == RelayCase.Sent; }).Select(delegate(KeyValuePair<string, byte> x) { return x.Key; }).ToArray()) { c.Now.Remove(s); if (why.Length > 0) c.Why[s] = why; Interlocked.Decrement(ref Done); } }
+        // The end of a study, whatever it became
+        void Close(RelayCase c)
+        {
+            lock (gate) { if (c.Closed) return; c.Closed = true; }
+            List<RelayTrouble> l = new List<RelayTrouble>(); int ok = 0, held = 0, bad = 0, before = 0; HashSet<string> all = new HashSet<string>(StringComparer.Ordinal); if (c.O != null) foreach (Picture p in c.O.Want) all.Add(p.Sop); lock (c) { foreach (string s in c.Now.Keys) all.Add(s); foreach (string s in c.Why.Keys) all.Add(s); }
+            foreach (string s in all) { byte b = Had(c, s); if (b == RelayCase.Proven || b == RelayCase.There) { ok++; if (b == RelayCase.There) before++; continue; } RelayTrouble t = new RelayTrouble(); t.Sop = s; string w; lock (c) t.Why = c.Why.TryGetValue(s, out w) ? w : (c.Error.Length > 0 ? c.Error : (c.Last.Length > 0 ? c.Last : "It did not come from the old PACS")); t.Held = b == RelayCase.Held; if (t.Held) held++; else { bad++; if (b != RelayCase.Bad) Set(c, s, RelayCase.Bad, t.Why); } l.Add(t); }
+            string why = c.Error; if (why.Length == 0 && bad == 0 && c.Last.Length > 0 && (c.Again && held == 0 || c.Short)) why = c.Last; if (why.Length == 0 && bad == 0) why = Doubt(c, ok); bool part = why.Length > 0 || bad > 0; if (why.Length == 0 && l.Count > 0) { RelayTrouble first = l.Find(delegate(RelayTrouble t) { return !t.Held; }) ?? l[0]; why = l.Count == 1 ? first.Why : l.Count + " of " + all.Count + " images: " + first.Why; } if (!part && held == 0 && ok < all.Count) part = true;
+            bool old = !part && held == 0 && ok > 0 && before == ok; r.Finish(c.I, part ? RelayState.Failed : (held > 0 ? RelayState.Held : (old ? RelayState.There : RelayState.Done)), ok, why, l); if (old) Interlocked.Increment(ref StudiesThere); Interlocked.Add(ref Total, all.Count - c.Counted); if (part) Interlocked.Increment(ref StudiesBad); else if (held > 0) Interlocked.Increment(ref StudiesHeld); else Interlocked.Increment(ref StudiesDone); if (part || held > 0) Log.Enqueue((part ? "error" : "warn") + "|Study from " + r.DateOf(c.I) + ", patient " + c.S.PatientId + ": " + why); CloneHooks.Hit("relay-closed");
+            lock (gate) { open.Remove(c); cases.Remove(c.S.Uid); Monitor.PulseAll(gate); }
+        }
+
+        // Some studies that are as different as possible and not too large
+        int[] Pick(int n)
+        {
+            HashSet<string> had = new HashSet<string>(); List<int> l = new List<int>(); int[] todo = this.todo.OrderBy(delegate(int i) { return r.Alike(i) ? 1 : 0; }).ToArray(); foreach (int max in new int[] { 300, int.MaxValue }) foreach (int i in todo) { if (l.Count >= n) break; if (r.Images(i) > max || l.Contains(i)) continue; if (had.Add(r.Modality(i) + "|" + r.Clinic(i))) l.Add(i); } foreach (int i in todo) { if (l.Count >= n) break; if (r.Images(i) <= 300 && !l.Contains(i)) l.Add(i); } foreach (int i in todo) { if (l.Count >= n) break; if (!l.Contains(i)) l.Add(i); } return l.ToArray();
+        }
+        // The same text means the same places, the same changes on the way and the same names of files
+        public string Print()
+        {
+            Key k = Key.New(); k.Add(plan.Key + "|" + plan.Way + "|" + plan.Names + plan.Rules + plan.ByClinic); if (plan.Files) k.Add(plan.Levels + "|" + plan.FileName); if (plan.Changes || plan.Files) places.Print(ref k);
+            if (plan.Changes && plan.Rules && Rules != null) foreach (Rule q in Rules) { k.Add(q.Tag + "|" + q.How + "|" + q.Find + "|" + q.Value + "|" + q.From + "|" + q.IfTag + "|" + q.IfHow + "|" + q.IfText + "|" + q.Set); if (q.Map != null) foreach (string s in q.Map.Keys.OrderBy(delegate(string x) { return x; }, StringComparer.Ordinal)) k.Add(s + "=" + q.Map[s]); } return k.ToString();
+        }
+        protected override void Run() { r.DropRun(); try { Work(); } finally { foreach (End e in ends) if (e.Seat != null) e.Seat.Quit(); r.DropRun(); } }
+        void Work()
+        {
+            string no, wrong = plan.Wrong(); if (wrong.Length > 0) throw new DmException(wrong); if (r.Problem.Length > 0) throw new DmException(r.Problem); if (!r.Listed) throw new DmException("Read the list of studies first"); no = Hidden(Shared, Home); if (no.Length > 0) throw new DmException(no); no = News(); if (no.Length > 0) throw new DmException("Nothing is copied. " + no); if (plan.Straight && (plan.Names || plan.Rules || plan.ByClinic)) Log.Enqueue("info|Straight between the servers nothing can be changed on the way");
+            Now = "Preparing"; ReadHolds(); if (Stop) return; r.LoadOwners(); if (plan.Files) Shelves(); ids = plan.Changes && plan.Rules && Rules != null && Rules.Exists(delegate(Rule q) { return q.Tag == 0x00100020; }); if (ids && !MayJoin) r.LoadPatients(); if (Trial > 0) todo = Pick(Trial); if (todo.Length > 0) r.SaveRun(todo, Trial, MayJoin, Print()); if (plan.Oldest && Trial == 0) Array.Reverse(todo); Tried.AddRange(Trial > 0 ? todo : new int[0]); Studies = todo.Length; long sum = 0; foreach (int i in todo) sum += r.Images(i); Total = sum; if (todo.Length == 0) return;
+            long ram = Ram(); most = MemoryMost > 0 ? MemoryMost : Math.Min(1L << 30, Math.Max(256L << 20, ram / 8)); slot = Math.Max(1 << 20, most / 16); ThreadPool.SetMinThreads(64, 64); foreach (KeyValuePair<string, int> e in plan.Files ? new List<KeyValuePair<string, int>>() : plan.Ends) { End x = new End(); x.Host = e.Key; x.Port = e.Value; x.Nr = ends.Count; ends.Add(x); } if (plan.Straight) ends.Clear(); foreach (End e in ends) e.Seat = Seats.Join(e.Host, e.Port, "PACS to PACS", plan.ToConnections, true); Sit();
+            int inMost = plan.From.Connections > 0 ? plan.From.Connections : 16, outMost = plan.ToConnections > 0 ? plan.ToConnections : 32; inFlow = new Flow(plan.From.Connections > 0 ? inMost : 4, plan.From.Connections > 0 ? inMost : 1, inMost); outFlow = new Flow(plan.ToConnections > 0 ? outMost : 6, plan.ToConnections > 0 ? outMost : 1, outMost); if (plan.Files || plan.Straight) outMost = 0; int look0 = 6, checks = 8; maxOpen = inMost + 24; if (plan.Files) Win.MakeDir(plan.Folder);
+            using (src = new Fetcher(plan.From, Off))
+            {
+                src.More = true; src.Pace = Pace; src.Waits = delegate() { return waiters > 0 || Paused; }; if (plan.Files) { src.Adopt = true; src.Place = FileOf; src.Saved = Saved; src.Room = delegate(long n) { Veil(); while (!Off()) { long f = Win.Free(plan.Folder); if (!Paused && !Shut && (f < 0 || f - n > Math.Max(TestHooks.DiskFloor, 1 << 20))) return true; if (!Paused && !Shut) InWait = "The disk is almost full. Continues when there is room."; Nap(200); } return false; }; src.Begin(plan.Folder); Sweep(Win.Join(plan.Folder, ".in")); } else if (!plan.Straight) { src.Into = Catch; src.Begin(""); }
+                List<Thread> th = new List<Thread>(); Action<Action> go = delegate(Action w) { Thread t = new Thread(delegate() { try { w(); } catch (Exception e) { Log.Enqueue("error|" + e); Halt("An error in the program: " + e.Message); } }, 512 * 1024); t.IsBackground = true; th.Add(t); t.Start(); }; List<Thread> steps = new List<Thread>();
+                for (int i = 0; i < look0; i++) go(delegate() { Loop(Look, 0); }); for (int i = 0; i < checks; i++) go(delegate() { Loop(Check, 0); }); for (int i = 0; i < inMost; i++) { int k = i; go(delegate() { Loop(Fetch, k); }); } for (int i = 0; i < outMost; i++) { int k = i; go(delegate() { Send(k); }); }
+                double save = 0, disk = 0; long lastW = 0; while (th.Exists(delegate(Thread t) { return t.IsAlive; }))
+                {
+                    Thread.Sleep(50); Sit(); double s = clock.Elapsed.TotalSeconds; lock (gate) { if (Finished) ended = true; if (Finished || Off()) Monitor.PulseAll(gate); if (srcCap < int.MaxValue && Mono.Now > srcCapAt) { srcCap++; srcCapAt = Mono.Now.AddSeconds(10); if (srcCap >= inMost) srcCap = int.MaxValue; } if (outCap < int.MaxValue && Mono.Now > outCapAt) { outCap++; outCapAt = Mono.Now.AddSeconds(5); if (outCap >= outMost) outCap = int.MaxValue; } }
+                    if (Off()) { lock (purse) Monitor.PulseAll(purse); continue; } if (Shared != null && Shared.Hiding > 0) { Halt(Veiled); continue; } Probe(); if (Interlocked.Read(ref ready) == 0) Knock(); bool wait = waiters > 0; bool busy; lock (gate) busy = fetch.Count > 0; string t; while (src.Log.TryDequeue(out t)) Log.Enqueue(t);
+                    inFlow.Tick(s, InBytes + 1e5 * InFiles, InFiles, !wait && !Paused && busy && srcAway.Length == 0 && Pace.PerSecond <= 0 && InOpen >= inFlow.Target); outFlow.Tick(s, Interlocked.Read(ref Bytes) + 1e5 * Interlocked.Read(ref Passed), Interlocked.Read(ref Passed), !Paused && full.Length == 0 && !DownAll() && Interlocked.Read(ref ready) > OutOpen && OutOpen >= outFlow.Target);
+                    if (s - disk > 2) { disk = s; if (plan.Files) Disk(); } if (s - save > 1) { save = s; if (!plan.Files && Sql != null && Sql.GotHolds) { Halt("Another computer has held or corrected images in the open DICOM folder, and the program must read that first. Nothing more is copied. Start again in a moment"); continue; } string n0 = News(); if (n0 != news) { news = n0; if (n0.Length > 0) Log.Enqueue("info|Waiting: " + n0); } src.Tidy(srcCap < int.MaxValue ? 0.5 : 3); List<Fetcher> al; lock (asks) al = new List<Fetcher>(asks.Values); foreach (Fetcher f in al) f.Tidy(outCap < int.MaxValue || Mono.Now < tight ? 0 : 3); r.Flush(); if (r.Problem.Length > 0) { Halt(r.Problem); continue; } } if (s - lastW * 0.2 > 0) { lastW = (long)(s * 5) + 1; Say(); In.Add(Paused || Shut, InFiles, InBytes); Out.Add(Paused || Shut, Interlocked.Read(ref Passed), Interlocked.Read(ref Bytes)); }
+                }
+                string z; while (src.Log.TryDequeue(out z)) Log.Enqueue(z);
+            }
+            foreach (Fetcher f in asks.Values) f.Dispose(); foreach (RelayCase c in open) foreach (RelayImage x in c.Q) x.L.Free(); foreach (RelayImage x in later) x.L.Free(); Pool.Clear(); Wait = InWait = OutWait = ""; r.Save(); if (Fatal.Length > 0) throw new DmException(Fatal); if (!Stop && Trial == 0 && StudiesDone > 0) Recount();
+        }
+        // The last question: do the studies still have as many images? Something else may have moved an image to another study meanwhile
+        void Recount()
+        {
+            Now = "Counting once more"; Dictionary<string, int> parts = new Dictionary<string, int>(); Dictionary<int, int> want = new Dictionary<int, int>(); foreach (int i in todo) if (r.State(i) == RelayState.Done || r.State(i) == RelayState.There) { want[i] = r.There(i); parts[RelayRead.PartOf(r.Date(i))] = 1; } int lost = 0; Grown(parts, want); if (plan.Files || plan.PerClinic || Stop) return;
+            try { using (Fetcher f = new Fetcher(plan.Target(plan.ToAe, 0), delegate() { return Stop; })) f.Studies(delegate(PacsStudy s) { int i = r.Of(s.Uid), n; if (i < 0 || s.Images == 0 || !want.TryGetValue(i, out n) || s.Images >= n) return; lost++; List<RelayTrouble> l = r.Troubles(i); r.Finish(i, RelayState.Failed, s.Images, "The new PACS had all images, but has fewer now", l); Log.Enqueue("error|Study from " + r.DateOf(i) + ", patient " + r.PatientId(i) + ": the new PACS had " + n + " images and has " + s.Images + " now"); StudiesDone--; StudiesBad++; }, null, delegate(string p) { return !parts.ContainsKey(p); }, null, null); }
+            catch (ServerAway e) { Log.Enqueue("warn|The new PACS could not be asked once more at the end: " + e.Message); } catch (DmException e) { Log.Enqueue("warn|The new PACS could not be asked once more at the end: " + e.Message); } r.Save(); Now = "";
+        }
+        // Images that came to the old PACS while their study was moved. The study is chosen again
+        void Grown(Dictionary<string, int> parts, Dictionary<int, int> want)
+        {
+            int n = 0; try { using (Fetcher f = new Fetcher(plan.From, delegate() { return Stop; })) f.Studies(delegate(PacsStudy s) { int i = r.Of(s.Uid), k; if (i < 0 || !want.TryGetValue(i, out k) || s.Images <= Math.Max(k, r.Images(i))) return; s = r.Study(i, s.Images); r.Add(s); want.Remove(i); n++; StudiesDone--; StudiesBad++; }, null, delegate(string p) { return !parts.ContainsKey(p); }, null, null); }
+            catch (ServerAway e) { Log.Enqueue("warn|The old PACS could not be asked once more at the end: " + e.Message); } catch (DmException e) { Log.Enqueue("warn|The old PACS could not be asked once more at the end: " + e.Message); } if (n > 0) Log.Enqueue("warn|" + n + (n == 1 ? " study has" : " studies have") + " got more images in the old PACS meanwhile. Copy again to get them"); r.Flush();
+        }
+        void Say()
+        {
+            string a = "", b = ""; if (news.Length > 0) a = news.TrimEnd('.') + ". Continues by itself."; else if (Shut) a = "Outside the hours that are set. Continues by itself."; else if (Pace.Why.Length > 0) a = Pace.Why; else if (srcAway.Length > 0) a = "The old PACS does not answer: " + srcAway + ". Tried again every " + RetrySeconds + " seconds."; else if (diskAway.Length > 0) a = "The folder cannot be reached. Continues when it is back."; else if (InWait.StartsWith("The disk", StringComparison.Ordinal) && Win.Free(plan.Folder) < TestHooks.DiskFloor) a = InWait;
+            if (full.Length > 0) b = "The new PACS is out of space. Tried again every minute."; else if (ends.Count > 0 && DownAll()) b = "The new PACS does not answer: " + ends[0].Why + ". Tried again every " + RetrySeconds + " seconds."; else if (askAway.Length > 0) b = "The new PACS does not answer: " + askAway + ". Tried again."; InWait = a; OutWait = b; Wait = a.Length > 0 ? a : b; Now = "";
+        }
+        [DllImport("kernel32")] static extern bool GetPhysicallyInstalledSystemMemory(out long kb); static long Ram() { long k; try { if (GetPhysicallyInstalledSystemMemory(out k)) return IntPtr.Size == 4 ? 1L << 30 : k << 10; } catch (Exception) { } return 4L << 30; }
+    }
+}
+namespace Dm
+{
+    // ---- what the page of PACS to PACS needs beside the transfer
+    // Opens a list in the background. A long one takes some seconds
+    public sealed class RelayOpen : Job { readonly string home; readonly RelayPlan plan; public Relay R; public string Problem = ""; public RelayOpen(string home, RelayPlan plan) { this.home = home; this.plan = plan; Title = "Opening the list"; } protected override void Run() { try { if (plan != null && Relay.Exists(home)) throw new DmException("There is a list already"); R = new Relay(home, plan); } catch (DmException e) { Problem = e.Message; } catch (IOException e) { Problem = e.Message; } catch (UnauthorizedAccessException e) { Problem = e.Message; } } }
+
+    // What is not moved, with the reasons
+    public sealed class RelaySave : Job { readonly Relay r; readonly string file; public string Problem = ""; public RelaySave(Relay r, string file) { this.r = r; this.file = file; Title = "Saving the list"; } protected override void Run() { try { File.WriteAllText(file, r.Export(), new UTF8Encoding(true)); } catch (IOException e) { Problem = "The list could not be saved. " + e.Message; } catch (UnauthorizedAccessException e) { Problem = "The list could not be saved. " + e.Message; } } }
+
+    // Tries everything that a transfer needs, and says what IT must change. Nothing is saved, and nothing is sent to the new PACS
+    public sealed class RelayTry : Job
+    {
+        readonly RelayPlan p; public readonly List<string> Lines = new List<string>(); public bool Works = true; public bool Get;   // Lines: "ok|text", "warn|text" or "error|text"
+        public RelayTry(RelayPlan p) { this.p = p; Get = p.From.Get; Title = "Testing"; }
+        void Say(string kind, string text) { lock (Lines) Lines.Add(kind + "|" + text); if (kind == "error") Works = false; }
+        // One image comes and is thrown away. "" = it works
+        string One(PacsStudy st, bool get)
+        {
+            Source s = p.From; bool was = s.Get; int wait = s.Timeout; s.Get = get; s.Timeout = Math.Min(20, wait); int n = 0; try
+            {
+                using (Fetcher f = new Fetcher(s, delegate() { return Stop || n > 0; }))
+                {
+                    f.Into = delegate(DicomLine w, Msg m, string ts, string from) { w.Data(null); Interlocked.Increment(ref n); return "This was only a test"; }; f.Begin(""); bool a, b; List<Picture> l = f.Pictures(st, out a, out b); Order o = new Order(); o.Study = st; o.Want = l; o.Listed = o.Counted = l.Count > 0; if (l.Count > 1) o.Skip = new HashSet<string>(l.Skip(1).Select(delegate(Picture x) { return x.Sop; }));
+                    f.Fetch(o); if (n > 0) return ""; return f.Setup.Length > 0 ? f.Setup : (o.Missing.Count > 0 ? o.Missing[0].Value : (o.Error.Length > 0 ? o.Error : "No image came"));
+                }
+            }
+            catch (DmException e) { return n > 0 ? "" : e.Message; } catch (ServerAway e) { return n > 0 ? "" : e.Message; } finally { s.Get = was; s.Timeout = wait; }
+        }
+        protected override void Run()
+        {
+            string no = p.Wrong(); if (no.Length > 0) { Say("error", no); return; } PacsStudy st = null; Func<bool> stop = delegate() { return Stop; };
+            using (Fetcher f = new Fetcher(p.From, stop)) { string t = f.Test(); if (t.Length > 0) { Say("error", "The old PACS: " + t); return; } try { st = f.Any(); } catch (ServerAway e) { Say("error", "The old PACS: " + e.Message); return; } } Say("ok", "The old PACS answers and can be searched."); if (Stop) return;
+            if (st == null) Say("warn", "The old PACS shows no studies to this program, so fetching could not be tested.");
+            else if (!p.Straight)
+            {
+                string a = One(st, true); if (Stop) return; if (a.Length == 0) { Get = true; Say("ok", "Images can be fetched from it (C-GET)."); } else { string b = One(st, false); if (Stop) return; if (b.Length == 0) { Get = false; Say("ok", "Images can be fetched from it (C-MOVE)."); } else Say("error", "No image could be fetched. " + b.TrimEnd('.') + "." + (b.IndexOf("IT must", StringComparison.Ordinal) >= 0 ? "" : " IT adds this computer to the old PACS: AE title " + p.From.Calling + ", port " + p.From.Listen + ".") + " The firewall of this computer must let the port in."); }
+            }
+            if (p.Files) { try { Win.MakeDir(p.Folder); string x = Win.Join(p.Folder, "test-" + Guid.NewGuid().ToString("N") + ".tmp"); using (NewFile f = new NewFile(x, 0)) { } Win.Delete(x); Say("ok", "Files can be saved in the folder."); } catch (DmException e) { Say("error", "Files cannot be saved in the folder. " + e.Message); } return; }
+            string q; using (Fetcher f = new Fetcher(p.Target(p.ToAe, 0), stop)) q = f.Test(); if (q.Length > 0) { Say("error", "The new PACS: " + q + ". Without searching nothing can be proven to be there."); return; } if (Stop) return;
+            foreach (KeyValuePair<string, int> e in p.Ends) { string ct = "1.2.840.10008.5.1.4.1.1.2|" + Assoc.ExplicitVr, im = "1.2.840.10008.5.1.4.1.1.2|" + Assoc.ImplicitVr; try { using (Assoc a = new Assoc(e.Key, e.Value, p.Tls, p.Thumb, p.Calling, p.ToAe, new List<string>(new string[] { ct, im }), 10000)) { bool yes = a.Accepts(ct) || a.Accepts(im); a.Release(); if (!yes) { Say("error", "The new PACS answers, but does not let this program send images."); return; } } } catch (Exception x) { if (!(x is IOException || x is SocketException || x is Rejected || x is System.Security.Authentication.AuthenticationException)) throw; Say("error", "The new PACS at " + e.Key + ": " + Sender.Clean(x)); return; } } Say("ok", "The new PACS takes images and can be searched.");
+            if (p.Straight) using (Fetcher f = new Fetcher(p.From, stop)) try { Msg m = f.Push("1.2.826.0.1.3680043.10.1457.9.1", null, p.ToAe, null, null); if (m == null) return; if (m.Status == 0xA801) Say("error", "The old PACS does not know the new one. IT adds it to the old PACS: AE title " + p.ToAe + ", address " + p.Hosts.Replace(":", " port ").Replace(";", ", ") + "."); else Say("ok", "The old PACS knows the new one. Try a few studies first to see that images get through."); } catch (DmException e) { Say("error", "The old PACS: " + e.Message); } catch (ServerAway e) { Say("error", "The old PACS: " + e.Message); }
+        }
+    }
+
+    // One study in the list of the window
+    public sealed class RelayRow : Row
+    {
+        readonly StudyList l; public readonly int Id; internal int At; internal RelayRow(StudyList l, int id, int at) { this.l = l; Id = id; At = at; } Relay R { get { return l.R; } }
+        public bool IsGroup { get { return false; } } public bool InGroup { get { return false; } } public bool Open { get { return false; } }
+        public bool? On { get { return l.IsOn(Id); } } public bool CanTick { get { return l.CanTick(Id); } }
+        public string Date { get { return R.DateOf(Id); } } public string Patient { get { return StudyList.Person(R.Patient(Id)); } } public string PatientId { get { return R.PatientId(Id); } } public string Modality { get { return R.Modality(Id).Replace("\\", ", "); } } public string Text { get { return R.Text(Id); } } public string Clinic { get { return R.Shown(l.Places, Id); } }
+        public string Images { get { int n = R.Images(Id); return n == 0 ? "" : n.ToString("N0", CultureInfo.InvariantCulture); } } public string State { get { string s = Relay.Say(R.State(Id)), w = R.Why(Id); RelayState t = R.State(Id); return R.Alike(Id) ? "As many are there, not compared yet" : t == RelayState.Part && R.Images(Id) > 0 ? R.There(Id) + " of " + R.Images(Id) + " are there" : ((t == RelayState.Failed || t == RelayState.Held) && w.Length > 0 ? w : s); } }
+        internal void Tell() { P("On"); } internal void TellAll() { P(""); } public override bool Equals(object o) { RelayRow x = o as RelayRow; return x != null && x.l == l && x.Id == Id; } public override int GetHashCode() { return Id; }
+    }
+    public sealed class RelayRows : System.Collections.IList
+    {
+        internal readonly StudyList L; internal readonly int[] Ids; internal RelayRows(StudyList l, int[] ids) { L = l; Ids = ids; } public int Count { get { return Ids.Length; } } public object this[int i] { get { return L.RowAt(Ids[i], i); } set { throw new NotSupportedException(); } }
+        public int IndexOf(object o) { RelayRow x = o as RelayRow; if (x == null) return -1; return x.At < Ids.Length && Ids[x.At] == x.Id ? x.At : Array.IndexOf(Ids, x.Id); } public bool Contains(object o) { return IndexOf(o) >= 0; } public System.Collections.IEnumerator GetEnumerator() { for (int i = 0; i < Ids.Length; i++) yield return this[i]; }
+        public bool IsReadOnly { get { return true; } } public bool IsFixedSize { get { return true; } } public bool IsSynchronized { get { return false; } } public object SyncRoot { get { return this; } } public int Add(object o) { throw new NotSupportedException(); } public void Clear() { throw new NotSupportedException(); } public void Insert(int i, object o) { throw new NotSupportedException(); } public void Remove(object o) { throw new NotSupportedException(); } public void RemoveAt(int i) { throw new NotSupportedException(); } public void CopyTo(Array a, int at) { for (int i = 0; i < Ids.Length; i++) a.SetValue(this[i], at + i); }
+    }
+    // The studies that the filter gives, with ticks, for the common list of the window. Everything that is missing is ticked, and only what the user has unticked is remembered. Make it in a job
+    public sealed class StudyList
+    {
+        internal readonly Relay R; internal readonly RelayPlaces Places; readonly int[] all; int[] shown; int anchor = -1; bool anchorOn; readonly List<WeakReference> live = new List<WeakReference>(); public readonly List<string> Kinds = new List<string>(); public readonly List<long> KindN = new List<long>(); public Action Changed;
+        public RelayRows Rows { get; private set; } public int Ticked { get; private set; } public long TickedImages { get; private set; } public int CanTickN { get; private set; } public int Matching { get { return all.Length; } } public bool Unknown { get; private set; } public int Alike { get; private set; }   // Unknown: some studies do not say how many images they have
+        public StudyList(Relay r, RelayPick pick, RelayPlaces places) { R = r; Places = places; string was = pick.What; pick.What = "all"; try { all = r.Find(pick, places); } finally { pick.What = was; } Tally(); Show(Find("", "", "", false)); }
+        public void Tally() { long[] n = new long[8]; int[] a = all; long alike = 0; foreach (int i in a) if (R.Alike(i)) alike++; else n[(int)R.State(i)]++; Kinds.Clear(); KindN.Clear(); foreach (RelayState s in new RelayState[] { RelayState.Failed, RelayState.Held, RelayState.Part, RelayState.There, RelayState.Done }) if (n[(int)s] > 0) { Kinds.Add(Relay.Say(s)); KindN.Add(n[(int)s]); } if (alike > 0) { Kinds.Add(Relay.AlikeSay); KindN.Add(alike); } Kinds.Add("All studies"); KindN.Add(a.Length); Count(); }
+        void Count() { int t = 0, c = 0, like = 0; long im = 0; bool u = false; foreach (int i in all) if (CanTick(i)) { c++; if (!R.Off[i]) { t++; if (R.Alike(i)) like++; int k = R.Images(i); im += k; if (k == 0) u = true; } } Alike = like; Ticked = t; CanTickN = c; TickedImages = im; Unknown = u; }
+        internal bool CanTick(int i) { RelayState s = R.State(i); return s == RelayState.New || s == RelayState.Part || s == RelayState.Failed; } internal bool IsOn(int i) { return CanTick(i) && !R.Off[i]; }
+        internal RelayRow RowAt(int id, int at) { RelayRow r = new RelayRow(this, id, at); if (live.Count > 600) live.RemoveAll(delegate(WeakReference w) { return !w.IsAlive; }); live.Add(new WeakReference(r)); return r; }
+        void Tell(bool every) { foreach (WeakReference w in live.ToArray()) { RelayRow r = w.Target as RelayRow; if (r != null) { if (every) r.TellAll(); else r.Tell(); } } if (Changed != null) Changed(); } public void Refresh() { Tell(true); }
+        void Put(int i, bool v) { if (CanTick(i)) R.Off[i] = !v; }
+        public void Toggle(int at) { if (at < 0 || at >= shown.Length || !CanTick(shown[at])) return; bool v = !IsOn(shown[at]); Put(shown[at], v); anchor = at; anchorOn = v; Count(); Tell(false); }
+        public void Range(int at) { if (anchor < 0 || anchor >= shown.Length) { Toggle(at); return; } for (int i = Math.Min(anchor, at); i <= Math.Max(anchor, at) && i < shown.Length; i++) Put(shown[i], anchorOn); Count(); Tell(false); }
+        public void All(bool v) { foreach (int i in shown) Put(i, v); Count(); Tell(false); }
+        public bool? AllOn { get { bool a = false, b = false; foreach (int i in shown) if (CanTick(i)) { if (R.Off[i]) b = true; else a = true; if (a && b) return null; } return a; } }
+        // The studies to move, the newest first
+        public int[] Chosen() { return all.Where(IsOn).ToArray(); }
+        public static string Person(string s) { string[] p = s.Split('=')[0].Split('^'); return string.Join(", ", p.Where(delegate(string x) { return x.Trim().Length > 0; }).Select(delegate(string x) { return x.Trim(); })); }
+        internal sealed class View { public int[] Ids; }
+        internal View Find(string q, string kind, string col, bool down)
+        {
+            List<int> o = new List<int>(); bool every = kind == "All studies"; foreach (int i in all) { if (kind.Length == 0 ? !CanTick(i) : !every && R.Said(i) != kind) continue; if (q.Length > 0 && !Has(R.Patient(i), q) && !Has(R.PatientId(i), q) && !Has(R.Accession(i), q) && !Has(R.Text(i), q) && !Has(R.Clinic(i), q) && !Has(R.DateOf(i), q) && !Has(Person(R.Patient(i)), q)) continue; o.Add(i); }
+            int[] a = o.ToArray(); if (col == "Images") { int[] k = a.Select(delegate(int i) { return R.Images(i); }).ToArray(); Array.Sort(k, a); }
+            else if (col.Length > 0) { string[] k = new string[a.Length]; for (int j = 0; j < a.Length; j++) { int i = a[j]; k[j] = col == "Date" ? R.Date(i) : (col == "Patient" ? R.Patient(i) : (col == "PatientId" ? R.PatientId(i) : (col == "Modality" ? R.Modality(i) : (col == "Text" ? R.Text(i) : (col == "Clinic" ? R.Shown(Places, i) : R.Said(i) + R.Why(i)))))); } Array.Sort(k, a, col == "Date" ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase); } if (col.Length > 0 && down) Array.Reverse(a); View v = new View(); v.Ids = a; return v;
+        }
+        static bool Has(string s, string q) { return s.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0; }
+        internal void Show(View v) { shown = v.Ids; anchor = -1; Rows = new RelayRows(this, shown); }
+        public Job NewView(string q, string kind, string col, bool down) { return new StudyView(this, q, kind, col, down); }
+    }
+    public sealed class StudyView : Job { readonly StudyList l; readonly string q, kind, col; readonly bool down; StudyList.View v; public StudyView(StudyList l, string q, string kind, string col, bool down) { this.l = l; this.q = (q ?? "").Trim(); this.kind = kind ?? ""; this.col = col ?? ""; this.down = down; Title = "Sorting"; } protected override void Run() { v = l.Find(q, kind, col, down); } public StudyList List { get { return l; } } public RelayRows Use() { l.Show(v); return l.Rows; } }
+    public sealed class ListStudies : Job { readonly Relay r; readonly RelayPick pick; readonly RelayPlaces places; public StudyList List; public List<KeyValuePair<string, int>>[] Tallies; public long[] Sums; public ListStudies(Relay r, RelayPick pick, RelayPlaces places) { this.r = r; this.pick = pick; this.places = places; Title = "Finding studies"; } protected override void Run() { StudyList l = new StudyList(r, pick, places); Tallies = new List<KeyValuePair<string, int>>[] { r.Tally(0, places), r.Tally(1, places), r.Tally(2, places) }; Sums = r.Sums(); List = l; } }
+}
 '@
 # .NET does not load a program file from a share. Then it is loaded from a copy on this computer
 function Use-Engine([string]$File) { try { [Reflection.Assembly]::LoadFrom($File) } catch { $c = [IO.Path]::Combine([IO.Path]::GetTempPath(), "dm-$([Guid]::NewGuid().ToString('N')).dll"); [IO.File]::Copy($File, $c); [Reflection.Assembly]::LoadFrom($c) } }
@@ -13332,7 +15365,7 @@ $Xaml = @'
   <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Separator"><Border Height="1" Margin="8,3" Background="{DynamicResource Line}"/></ControlTemplate></Setter.Value></Setter></Style>
   <Style x:Key="NavG" TargetType="ToggleButton"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="Height" Value="{DynamicResource NavH}"/><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton"><Border x:Name="b" CornerRadius="5" Background="Transparent" Margin="0,1"><Grid><Border Width="3" Height="16" CornerRadius="2" HorizontalAlignment="Left" Background="{TemplateBinding BorderBrush}"/><StackPanel Orientation="Horizontal" Margin="14,0,0,0"><TextBlock Text="{TemplateBinding Tag}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" Width="28" VerticalAlignment="Center"/><ContentPresenter VerticalAlignment="Center"/></StackPanel><TextBlock x:Name="a" Text="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" Foreground="{DynamicResource Mut}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,0"/></Grid></Border>
     <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Hov}"/></Trigger><Trigger Property="IsChecked" Value="True"><Setter TargetName="a" Property="Text" Value="&#xE70E;"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
-  <Style x:Key="NavB" TargetType="RadioButton"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Height" Value="{DynamicResource NavH}"/><Setter Property="GroupName" Value="nav"/><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton"><Border x:Name="b" CornerRadius="5" Background="Transparent" Margin="0,1"><Grid><Border x:Name="m" Width="3" Height="16" CornerRadius="2" HorizontalAlignment="Left" Background="{DynamicResource Acc}" Visibility="Collapsed"/><StackPanel Orientation="Horizontal" Margin="14,0,0,0"><TextBlock Text="{TemplateBinding Tag}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" Width="28" VerticalAlignment="Center"/><ContentPresenter VerticalAlignment="Center"/></StackPanel><TextBlock HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12" Foreground="{DynamicResource Mut}" Text="{TemplateBinding AutomationProperties.ItemStatus}"/></Grid></Border>
+  <Style x:Key="NavB" TargetType="RadioButton"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Height" Value="{DynamicResource NavH}"/><Setter Property="GroupName" Value="nav"/><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton"><Border x:Name="b" CornerRadius="5" Background="Transparent" Margin="0,1"><Grid><Border x:Name="m" Width="3" Height="16" CornerRadius="2" HorizontalAlignment="Left" Background="{DynamicResource Acc}" Visibility="Collapsed"/><StackPanel Orientation="Horizontal" Margin="14,0,0,0"><TextBlock Text="{TemplateBinding Tag}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" Width="28" VerticalAlignment="Center"/><ContentPresenter VerticalAlignment="Center"/></StackPanel><TextBlock HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0" FontSize="12" Foreground="{DynamicResource Mut}" Text="{TemplateBinding AutomationProperties.ItemStatus}"/></Grid></Border>
     <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Hov}"/></Trigger><Trigger Property="IsChecked" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Hov}"/><Setter TargetName="m" Property="Visibility" Value="Visible"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
   <Style x:Key="Tab" TargetType="RadioButton"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Height" Value="36"/><Setter Property="Margin" Value="0,0,18,0"/><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton"><Grid Background="Transparent"><ContentPresenter VerticalAlignment="Center"/><Border x:Name="m" Height="3" CornerRadius="1" VerticalAlignment="Bottom" Background="{DynamicResource Acc}" Visibility="Collapsed"/></Grid><ControlTemplate.Triggers><Trigger Property="IsChecked" Value="True"><Setter TargetName="m" Property="Visibility" Value="Visible"/><Setter Property="FontWeight" Value="SemiBold"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
   <Style x:Key="Choice" TargetType="RadioButton"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Margin" Value="0,0,0,10"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton"><Border x:Name="b" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="2" CornerRadius="8" Padding="18,14"><DockPanel><Border x:Name="o" Width="18" Height="18" CornerRadius="9" BorderThickness="1" BorderBrush="{DynamicResource Edge}" Margin="0,2,14,0" VerticalAlignment="Top"/><ContentPresenter/></DockPanel></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource Edge}"/></Trigger><Trigger Property="IsChecked" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource Acc}"/><Setter TargetName="o" Property="BorderThickness" Value="5"/><Setter TargetName="o" Property="BorderBrush" Value="{DynamicResource Acc}"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
@@ -13363,7 +15396,7 @@ $Xaml = @'
     <Button Tag="errors" Content="Show errors"><Button.Style><Style TargetType="Button" BasedOn="{StaticResource No}"><Style.Triggers><DataTrigger Binding="{Binding ErrorN, Mode=OneWay}" Value="0"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></Button.Style></Button></WrapPanel></DataTemplate>
 </Window.Resources>
 <Grid x:Name="Root">
-  <Grid.ColumnDefinitions><ColumnDefinition Width="216"/><ColumnDefinition/></Grid.ColumnDefinitions>
+  <Grid.ColumnDefinitions><ColumnDefinition Width="236"/><ColumnDefinition/></Grid.ColumnDefinitions>
   <DockPanel Margin="8,8,8,10">
     <StackPanel DockPanel.Dock="Bottom">
       <Border x:Name="TeamBox" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="6" Margin="0,8,0,0"><Grid><RadioButton x:Name="NavTeam" Style="{StaticResource NavB}" Tag="&#xE977;" Content="One computer"/><TextBlock x:Name="TeamDot" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,12,0" IsHitTestVisible="False" FontSize="11" Text="&#x25CF;" Visibility="Collapsed"/></Grid></Border>
@@ -13372,22 +15405,24 @@ $Xaml = @'
       <DockPanel Margin="12,0,0,0"><Button x:Name="VerLink" Style="{StaticResource Link}" Height="22" Padding="0" HorizontalAlignment="Left" ToolTip="Updates, shortcuts and install"><TextBlock x:Name="Ver" Style="{StaticResource D}" VerticalAlignment="Center"/></Button></DockPanel>
     </StackPanel>
     <ScrollViewer x:Name="NavScroll" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="NavList">
-      <RadioButton x:Name="NavOverview" Style="{StaticResource NavB}" Tag="&#xE80F;" Content="Overview"/><RadioButton x:Name="NavScan" Style="{StaticResource NavB}" Tag="&#xE8B7;" Content="Scan"/><RadioButton x:Name="NavClinics" Style="{StaticResource NavB}" Tag="&#xE8EC;" Content="Clinics"/><RadioButton x:Name="NavChange" Style="{StaticResource NavB}" Tag="&#xE70F;" Content="Change tags"/><RadioButton x:Name="NavSend" Style="{StaticResource NavB}" Tag="&#xE724;" Content="Send"/><RadioButton x:Name="NavVerify" Style="{StaticResource NavB}" Tag="&#xE73E;" Content="Verify"/>
+      <RadioButton x:Name="NavOverview" Style="{StaticResource NavB}" Tag="&#xE80F;" Content="Overview"/><RadioButton x:Name="NavScan" Style="{StaticResource NavB}" Tag="&#xE8B7;" Content="Scan"/><RadioButton x:Name="NavClinics" Style="{StaticResource NavB}" Tag="&#xE8EC;" Content="Clinics"/><RadioButton x:Name="NavChange" Style="{StaticResource NavB}" Tag="&#xE70F;" Content="Change tags"/><RadioButton x:Name="NavSend" Style="{StaticResource NavB}" Tag="&#xE724;" Content="Send"/><RadioButton x:Name="NavVerify" Style="{StaticResource NavB}" Tag="&#xE73E;" Content="Verify sent images"/>
       <Border Height="1" Background="{DynamicResource Line}" Margin="8,6"/>
       <!-- A new row in a group is one line here: a RadioButton named Nav + the name of its page. The menu and the list of pages find it by themselves -->
       <ToggleButton x:Name="NavFilesH" Style="{StaticResource NavG}" Tag="&#xEC50;" Content="Files"/>
-      <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="NavFiles" Margin="12,0,0,0">
+      <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="NavFiles" Margin="8,0,0,0">
         <RadioButton x:Name="NavProblem" Style="{StaticResource NavB}" Tag="&#xE7BA;" Content="Problem files"/>
         <RadioButton x:Name="NavRepair" Style="{StaticResource NavB}" Tag="&#xE90F;" Content="Repair files"/>
-        <RadioButton x:Name="NavUnpack" Style="{StaticResource NavB}" Tag="&#xE7B8;" Content="Unpack archives"/>
-        <RadioButton x:Name="NavTags" Style="{StaticResource NavB}" Tag="&#xE8A1;" Content="View and edit tags"/>
-        <RadioButton x:Name="NavSort" Style="{StaticResource NavB}" Tag="&#xE8CB;" Content="Sort into folders"/><RadioButton x:Name="NavConvert" Style="{StaticResource NavB}" Tag="&#xEB9F;" Content="Convert to images"/>
-        <RadioButton x:Name="NavDelete" Style="{StaticResource NavB}" Tag="&#xE74D;" Content="Delete files fast"/>
+        <RadioButton x:Name="NavUnpack" Style="{StaticResource NavB}" Tag="&#xE7B8;" Content="Unpack zipped studies"/>
+        <RadioButton x:Name="NavTags" Style="{StaticResource NavB}" Tag="&#xE8A1;" Content="DICOM tag editor"/>
+        <RadioButton x:Name="NavSort" Style="{StaticResource NavB}" Tag="&#xE8CB;" Content="Sort into folders"/><RadioButton x:Name="NavConvert" Style="{StaticResource NavB}" Tag="&#xEB9F;" Content="DICOM to image/video"/>
+        <RadioButton x:Name="NavDelete" Style="{StaticResource NavB}" Tag="&#xE74D;" Content="Delete large folders"/>
       </StackPanel></ScrollViewer>
       <ToggleButton x:Name="NavPacsH" Style="{StaticResource NavG}" Tag="&#xE968;" Content="PACS"/>
-      <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="NavPacs" Margin="12,0,0,0">
-        <RadioButton x:Name="NavClone" Style="{StaticResource NavB}" Tag="&#xE8C8;" Content="Clone a PACS"/>
-      <RadioButton x:Name="NavTrouble" Style="{StaticResource NavB}" Tag="&#xE9D9;" Content="Troubleshoot PACS"/></StackPanel></ScrollViewer>
+      <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="NavPacs" Margin="8,0,0,0">
+        <RadioButton x:Name="NavClone" Style="{StaticResource NavB}" Tag="&#xE8C8;" Content="Back up PACS"/>
+        <RadioButton x:Name="NavRelay" Style="{StaticResource NavB}" Tag="&#xE8AB;" Content="PACS to PACS"/>
+        <RadioButton x:Name="NavAuto" Style="{StaticResource NavB}" Tag="&#xE895;" Content="Auto send"/>
+      <RadioButton x:Name="NavTrouble" Style="{StaticResource NavB}" Tag="&#xE9D9;" Content="PACS connection test"/></StackPanel></ScrollViewer>
       <Border Height="1" Background="{DynamicResource Line}" Margin="8,6"/>
       <RadioButton x:Name="NavExport" Style="{StaticResource NavB}" Tag="&#xEDE1;" Content="Export"/><RadioButton x:Name="NavLog" Style="{StaticResource NavB}" Tag="&#xE7C3;" Content="Log"/><RadioButton x:Name="NavSettings" Style="{StaticResource NavB}" Tag="&#xE713;" Content="Settings"/>
     </StackPanel></ScrollViewer>
@@ -13401,7 +15436,7 @@ $Xaml = @'
     <Grid x:Name="Host" Margin="28,20,28,0">
 
     <Border x:Name="Finds" Panel.ZIndex="5" Visibility="Collapsed" Background="{DynamicResource Bg}" Margin="0,0,-10,0"><DockPanel Margin="0,0,10,0"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="Search"/>
-      <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button x:Name="FiDir" Margin="8,0,0,0" Content="Show in folder"/><Button x:Name="FiTags" Margin="8,0,0,0" Content="View and edit tags"/><Button x:Name="FiSend" Style="{StaticResource Pri}" Margin="8,0,0,0" Content="Send..."/><Button x:Name="FiOpen" Style="{StaticResource Pri}" Margin="8,0,0,0" Visibility="Collapsed" Content="Open this folder..."/></StackPanel><TextBlock x:Name="FiMsg" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></DockPanel>
+      <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button x:Name="FiDir" Margin="8,0,0,0" Content="Show in folder"/><Button x:Name="FiTags" Margin="8,0,0,0" Content="DICOM tag editor"/><Button x:Name="FiSend" Style="{StaticResource Pri}" Margin="8,0,0,0" Content="Send..."/><Button x:Name="FiOpen" Style="{StaticResource Pri}" Margin="8,0,0,0" Visibility="Collapsed" Content="Open this folder..."/></StackPanel><TextBlock x:Name="FiMsg" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></DockPanel>
       <Grid><TextBlock x:Name="FiNone" Foreground="{DynamicResource Mut}" MaxWidth="640" HorizontalAlignment="Left"/><DataGrid x:Name="FiGrid" IsReadOnly="True" SelectionMode="Single" HorizontalScrollBarVisibility="Disabled" CanUserSortColumns="False" AutomationProperties.Name="Studies that were found"><DataGrid.Columns><DataGridTextColumn Header="Date" Binding="{Binding Date, Mode=OneTime}" Width="96"/><DataGridTextColumn Header="Patient" Binding="{Binding Patient, Mode=OneTime}" Width="1.1*" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Patient ID" Binding="{Binding PatientId, Mode=OneTime}" Width="110" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Clinic" Binding="{Binding Clinic, Mode=OneTime}" Width="1.3*" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Study" Binding="{Binding About, Mode=OneTime}" Width="*" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Images" Binding="{Binding Images, Mode=OneTime, StringFormat=N0}" Width="72"/>
         <DataGridTemplateColumn Header="Status" Width="150"><DataGridTemplateColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Status, Mode=OneTime}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"><TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><DataTrigger Binding="{Binding Level, Mode=OneTime}" Value="bad"><Setter Property="Foreground" Value="{DynamicResource Err}"/></DataTrigger><DataTrigger Binding="{Binding Level, Mode=OneTime}" Value="ok"><Setter Property="Foreground" Value="{DynamicResource Good}"/></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn></DataGrid.Columns></DataGrid></Grid></DockPanel></Border>
 
@@ -13418,7 +15453,7 @@ $Xaml = @'
           <Border Height="1" Background="{DynamicResource Line}" Margin="0,12"/>
           <DockPanel><ComboBox x:Name="ScanHow" DockPanel.Dock="Right" Width="250"><ComboBoxItem Content="Quick, reads only the tags"/><ComboBoxItem Content="Full, reads the whole file"/></ComboBox><StackPanel VerticalAlignment="Center"><TextBlock Text="Check of the files"/><TextBlock x:Name="ScanHowD" Style="{StaticResource D}"/></StackPanel></DockPanel>
           <DockPanel Margin="0,10,0,0"><Button x:Name="ScanFast" DockPanel.Dock="Right" Style="{StaticResource Link}" Height="24" Content="Change speed"/><StackPanel VerticalAlignment="Center"><TextBlock x:Name="ScanFastT" Style="{StaticResource D}"/></StackPanel></DockPanel></StackPanel></Border>
-        <Border x:Name="ScanNone" Style="{StaticResource CardB}" Visibility="Collapsed"><DockPanel><StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0"><Button x:Name="ScanZip" Margin="0,0,8,0" Content="Unpack archives"/><Button x:Name="ScanDir2" Style="{StaticResource Pri}" Content="Change folder..."/></StackPanel><TextBlock DockPanel.Dock="Left" Width="38" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="22" Margin="0,2,0,0" Foreground="{DynamicResource Warn}" Text="&#xE7BA;"/><StackPanel VerticalAlignment="Center"><TextBlock FontWeight="SemiBold" Text="No DICOM images here"/><TextBlock x:Name="ScanNoneT" Style="{StaticResource D}"/></StackPanel></DockPanel></Border>
+        <Border x:Name="ScanNone" Style="{StaticResource CardB}" Visibility="Collapsed"><DockPanel><StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0"><Button x:Name="ScanZip" Margin="0,0,8,0" Content="Unpack zipped studies"/><Button x:Name="ScanDir2" Style="{StaticResource Pri}" Content="Change folder..."/></StackPanel><TextBlock DockPanel.Dock="Left" Width="38" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="22" Margin="0,2,0,0" Foreground="{DynamicResource Warn}" Text="&#xE7BA;"/><StackPanel VerticalAlignment="Center"><TextBlock FontWeight="SemiBold" Text="No DICOM images here"/><TextBlock x:Name="ScanNoneT" Style="{StaticResource D}"/></StackPanel></DockPanel></Border>
         <UniformGrid x:Name="Tiles" Columns="4"/>
       </StackPanel></ScrollViewer></DockPanel>
 
@@ -13428,7 +15463,7 @@ $Xaml = @'
         <Style x:Key="Small" TargetType="Button" BasedOn="{StaticResource Icon}"><Setter Property="Width" Value="28"/><Setter Property="Height" Value="28"/><Setter Property="FontSize" Value="14"/><Setter Property="Focusable" Value="False"/></Style>
         <Style x:Key="Pop" TargetType="ContextMenu"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FontSize" Value="14"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu"><Border Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="6" Padding="3"><StackPanel IsItemsHost="True"/></Border></ControlTemplate></Setter.Value></Setter></Style>
         <Style x:Key="PopItem" TargetType="MenuItem"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem"><Border x:Name="b" Background="Transparent" CornerRadius="4" Padding="12,7,24,7"><ContentPresenter ContentSource="Header"/></Border><ControlTemplate.Triggers><Trigger Property="IsHighlighted" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Hov}"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
-        <Style x:Key="ListB" TargetType="ListBox"><Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="1"/><Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/><Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/><Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/>
+        <Style x:Key="ListB" TargetType="ListBox"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBox"><Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="1"><ScrollViewer Focusable="False"><ItemsPresenter/></ScrollViewer></Border></ControlTemplate></Setter.Value></Setter><Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="1"/><Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/><Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/><Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/>
           <Setter Property="ItemContainerStyle"><Setter.Value><Style TargetType="ListBoxItem"><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="AutomationProperties.Name" Value="{Binding Name}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem"><Border x:Name="b" Background="Transparent" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1"><Grid><Border x:Name="m" Width="3" HorizontalAlignment="Left" Background="{DynamicResource Acc}" Visibility="Collapsed"/><ContentPresenter/></Grid></Border>
             <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Hov}"/></Trigger><Trigger Property="IsSelected" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Sel}"/><Setter TargetName="m" Property="Visibility" Value="Visible"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter><Style.Triggers><DataTrigger Binding="{Binding IsHead}" Value="True"><Setter Property="IsEnabled" Value="False"/><Setter Property="Focusable" Value="False"/><Setter Property="AutomationProperties.Name" Value="{Binding Head}"/></DataTrigger></Style.Triggers></Style></Setter.Value></Setter></Style>
         <Style x:Key="Tint" TargetType="TextBlock" BasedOn="{StaticResource Cut}"><Setter Property="FontSize" Value="13"/></Style>
@@ -13531,7 +15566,7 @@ $Xaml = @'
       </Grid></DockPanel>
 
     <DockPanel x:Name="PSend" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="Send"/>
-      <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="SendGo" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0" Content="Send"/><Button x:Name="SendRetry" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Show failed images" Visibility="Collapsed"/><Button x:Name="SendNext" DockPanel.Dock="Left" Margin="0,0,14,0" Content="Continue to Verify" Visibility="Collapsed"/><TextBlock x:Name="SendMsg" VerticalAlignment="Center" MinHeight="34" Padding="0,7,0,0"/></DockPanel>
+      <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="SendGo" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0" Content="Send"/><Button x:Name="SendRetry" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Show failed images" Visibility="Collapsed"/><Button x:Name="SendNext" DockPanel.Dock="Left" Margin="0,0,14,0" Content="Continue" Visibility="Collapsed"/><TextBlock x:Name="SendMsg" VerticalAlignment="Center" MinHeight="34" Padding="0,7,0,0"/></DockPanel>
       <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,-8,0,10"><RadioButton x:Name="SendTab0" Style="{StaticResource Tab}" GroupName="sendtab" IsChecked="True" Content="Send"/><RadioButton x:Name="SendTab1" Style="{StaticResource Tab}" GroupName="sendtab" Content="Statistics"/></StackPanel>
       <Grid><DockPanel x:Name="SendMain">
       <Border DockPanel.Dock="Top" Style="{StaticResource CardB}"><StackPanel>
@@ -13571,7 +15606,7 @@ $Xaml = @'
           <DataGridTextColumn Header="Started" Binding="{Binding StartText}" Width="*" MinWidth="142" IsReadOnly="True" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Time" Binding="{Binding Time}" Width="*" MinWidth="88" IsReadOnly="True" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Images" Binding="{Binding Images}" Width="*" MinWidth="90" IsReadOnly="True"/><DataGridTextColumn Header="Average" Binding="{Binding Average}" Width="*" MinWidth="164" IsReadOnly="True" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="PACS" Binding="{Binding Pacs}" Width="1.2*" IsReadOnly="True" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Computers" Binding="{Binding Computers}" Width="Auto" IsReadOnly="True"/><DataGridTextColumn Header="Result" Binding="{Binding Result}" Width="1.2*" MinWidth="104" IsReadOnly="True" ElementStyle="{StaticResource Cut}"/>
         </DataGrid.Columns></DataGrid></DockPanel></Grid></Grid></DockPanel>
 
-    <DockPanel x:Name="PVerify" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,4" Text="Verify"/>
+    <DockPanel x:Name="PVerify" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,4" Text="Verify sent images"/>
       <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,10"><RadioButton x:Name="VerTab" Style="{StaticResource Tab}" GroupName="verify" Content="Compare" IsChecked="True"/><RadioButton x:Name="RepTab" Style="{StaticResource Tab}" GroupName="verify" Content="Report"/></WrapPanel>
       <Grid>
       <DockPanel x:Name="VerBox">
@@ -13640,7 +15675,7 @@ $Xaml = @'
             <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"><UniformGrid x:Name="SideFiles" Rows="1" Margin="0,0,-10,0"/></ScrollViewer>
             <DockPanel Grid.Row="1"><TextBlock x:Name="SideWhat" DockPanel.Dock="Top" Style="{StaticResource H2}" Margin="0,2,0,8"/><DataGrid x:Name="SideGrid" IsReadOnly="True" SelectionMode="Single" CanUserSortColumns="False" VerticalAlignment="Top" HorizontalScrollBarVisibility="Auto" AutomationProperties.Name="Tags that differ"/></DockPanel></Grid></DockPanel></Grid></DockPanel>
 
-    <DockPanel x:Name="PUnpack" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,4" Text="Unpack archives"/>
+    <DockPanel x:Name="PUnpack" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,4" Text="Unpack zipped studies"/>
       <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,8"><RadioButton x:Name="ZipScan" Style="{StaticResource Tab}" GroupName="zipfrom" IsChecked="True"/><RadioButton x:Name="ZipOwn" Style="{StaticResource Tab}" GroupName="zipfrom" Content="Another folder or file"/></WrapPanel>
       <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="ZipGo" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0"/><Button x:Name="ZipMode" DockPanel.Dock="Right" Style="{StaticResource Link}" Content="Change access..."/><StackPanel VerticalAlignment="Center"><TextBlock x:Name="ZipSum"/><TextBlock x:Name="ZipMsg" Style="{StaticResource D}"/></StackPanel></DockPanel><TextBlock x:Name="ZipAnon" DockPanel.Dock="Bottom" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
       <TextBlock DockPanel.Dock="Top" Margin="0,0,0,10" Text="Images inside archives are not sent until the archives are unpacked. After the unpacking the files are scanned."/>
@@ -13661,7 +15696,7 @@ $Xaml = @'
       <Border x:Name="RpTo" DockPanel.Dock="Bottom" Style="{StaticResource CardB}" Margin="0,10,0,0"><DockPanel><Button x:Name="RpDir" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Change..."/><ComboBox x:Name="RpHow" DockPanel.Dock="Right" Width="230" Margin="12,0,0,0" VerticalAlignment="Center"><ComboBoxItem Content="Save in another folder"/><ComboBoxItem Content="Change in the DICOM folder"/></ComboBox><StackPanel VerticalAlignment="Center"><TextBlock x:Name="RpToT" Style="{StaticResource D}"/><TextBlock x:Name="RpPath" Style="{StaticResource Path}"/><TextBlock x:Name="RpRoom" Style="{StaticResource D}"/></StackPanel></DockPanel></Border>
       <Border x:Name="RpPlace"/></DockPanel>
 
-    <DockPanel x:Name="PTags" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="View and edit tags"/>
+    <DockPanel x:Name="PTags" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="DICOM tag editor"/>
       <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="TgGo" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0" IsEnabled="False" Content="Save copy..."/><ComboBox x:Name="TgHow" DockPanel.Dock="Right" Width="250" Margin="8,0,0,0"><ComboBoxItem Content="Save copies in another folder"/><ComboBoxItem Content="Overwrite the originals"/></ComboBox><TextBlock x:Name="TgMsg" VerticalAlignment="Center"/></DockPanel><TextBlock x:Name="TgAnon" DockPanel.Dock="Bottom" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
       <Border DockPanel.Dock="Top" Style="{StaticResource CardB}"><DockPanel><Button x:Name="TgDir" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Choose folder..."/><Button x:Name="TgFile" DockPanel.Dock="Right" Margin="12,0,0,0" Content="Choose files..."/><StackPanel VerticalAlignment="Center"><TextBlock x:Name="TgPath" Style="{StaticResource Path}" Text="Choose a file or a folder to see its tags"/><TextBlock x:Name="TgN" Style="{StaticResource D}"/></StackPanel></DockPanel></Border>
       <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="1*" MinWidth="200" MaxWidth="460"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions>
@@ -13688,7 +15723,7 @@ $Xaml = @'
         <Expander x:Name="SortMore" Style="{StaticResource Fold}" Header="More choices"><StackPanel><DockPanel><ComboBox x:Name="SortDate" DockPanel.Dock="Right" Width="290" VerticalAlignment="Center"><ComboBoxItem Content="In a folder named Unknown date"/><ComboBoxItem Content="Use the date the file was changed"/></ComboBox><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock Text="Files without a study date"/><TextBlock x:Name="SortDateD" Style="{StaticResource D}"/></StackPanel></DockPanel><DockPanel Margin="0,12,0,0"><ComboBox x:Name="SortSame" DockPanel.Dock="Right" Width="290" VerticalAlignment="Center"><ComboBoxItem Content="Keep one of them"/><ComboBoxItem Content="Keep all of them"/><ComboBoxItem Content="Stop and ask me"/></ComboBox><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock Text="Files that are exactly the same"/><TextBlock x:Name="SortSameD" Style="{StaticResource D}"/></StackPanel></DockPanel><TextBlock Style="{StaticResource D}" Margin="0,12,0,0" Text="Files with the same name and different content are always kept, all of them. The second one gets _2 at the end of its name. Nothing is ever overwritten."/></StackPanel></Expander>
       </StackPanel></ScrollViewer></DockPanel>
 
-    <DockPanel x:Name="PConvert" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,2" Text="Convert to images"/><TextBlock DockPanel.Dock="Top" Foreground="{DynamicResource Mut}" Margin="0,0,0,12" Text="Makes ordinary pictures and films of DICOM files. The DICOM files are not changed."/>
+    <DockPanel x:Name="PConvert" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,2" Text="DICOM to image/video"/><TextBlock DockPanel.Dock="Top" Foreground="{DynamicResource Mut}" Margin="0,0,0,12" Text="Makes ordinary pictures and films of DICOM files. The DICOM files are not changed."/>
       <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="PicGo" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="12,0,0,0" Content="Convert"/><TextBlock x:Name="PicMsg" VerticalAlignment="Center"/></DockPanel><TextBlock x:Name="PicAnon" DockPanel.Dock="Bottom" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
       <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="PicForm">
         <Border Style="{StaticResource CardB}"><DockPanel><TextBlock DockPanel.Dock="Left" Width="34" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="18" VerticalAlignment="Center" Text="&#xE8B7;"/><StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0"><Button x:Name="PicFile" Content="Choose files..."/><Button x:Name="PicDir" Margin="8,0,0,0" Content="Choose folder..."/></StackPanel><StackPanel VerticalAlignment="Center"><TextBlock Text="Convert"/><TextBlock x:Name="PicPath" Style="{StaticResource Path}"/><WrapPanel><TextBlock x:Name="PicN" Style="{StaticResource D}" VerticalAlignment="Center"/><Button x:Name="PicBack" Style="{StaticResource Link}" Height="20" FontSize="12.5" Content="Use the scanned folder"/></WrapPanel></StackPanel></DockPanel></Border>
@@ -13704,13 +15739,13 @@ $Xaml = @'
         <Border Style="{StaticResource CardB}"><DockPanel><TextBlock DockPanel.Dock="Left" Width="34" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="18" VerticalAlignment="Center" Text="&#xE8B7;"/><Button x:Name="PicToDir" DockPanel.Dock="Right" Margin="12,0,0,0" Content="Change..."/><StackPanel VerticalAlignment="Center"><TextBlock Text="The pictures are saved in"/><TextBlock x:Name="PicTo" Style="{StaticResource Path}"/><TextBlock x:Name="PicRoom" Style="{StaticResource D}"/></StackPanel></DockPanel></Border>
         <TextBlock x:Name="PicMiss" Style="{StaticResource D}" Foreground="{DynamicResource Warn}" Visibility="Collapsed"/>
       </StackPanel></ScrollViewer></DockPanel>
-    <DockPanel x:Name="PDelete" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="Delete files fast"/>
+    <DockPanel x:Name="PDelete" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="Delete large folders"/>
       <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="DelGo" DockPanel.Dock="Right" Content="Delete files..." IsEnabled="False"/><TextBlock x:Name="DelMsg" VerticalAlignment="Center"/></DockPanel>
       <StackPanel><TextBlock Margin="0,0,0,10" Text="Empties a folder with very many files. The files are deleted for good and do not go to the Recycle Bin."/><Border Style="{StaticResource CardB}"><DockPanel><Button x:Name="DelDir" DockPanel.Dock="Right" Content="Choose folder..."/><StackPanel VerticalAlignment="Center"><TextBlock x:Name="DelPath" Style="{StaticResource Path}" Text="(not chosen)"/><TextBlock x:Name="DelWarn" Foreground="{DynamicResource Err}"/></StackPanel></DockPanel></Border>
         <Border Style="{StaticResource CardB}"><StackPanel><DockPanel Margin="0,0,0,12"><ComboBox x:Name="DelWhat" DockPanel.Dock="Right" Width="230"><ComboBoxItem Content="Everything in the folder"/><ComboBoxItem Content="Only DICOM files"/></ComboBox><TextBlock VerticalAlignment="Center" Text="What is deleted"/></DockPanel><CheckBox x:Name="DelKeep" IsChecked="True" Content="Keep the empty folder"/></StackPanel></Border><TextBlock x:Name="DelN" FontSize="20" FontWeight="SemiBold"/><TextBlock Style="{StaticResource D}" Margin="0,6,0,0" Text="The program cannot tell if a PACS has these images. Check that in the PACS before you delete them."/><TextBlock Style="{StaticResource D}" Margin="0,6,0,0" Text="If the whole disk is to be emptied, a quick format in Windows is faster."/></StackPanel></DockPanel>
 
 
-    <Grid x:Name="PTrouble" Visibility="Collapsed"><Grid.ColumnDefinitions><ColumnDefinition MaxWidth="900"/></Grid.ColumnDefinitions><DockPanel><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="Troubleshoot PACS"/>
+    <Grid x:Name="PTrouble" Visibility="Collapsed"><Grid.ColumnDefinitions><ColumnDefinition MaxWidth="900"/></Grid.ColumnDefinitions><DockPanel><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="PACS connection test"/>
       <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="TrGo" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0" MinWidth="90" Content="Check"/><Button x:Name="TrSave" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Save report..."/><TextBlock x:Name="TrMsg" VerticalAlignment="Center"/></DockPanel>
       <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel>
         <Border Style="{StaticResource CardB}"><StackPanel><DockPanel><ComboBox x:Name="TrWhich" DockPanel.Dock="Right" Width="330" AutomationProperties.Name="PACS to check"/><StackPanel Margin="0,0,14,0" VerticalAlignment="Center"><TextBlock Text="Which PACS does not work?"/><TextBlock x:Name="TrWho" Style="{StaticResource D}"/></StackPanel></DockPanel>
@@ -13728,12 +15763,41 @@ $Xaml = @'
             <DataTrigger Binding="{Binding State}" Value="bad"><Setter TargetName="c" Property="BorderBrush" Value="{DynamicResource Err}"/><Setter TargetName="i" Property="Text" Value="&#xE711;"/><Setter TargetName="i" Property="Foreground" Value="{DynamicResource Err}"/><Setter TargetName="i" Property="AutomationProperties.Name" Value="Does not work"/><Setter TargetName="n" Property="FontWeight" Value="SemiBold"/><Setter TargetName="d" Property="Foreground" Value="{DynamicResource Ink}"/></DataTrigger>
             <DataTrigger Binding="{Binding State}" Value="skip"><Setter TargetName="n" Property="Foreground" Value="{DynamicResource Mut}"/></DataTrigger>
           </DataTemplate.Triggers></DataTemplate></ItemsControl.ItemTemplate></ItemsControl></Border></StackPanel></ScrollViewer></DockPanel></Grid>
+    <Grid x:Name="PRelay" Visibility="Collapsed">
+      <Grid x:Name="RlSet"><Grid.ColumnDefinitions><ColumnDefinition MaxWidth="900"/></Grid.ColumnDefinitions><DockPanel><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,4" Text="PACS to PACS"/><TextBlock DockPanel.Dock="Top" Style="{StaticResource D}" Margin="0,0,0,12" Text="Copies the images of one PACS to another, or saves them as files. The old PACS is only asked. Nothing is changed or removed in it."/>
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="RlList" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0" MinWidth="90" Content="List the studies"/><Button x:Name="RlTest" DockPanel.Dock="Right" Margin="8,0,0,0" MinWidth="70" Content="Test"/><Button x:Name="RlBack" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Back"/><TextBlock x:Name="RlSetMsg" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></DockPanel>
+        <ScrollViewer x:Name="RlSetS" VerticalScrollBarVisibility="Auto"><StackPanel>
+          <Border Style="{StaticResource CardB}"><StackPanel>
+            <DockPanel><ComboBox x:Name="RlFrom" DockPanel.Dock="Right" Width="270" AutomationProperties.Name="The old PACS"/><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock FontWeight="SemiBold" Text="From"/><TextBlock x:Name="RlFromD" Style="{StaticResource D}"/></StackPanel></DockPanel>
+            <WrapPanel x:Name="RlFromF" Margin="0,10,0,0"><StackPanel Margin="0,0,12,0"><TextBlock Style="{StaticResource L}" Text="Address"/><TextBox x:Name="RlHost" Width="230" AutomationProperties.Name="Address of the old PACS"/></StackPanel><StackPanel Margin="0,0,12,0"><TextBlock Style="{StaticResource L}" Text="Port"/><TextBox x:Name="RlPort" Width="70" MaxLength="5" AutomationProperties.Name="Port of the old PACS"/></StackPanel><StackPanel><TextBlock Style="{StaticResource L}" Text="AE title"/><TextBox x:Name="RlAe" Width="150" MaxLength="16" CharacterCasing="Upper" AutomationProperties.Name="AE title of the old PACS"/></StackPanel></WrapPanel></StackPanel></Border>
+          <Border Style="{StaticResource CardB}"><StackPanel>
+            <DockPanel><ComboBox x:Name="RlTo" DockPanel.Dock="Right" Width="270" AutomationProperties.Name="The new place"/><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock FontWeight="SemiBold" Text="To"/><TextBlock x:Name="RlToD" Style="{StaticResource D}"/></StackPanel></DockPanel>
+            <DockPanel x:Name="RlToF" Margin="0,10,0,0"><Button x:Name="RlToGo" DockPanel.Dock="Right" Margin="14,0,0,0" Content="Choose folder..."/><Grid VerticalAlignment="Center"><TextBlock x:Name="RlToP" Style="{StaticResource Path}"/></Grid></DockPanel></StackPanel></Border>
+          <Border x:Name="RlWayP" Style="{StaticResource CardB}"><DockPanel><ComboBox x:Name="RlWay" DockPanel.Dock="Right" Width="270" AutomationProperties.Name="The way of the images"><ComboBoxItem Content="Through this computer"/><ComboBoxItem Content="Straight between the servers"/></ComboBox><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock FontWeight="SemiBold" Text="Way"/><TextBlock x:Name="RlWayD" Style="{StaticResource D}"/></StackPanel></DockPanel></Border>
+          <Border x:Name="RlTestP" Style="{StaticResource CardB}"><StackPanel x:Name="RlTestL"/></Border>
+          <Expander x:Name="RlMoreF" Style="{StaticResource Fold}" Header="More choices"><StackPanel>
+            <StackPanel x:Name="RlChP" Margin="0,0,0,14"><TextBlock Margin="0,0,0,2" Text="Change the images on the way"/><TextBlock x:Name="RlChD" Style="{StaticResource D}" Margin="0,0,0,6"/><CheckBox x:Name="RlNames" Margin="0,3" Content="Use the clinic names from Clinics"/><CheckBox x:Name="RlClinics" Margin="0,3" Content="Send each clinic to its own AE title"/><CheckBox x:Name="RlRules" Margin="0,3" Content="Make the changes from Change tags"/></StackPanel>
+            <DockPanel x:Name="RlGetP" Margin="0,0,0,12"><ComboBox x:Name="RlGet" DockPanel.Dock="Right" Width="150" AutomationProperties.Name="How images are fetched"><ComboBoxItem Content="C-MOVE"/><ComboBoxItem Content="C-GET"/></ComboBox><StackPanel x:Name="RlListenP" DockPanel.Dock="Right" Orientation="Horizontal" Margin="0,0,12,0"><TextBlock Foreground="{DynamicResource Mut}" VerticalAlignment="Center" Margin="0,0,8,0" Text="Port"/><TextBox x:Name="RlListen" Width="80" MaxLength="5" AutomationProperties.Name="Port to receive on"/></StackPanel><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock Text="How images are fetched"/><TextBlock Style="{StaticResource D}" Text="Test finds out which one works."/></StackPanel></DockPanel>
+            <DockPanel><ComboBox x:Name="RlOrder" DockPanel.Dock="Right" Width="150" AutomationProperties.Name="Which studies are first"><ComboBoxItem Content="Newest first"/><ComboBoxItem Content="Oldest first"/></ComboBox><TextBlock VerticalAlignment="Center" Text="Order"/></DockPanel></StackPanel></Expander>
+        </StackPanel></ScrollViewer></DockPanel></Grid>
+      <DockPanel x:Name="RlRun" Visibility="Collapsed"><DockPanel DockPanel.Dock="Top"><StackPanel x:Name="RlHeadGo" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="14,0,334,0"><Button x:Name="RlEdit" Margin="0,0,8,0" Content="Settings"/><Button x:Name="RlMore" Content="More..."/></StackPanel><TextBlock Style="{StaticResource H1}" Text="PACS to PACS"/></DockPanel>
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="RlGo" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0" MinWidth="90"/><Button x:Name="RlTrial" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Try 5 first..."/><TextBlock x:Name="RlMsg" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></DockPanel>
+        <Border DockPanel.Dock="Top" Style="{StaticResource CardB}"><StackPanel>
+          <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions><TextBlock Foreground="{DynamicResource Mut}" Margin="0,0,14,2" Text="From"/><Grid Grid.Column="1"><TextBlock x:Name="RlA" Style="{StaticResource Path}"/></Grid><TextBlock Grid.Row="1" Foreground="{DynamicResource Mut}" Margin="0,0,14,0" Text="To"/><Grid Grid.Row="1" Grid.Column="1"><TextBlock x:Name="RlB" Style="{StaticResource Path}"/></Grid></Grid>
+          <Border Height="1" Background="{DynamicResource Line}" Margin="0,10"/>
+          <UniformGrid x:Name="RlNums" Rows="1"/></StackPanel></Border>
+        <Expander x:Name="RlPick" DockPanel.Dock="Top" Style="{StaticResource Fold}"><WrapPanel>
+          <StackPanel Margin="0,0,10,8"><TextBlock Style="{StaticResource L}" Text="From date"/><TextBox x:Name="RlD1" Width="102" MaxLength="10" Tag="2020-01-31" AutomationProperties.Name="First study date"/></StackPanel><StackPanel Margin="0,0,10,8"><TextBlock Style="{StaticResource L}" Text="To date"/><TextBox x:Name="RlD2" Width="102" MaxLength="10" Tag="2024-12-31" AutomationProperties.Name="Last study date"/></StackPanel><StackPanel Margin="0,0,10,8"><TextBlock Style="{StaticResource L}" Text="Description"/><TextBox x:Name="RlText" Width="116" AutomationProperties.Name="Description contains"/></StackPanel>
+          <StackPanel Margin="0,0,10,8"><TextBlock Style="{StaticResource L}" Text="Modality"/><Button x:Name="RlMod" MinWidth="68"/></StackPanel><StackPanel Margin="0,0,10,8"><TextBlock Style="{StaticResource L}" Text="Clinic"/><Button x:Name="RlClin" MinWidth="68"/></StackPanel><StackPanel Margin="0,0,10,8"><TextBlock Style="{StaticResource L}" Text="Station"/><Button x:Name="RlStat" MinWidth="68"/></StackPanel><StackPanel Margin="0,0,10,8"><TextBlock Style="{StaticResource L}" Text="Patients"/><Button x:Name="RlIds" MinWidth="68"/></StackPanel><Button x:Name="RlClear" Style="{StaticResource Link}" VerticalAlignment="Bottom" Margin="0,0,0,14" Content="Clear"/></WrapPanel></Expander>
+        <Border x:Name="RlPlace"/></DockPanel>
+    </Grid>
+
     <Grid x:Name="PClone" Visibility="Collapsed">
-      <Grid x:Name="ClSet"><Grid.ColumnDefinitions><ColumnDefinition MaxWidth="900"/></Grid.ColumnDefinitions><DockPanel><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="Clone a PACS"/>
+      <Grid x:Name="ClSet"><Grid.ColumnDefinitions><ColumnDefinition MaxWidth="900"/></Grid.ColumnDefinitions><DockPanel><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,4" Text="Back up PACS"/><TextBlock DockPanel.Dock="Top" Style="{StaticResource D}" Margin="0,0,0,12" Text="The copy can go to a folder, another disk or another PACS. The source is only read."/>
         <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="ClList" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0" MinWidth="90" Content="Make the list"/><Button x:Name="ClBack" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Back"/><TextBlock x:Name="ClSetMsg" VerticalAlignment="Center"/></DockPanel><TextBlock x:Name="ClAnonS" DockPanel.Dock="Bottom" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
         <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel>
           <Border Style="{StaticResource CardB}"><StackPanel>
-            <DockPanel><ComboBox x:Name="ClFrom" DockPanel.Dock="Right" Width="270" AutomationProperties.Name="Clone from"><ComboBoxItem Content="The disk of the server"/><ComboBoxItem Content="A PACS, through DICOM"/></ComboBox><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock FontWeight="SemiBold" Text="Clone from"/><TextBlock x:Name="ClFromD" Style="{StaticResource D}"/></StackPanel></DockPanel>
+            <DockPanel><ComboBox x:Name="ClFrom" DockPanel.Dock="Right" Width="270" AutomationProperties.Name="Back up from"><ComboBoxItem Content="The disk of the server"/><ComboBoxItem Content="A PACS, through DICOM"/></ComboBox><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock FontWeight="SemiBold" Text="Back up from"/><TextBlock x:Name="ClFromD" Style="{StaticResource D}"/></StackPanel></DockPanel>
             <DockPanel x:Name="ClFromF" Margin="0,10,0,0"><Button x:Name="ClFromGo" DockPanel.Dock="Right" Margin="14,0,0,0" Content="Choose folder..."/><Grid VerticalAlignment="Center"><TextBlock x:Name="ClFromP" Style="{StaticResource Path}"/></Grid></DockPanel>
             <WrapPanel x:Name="ClFromS" Margin="0,10,0,0"><StackPanel Margin="0,0,12,0"><TextBlock Style="{StaticResource L}" Text="Address"/><TextBox x:Name="ClHost" Width="210" AutomationProperties.Name="Address of the PACS"/></StackPanel><StackPanel Margin="0,0,12,0"><TextBlock Style="{StaticResource L}" Text="Port"/><TextBox x:Name="ClPort" Width="70" MaxLength="5" AutomationProperties.Name="Port of the PACS"/></StackPanel><StackPanel Margin="0,0,12,0"><TextBlock Style="{StaticResource L}" Text="AE title"/><TextBox x:Name="ClAe" Width="140" MaxLength="16" CharacterCasing="Upper" AutomationProperties.Name="AE title of the PACS"/></StackPanel><StackPanel Margin="0,0,12,0"><TextBlock Style="{StaticResource L}" Text="How"/><ComboBox x:Name="ClGet" Width="110" AutomationProperties.Name="How images are fetched"><ComboBoxItem Content="C-MOVE"/><ComboBoxItem Content="C-GET"/></ComboBox></StackPanel><StackPanel x:Name="ClListenP"><TextBlock Style="{StaticResource L}" Text="Receive on port"/><TextBox x:Name="ClListen" Width="100" MaxLength="5" AutomationProperties.Name="Port to receive on"/></StackPanel></WrapPanel>
             <DockPanel x:Name="ClTestP" Margin="0,10,0,0"><Button x:Name="ClTest" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Test"/><Button x:Name="ClPick" DockPanel.Dock="Right" Margin="14,0,0,0" Content="Use a saved PACS..."/><TextBlock x:Name="ClTestT" Style="{StaticResource D}" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></DockPanel></StackPanel></Border>
@@ -13748,16 +15812,40 @@ $Xaml = @'
             <DockPanel x:Name="ClAutoP"><ComboBox x:Name="ClAuto" DockPanel.Dock="Right" Width="270" AutomationProperties.Name="After each batch"><ComboBoxItem Content="Wait for me (recommended)"/><ComboBoxItem Content="Continue by itself"/></ComboBox><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock Text="When a batch is fetched"/><TextBlock x:Name="ClAutoD" Style="{StaticResource D}"/></StackPanel></DockPanel>
             <DockPanel x:Name="ClSameP" Margin="0,12,0,0"><ComboBox x:Name="ClSame" DockPanel.Dock="Right" Width="270" AutomationProperties.Name="Folders"><ComboBoxItem Content="The same as on the server"/><ComboBoxItem Content="Sorted"/></ComboBox><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock Text="Folders"/><TextBlock x:Name="ClSameD" Style="{StaticResource D}"/></StackPanel></DockPanel></StackPanel></Border>
         </StackPanel></ScrollViewer></DockPanel></Grid>
-      <DockPanel x:Name="ClRun" Visibility="Collapsed"><DockPanel DockPanel.Dock="Top"><StackPanel DockPanel.Dock="Right" Margin="14,0,334,0" Orientation="Horizontal" VerticalAlignment="Top"><Button x:Name="ClNew" Margin="0,0,8,0" Content="New clone..."/><Button x:Name="ClEdit" Content="Settings"/></StackPanel><TextBlock Style="{StaticResource H1}" Text="Clone a PACS"/></DockPanel>
+      <DockPanel x:Name="ClRun" Visibility="Collapsed"><DockPanel DockPanel.Dock="Top"><StackPanel x:Name="ClHeadGo" DockPanel.Dock="Right" Margin="14,0,334,0" Orientation="Horizontal" VerticalAlignment="Top"><Button x:Name="ClNew" Margin="0,0,8,0" Content="New backup..."/><Button x:Name="ClEdit" Content="Settings"/></StackPanel><TextBlock Style="{StaticResource H1}" Text="Back up PACS"/></DockPanel>
         <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="ClGo" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0" MinWidth="90"/><Button x:Name="ClWork" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Work with this batch..."/><Button x:Name="ClDrop" DockPanel.Dock="Right" Margin="8,0,0,0"/><Button x:Name="ClSave" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Save the list..."/><TextBlock x:Name="ClMsg" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></DockPanel><TextBlock x:Name="ClAnonR" DockPanel.Dock="Bottom" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
         <Border DockPanel.Dock="Top" Style="{StaticResource CardB}"><StackPanel>
           <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions><TextBlock Foreground="{DynamicResource Mut}" Margin="0,0,14,2" Text="From"/><Grid Grid.Column="1"><TextBlock x:Name="ClA" Style="{StaticResource Path}"/></Grid><TextBlock Grid.Row="1" Foreground="{DynamicResource Mut}" Margin="0,0,14,0" Text="To"/><Grid Grid.Row="1" Grid.Column="1"><TextBlock x:Name="ClB" Style="{StaticResource Path}"/></Grid></Grid>
           <Border Height="1" Background="{DynamicResource Line}" Margin="0,10"/>
           <UniformGrid x:Name="ClNums" Rows="1"/></StackPanel></Border>
-        <StackPanel x:Name="ClTabs" DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8"><RadioButton x:Name="ClTabB" Style="{StaticResource Tab}" GroupName="cl" IsChecked="True" Content="Batches"/><RadioButton x:Name="ClTabP" Style="{StaticResource Tab}" GroupName="cl" Content="Not cloned"/></StackPanel>
+        <StackPanel x:Name="ClTabs" DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8"><RadioButton x:Name="ClTabB" Style="{StaticResource Tab}" GroupName="cl" IsChecked="True" Content="Batches"/><RadioButton x:Name="ClTabP" Style="{StaticResource Tab}" GroupName="cl" Content="Not copied"/></StackPanel>
         <Grid><DataGrid x:Name="ClGrid" IsReadOnly="True" AutomationProperties.Name="Batches"><DataGrid.Columns><DataGridTextColumn Header="Batch" Binding="{Binding Name}" SortMemberPath="Nr" Width="80"/><DataGridTextColumn Header="Status" Binding="{Binding State}" Width="*" MinWidth="150" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Files" Binding="{Binding Files}" Width="90" CanUserSort="False"/><DataGridTextColumn Header="Size" Binding="{Binding Size}" Width="80" CanUserSort="False"/><DataGridTextColumn Header="Fetched" Binding="{Binding Fetched}" Width="90" CanUserSort="False"/><DataGridTextColumn x:Name="ClColUp" Header="Uploaded" Binding="{Binding Uploaded}" Width="95" CanUserSort="False"/><DataGridTextColumn Header="Still here" Binding="{Binding Left}" Width="100" CanUserSort="False"/></DataGrid.Columns></DataGrid>
-          <DataGrid x:Name="ClBad" IsReadOnly="True" Visibility="Collapsed" AutomationProperties.Name="Files that are not cloned"><DataGrid.Columns><DataGridTextColumn Header="What" Binding="{Binding What}" Width="110"/><DataGridTextColumn Header="File" Binding="{Binding Path}" Width="*" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Reason" Binding="{Binding Why}" Width="*" ElementStyle="{StaticResource Cut}"/></DataGrid.Columns></DataGrid>
+          <DataGrid x:Name="ClBad" IsReadOnly="True" Visibility="Collapsed" AutomationProperties.Name="Files that are not copied"><DataGrid.Columns><DataGridTextColumn Header="What" Binding="{Binding What}" Width="110"/><DataGridTextColumn Header="File" Binding="{Binding Path}" Width="*" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Reason" Binding="{Binding Why}" Width="*" ElementStyle="{StaticResource Cut}"/></DataGrid.Columns></DataGrid>
           <TextBlock x:Name="ClEmpty" Style="{StaticResource D}" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" MaxWidth="520" IsHitTestVisible="False"/></Grid></DockPanel>
+    </Grid>
+
+    <Grid x:Name="PAuto" Visibility="Collapsed">
+      <Grid x:Name="AuSet"><Grid.ColumnDefinitions><ColumnDefinition MaxWidth="900"/></Grid.ColumnDefinitions><DockPanel><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,4" Text="Auto send"/>
+        <TextBlock x:Name="AuSetD" DockPanel.Dock="Top" Style="{StaticResource D}" FontSize="14" Margin="0,0,0,14" Text="Choose a folder and a PACS. Everything that is put in the folder is sent by itself. What is sent is moved to Handled, and what cannot be sent is moved to Problems."/>
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="AuGo" DockPanel.Dock="Right" Style="{StaticResource Pri}" Margin="8,0,0,0" MinWidth="90" Content="Start"/><Button x:Name="AuBack" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Cancel"/><TextBlock x:Name="AuSetMsg" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></DockPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel>
+          <Border Style="{StaticResource CardB}"><DockPanel><Button x:Name="AuDirGo" DockPanel.Dock="Right" Margin="14,0,0,0" Content="Choose folder..."/><StackPanel VerticalAlignment="Center"><TextBlock FontWeight="SemiBold" Text="Folder to send from"/><Grid Margin="0,3,0,0"><TextBlock x:Name="AuDirP" Style="{StaticResource Path}"/></Grid><TextBlock x:Name="AuDirD" Style="{StaticResource D}" Margin="0,3,0,0"/></StackPanel></DockPanel></Border>
+          <Border Style="{StaticResource CardB}"><StackPanel>
+            <DockPanel><Button x:Name="AuPacsGo" DockPanel.Dock="Right" Margin="8,0,0,0" Content="PACS settings"/><ComboBox x:Name="AuPacs" DockPanel.Dock="Right" Width="230" AutomationProperties.Name="Send to"/><StackPanel VerticalAlignment="Center" Margin="0,0,14,0"><TextBlock FontWeight="SemiBold" Text="Send to"/><TextBlock x:Name="AuPacsD" Style="{StaticResource D}"/></StackPanel></DockPanel>
+            <UniformGrid Rows="1" Margin="0,14,-16,0"><StackPanel Margin="0,0,16,0"><TextBlock Style="{StaticResource L}" Text="Send as"/><DockPanel><Button x:Name="AuAeGo" DockPanel.Dock="Right" Style="{StaticResource Icon}"/><TextBox x:Name="AuAe" MaxLength="16" CharacterCasing="Upper" AutomationProperties.Name="Send as"/></DockPanel><TextBlock Style="{StaticResource D}" Margin="0,4,0,0" Text="Your AE title. The PACS knows this program by it."/></StackPanel><StackPanel Margin="0,0,16,0"><TextBlock Style="{StaticResource L}" Text="AE title of the PACS"/><DockPanel><Button x:Name="AuRaeGo" DockPanel.Dock="Right" Style="{StaticResource Icon}"/><TextBox x:Name="AuRae" MaxLength="16" CharacterCasing="Upper" AutomationProperties.Name="AE title of the PACS"/></DockPanel><TextBlock Style="{StaticResource D}" Margin="0,4,0,0" Text="All images from this folder go to it."/></StackPanel></UniformGrid></StackPanel></Border>
+          <Expander x:Name="AuMore" Style="{StaticResource Fold}" Header="More choices"><StackPanel>
+            <CheckBox x:Name="AuFix" Content="Correct the images on the way"/><TextBlock x:Name="AuFixD" Style="{StaticResource D}" Margin="26,2,0,14"/>
+            <WrapPanel><CheckBox x:Name="AuKeep" VerticalAlignment="Center" Content="Delete files in Handled after"/><TextBox x:Name="AuKeepN" Width="60" Margin="8,0" MaxLength="4" AutomationProperties.Name="Days"/><TextBlock VerticalAlignment="Center" Text="days"/></WrapPanel><TextBlock Style="{StaticResource D}" Margin="26,2,0,14" Text="They are deleted for good, not moved to the recycle bin. Files in Problems are never deleted."/>
+            <DockPanel><Button x:Name="AuWinGo" DockPanel.Dock="Right" Style="{StaticResource Link}" Height="28" Content="Change"/><StackPanel VerticalAlignment="Center"><TextBlock x:Name="AuWinT"/><TextBlock Style="{StaticResource D}" Text="Auto send works while the program is open. Someone must be signed in to Windows."/></StackPanel></DockPanel></StackPanel></Expander>
+        </StackPanel></ScrollViewer></DockPanel></Grid>
+      <DockPanel x:Name="AuRun" Visibility="Collapsed"><DockPanel DockPanel.Dock="Top" Margin="0,0,0,14"><StackPanel x:Name="AuTop" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="0,0,334,0"><Button x:Name="AuPause" MinWidth="90" Margin="0,0,8,0" Content="Pause"/><Button x:Name="AuEdit" Margin="0,0,8,0" Content="Settings"/><Button x:Name="AuMenu" Content="More"/></StackPanel><TextBlock Style="{StaticResource H1}" Margin="0" Text="Auto send"/></DockPanel>
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="AuAgain" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Try problems again"/><TextBlock x:Name="AuMsg" Style="{StaticResource Cut}" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/></DockPanel>
+        <Border DockPanel.Dock="Top" Style="{StaticResource CardB}"><StackPanel>
+          <DockPanel><ComboBox x:Name="AuWhich" DockPanel.Dock="Right" VerticalAlignment="Top" Width="210" Margin="14,0,0,0" AutomationProperties.Name="Folder"/><TextBlock x:Name="AuDot" VerticalAlignment="Top" Margin="0,2,10,0" FontSize="12" Text="&#x25CF;"/><StackPanel><TextBlock x:Name="AuT" FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite"/><Grid Margin="0,2,0,0"><TextBlock x:Name="AuFrom" Style="{StaticResource Path}"/></Grid><TextBlock x:Name="AuTo" Style="{StaticResource D}" Margin="0,2,0,0"/></StackPanel></DockPanel>
+          <Border Height="1" Background="{DynamicResource Line}" Margin="0,10"/><UniformGrid x:Name="AuNums" Rows="1"/></StackPanel></Border>
+        <Grid x:Name="AuDrop" DockPanel.Dock="Top" Height="84" Margin="0,0,0,10" Background="Transparent" AllowDrop="True"><Rectangle x:Name="AuDropB" RadiusX="6" RadiusY="6" Stroke="{DynamicResource Edge}" StrokeThickness="1" StrokeDashArray="5 4" Fill="{DynamicResource Card}"/><StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"><TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="24" Foreground="{DynamicResource Acc}" VerticalAlignment="Center" Margin="0,0,14,0" Text="&#xE896;"/><StackPanel><TextBlock x:Name="AuDropT" FontWeight="SemiBold"/><TextBlock x:Name="AuDropD" Style="{StaticResource D}" MaxWidth="560"/></StackPanel><Button x:Name="AuOpen" Style="{StaticResource Link}" Margin="14,0,0,0" Content="Open the folder"/></StackPanel></Grid>
+        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8"><RadioButton x:Name="AuTabL" Style="{StaticResource Tab}" GroupName="au" IsChecked="True" Content="Latest"/><RadioButton x:Name="AuTabP" Style="{StaticResource Tab}" GroupName="au" Content="Problems"/></StackPanel>
+        <Grid><DataGrid x:Name="AuGrid" IsReadOnly="True" CanUserSortColumns="False" SelectionMode="Single" AutomationProperties.Name="Files"><DataGrid.Columns><DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="1.1*" MinWidth="140" ElementStyle="{StaticResource Cut}"/><DataGridTextColumn Header="Images" Binding="{Binding Count}" Width="80"/><DataGridTextColumn Header="Result" Binding="{Binding What}" Width="1.6*" MinWidth="180"><DataGridTextColumn.ElementStyle><Style TargetType="TextBlock" BasedOn="{StaticResource Cut}"><Style.Triggers><DataTrigger Binding="{Binding Kind}" Value="bad"><Setter Property="Foreground" Value="{DynamicResource Err}"/></DataTrigger><DataTrigger Binding="{Binding Kind}" Value="wait"><Setter Property="Foreground" Value="{DynamicResource Warn}"/></DataTrigger></Style.Triggers></Style></DataGridTextColumn.ElementStyle></DataGridTextColumn><DataGridTextColumn Header="Time" Binding="{Binding When}" Width="110"/></DataGrid.Columns></DataGrid><TextBlock x:Name="AuNone" Style="{StaticResource D}" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" MaxWidth="520" Margin="0,30,0,0" IsHitTestVisible="False"/></Grid></DockPanel>
     </Grid>
 
     <DockPanel x:Name="PExport" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="Export"/>
@@ -13768,7 +15856,7 @@ $Xaml = @'
     <DockPanel x:Name="PLog" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Text="Log"/><DockPanel DockPanel.Dock="Top" Margin="0,0,0,10"><ComboBox x:Name="LogShow" DockPanel.Dock="Right" Width="180"><ComboBoxItem Content="Everything"/><ComboBoxItem Content="Problems only"/></ComboBox><ComboBox x:Name="LogStep" DockPanel.Dock="Right" Width="150" Margin="0,0,8,0" AutomationProperties.Name="Step to show"/><TextBox x:Name="LogQ" MaxWidth="320" MinWidth="200" HorizontalAlignment="Left" Tag="Search"/></DockPanel><DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,14"><Button x:Name="LogOpen" DockPanel.Dock="Right" Content="Open the log folder"/><TextBlock x:Name="LogMsg" Style="{StaticResource D}" VerticalAlignment="Center"/></DockPanel><DataGrid x:Name="LogGrid" IsReadOnly="True"><DataGrid.Columns><DataGridTextColumn Header="Time" Binding="{Binding T, Mode=OneTime}" Width="160"/><DataGridTextColumn Header="Kind" Binding="{Binding Word, Mode=OneTime}" Width="90"/><DataGridTextColumn Header="Step" Binding="{Binding Step, Mode=OneTime}" Width="90"/><DataGridTextColumn Header="Event" Binding="{Binding X, Mode=OneTime}" Width="*" ElementStyle="{StaticResource Cut}"/></DataGrid.Columns></DataGrid></DockPanel>
 
     <DockPanel x:Name="PSettings" Visibility="Collapsed"><TextBlock DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,0,0,4" Text="Settings"/>
-      <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,10"><RadioButton x:Name="StFolders" Style="{StaticResource Tab}" GroupName="settab" IsChecked="True" Content="Folders"/><RadioButton x:Name="StPacs" Style="{StaticResource Tab}" GroupName="settab" Content="PACS"/><RadioButton x:Name="StTitles" Style="{StaticResource Tab}" GroupName="settab" Content="AE titles"/><RadioButton x:Name="StSpeed" Style="{StaticResource Tab}" GroupName="settab" Content="Speed"/><RadioButton x:Name="StStorage" Style="{StaticResource Tab}" GroupName="settab" Content="Storage"/><RadioButton x:Name="StMove" Style="{StaticResource Tab}" GroupName="settab" Content="Import and export"/><RadioButton x:Name="StProgram" Style="{StaticResource Tab}" GroupName="settab" Content="Program"/></WrapPanel>
+      <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,10"><RadioButton x:Name="StFolders" Style="{StaticResource Tab}" GroupName="settab" IsChecked="True" Content="Folders"/><RadioButton x:Name="StPacs" Style="{StaticResource Tab}" GroupName="settab" Content="PACS"/><RadioButton x:Name="StTitles" Style="{StaticResource Tab}" GroupName="settab" Content="AE titles"/><RadioButton x:Name="StSpeed" Style="{StaticResource Tab}" GroupName="settab" Content="Speed"/><RadioButton x:Name="StStorage" Style="{StaticResource Tab}" GroupName="settab" Content="Index database"/><RadioButton x:Name="StMove" Style="{StaticResource Tab}" GroupName="settab" Content="Back up settings"/><RadioButton x:Name="StProgram" Style="{StaticResource Tab}" GroupName="settab" Content="Program"/></WrapPanel>
       <DockPanel x:Name="SetBackP" DockPanel.Dock="Bottom" Margin="0,10,0,14" Visibility="Collapsed"><Button x:Name="SetBack" DockPanel.Dock="Right" Style="{StaticResource Pri}"/><TextBlock/></DockPanel>
       <Grid>
 
@@ -13811,7 +15899,7 @@ $Xaml = @'
 
       <ScrollViewer x:Name="SpSpeed" VerticalScrollBarVisibility="Auto"><StackPanel Margin="0,0,2,10"><Border Style="{StaticResource CardB}"><StackPanel>
         <DockPanel Margin="0,0,0,12"><TextBox x:Name="SetFilesN" DockPanel.Dock="Right" Width="70" Margin="8,0,0,0"/><ComboBox x:Name="SetFiles" DockPanel.Dock="Right" Width="230" Margin="12,0,0,0"><ComboBoxItem Content="Automatic (recommended)"/><ComboBoxItem Content="Set it myself"/></ComboBox><StackPanel><TextBlock Text="Files at the same time"/><TextBlock Style="{StaticResource D}" Text="Used everywhere the program reads, copies or deletes. Automatic finds the fastest number while it runs."/></StackPanel></DockPanel>
-        <DockPanel Margin="0,0,0,12"><TextBox x:Name="SetConnN" DockPanel.Dock="Right" Width="70" Margin="8,0,0,0"/><ComboBox x:Name="SetConn" DockPanel.Dock="Right" Width="230" Margin="12,0,0,0"><ComboBoxItem Content="Automatic (recommended)"/><ComboBoxItem Content="Set it myself"/></ComboBox><StackPanel><TextBlock Text="Connections to each PACS server"/><TextBlock Style="{StaticResource D}" Text="Automatic adds connections as long as the PACS keeps up."/></StackPanel></DockPanel>
+        <DockPanel Margin="0,0,0,12"><TextBox x:Name="SetConnN" DockPanel.Dock="Right" Width="70" Margin="8,0,0,0"/><ComboBox x:Name="SetConn" DockPanel.Dock="Right" Width="230" Margin="12,0,0,0"><ComboBoxItem Content="Automatic (recommended)"/><ComboBoxItem Content="Set it myself"/></ComboBox><StackPanel><TextBlock Text="Connections to each PACS server"/><TextBlock Style="{StaticResource D}" Text="Automatic adds connections as long as the PACS keeps up. With a number of your own, images from Auto send and PACS to PACS together go on at most this many. PACS to PACS uses at most as many again that only ask the PACS what it has. If your PACS allows a certain number of connections, choose half of it."/></StackPanel></DockPanel>
         <DockPanel x:Name="SetPs" Margin="0,0,0,12"><TextBox x:Name="SetPsN" DockPanel.Dock="Right" Width="110" Margin="12,0,0,0" Tag="No limit"/><StackPanel><TextBlock Text="Max images/s to each PACS server"/><TextBlock Style="{StaticResource D}" Text="Only needed when the PACS gets slow for others."/></StackPanel></DockPanel>
         <DockPanel x:Name="SetGb" Margin="0,0,0,12"><TextBox x:Name="SetGbN" DockPanel.Dock="Right" Width="110" Margin="12,0,0,0" Tag="No limit"/><StackPanel><TextBlock Text="Max GB/day to each PACS server"/><TextBlock Style="{StaticResource D}" Text="Sending waits when the limit is reached and continues the next day."/></StackPanel></DockPanel>
         <DockPanel Margin="0,0,0,12"><ComboBox x:Name="SetWhen" DockPanel.Dock="Right" Width="230" VerticalAlignment="Top" Margin="12,0,0,0" AutomationProperties.Name="When images are sent"><ComboBoxItem Content="Any time (recommended)"/><ComboBoxItem Content="Only certain hours"/></ComboBox><StackPanel><TextBlock Text="When images are sent"/><TextBlock x:Name="SetWhenD" Style="{StaticResource D}"/>
@@ -13849,6 +15937,7 @@ $Xaml = @'
         <Border Style="{StaticResource CardB}"><StackPanel><TextBlock x:Name="InT" FontWeight="SemiBold"/><TextBlock x:Name="InD" Style="{StaticResource D}" Margin="0,0,0,10"/>
           <DockPanel Margin="0,0,0,10"><Button x:Name="InDir" DockPanel.Dock="Right" Margin="12,0,0,0" Content="Change..."/><StackPanel VerticalAlignment="Center"><TextBlock Text="Folder for the program"/><TextBlock x:Name="InPath" Style="{StaticResource Path}"/></StackPanel></DockPanel>
           <DockPanel><Button x:Name="InGo" DockPanel.Dock="Right" Margin="12,0,0,0" Style="{StaticResource Pri}"/><WrapPanel VerticalAlignment="Center"><CheckBox x:Name="InDesk" Margin="0,0,24,0" Content="Icon on the desktop"/><CheckBox x:Name="InMenu" Content="In the Start menu"/></WrapPanel></DockPanel></StackPanel></Border>
+        <Border Style="{StaticResource CardB}"><StackPanel><CheckBox x:Name="StWin" Content="Start with Windows"/><TextBlock x:Name="StWinD" Style="{StaticResource D}" Margin="26,2,0,10"/><CheckBox x:Name="StCrash" Content="Start again after a crash"/><TextBlock Style="{StaticResource D}" Margin="26,2,0,0" Text="Sending, Auto send, Back up PACS and PACS to PACS go on by themselves. Work that changes files waits for you. Ending it in Task Manager counts as a crash too. After 3 crashes in 10 minutes, or 6 in a day, it stops trying and says why."/></StackPanel></Border>
         <Border Style="{StaticResource CardB}"><StackPanel><DockPanel Margin="0,0,0,10"><Button x:Name="UpFile" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Update from file..."/><Button x:Name="UpGo" DockPanel.Dock="Right" Margin="12,0,0,0" Content="Check for updates"/><StackPanel VerticalAlignment="Center"><TextBlock FontWeight="SemiBold" Text="Updates"/><TextBlock x:Name="UpT" Style="{StaticResource D}"/></StackPanel></DockPanel>
           <DockPanel><Button x:Name="UpDir" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Browse..."/><TextBox x:Name="UpSrc" Tag="Folder or https address where new versions are" AutomationProperties.Name="Where new versions are"/></DockPanel>
           <DockPanel Margin="0,8,0,0"><Button x:Name="UpBack" DockPanel.Dock="Right" Style="{StaticResource Link}" Height="24"/><CheckBox x:Name="UpAuto" Content="Look for a new version when the program starts"/></DockPanel></StackPanel></Border>
@@ -13872,9 +15961,9 @@ $Xaml = @'
     <TextBlock x:Name="GStep" DockPanel.Dock="Top" Style="{StaticResource D}"/><TextBlock x:Name="GTitle" DockPanel.Dock="Top" Style="{StaticResource H1}" Margin="0,4,0,18"/>
     <Grid><ScrollViewer x:Name="G1" VerticalScrollBarVisibility="Auto"><StackPanel>
         <RadioButton x:Name="GRead" Style="{StaticResource Choice}"><StackPanel><TextBlock FontSize="16" FontWeight="SemiBold"><Run FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE890;"/><Run Text="  Read-only"/></TextBlock><TextBlock Margin="0,4,0,0" Text="Scan the files, see what is wrong and send them. The program cannot change, move or delete anything."/><TextBlock Style="{StaticResource D}" Margin="0,4,0,0" Text="Best for checking an archive, or sending the files exactly as they are."/></StackPanel></RadioButton>
-        <RadioButton x:Name="GHyb" Style="{StaticResource Choice}"><StackPanel><TextBlock FontSize="16" FontWeight="SemiBold"><Run FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8C8;"/><Run Text="  Hybrid (recommended)"/></TextBlock><TextBlock Margin="0,4,0,0" Text="Files that need fixing are copied to a work folder and changed there. The DICOM folder is only read."/><TextBlock Style="{StaticResource D}" Margin="0,4,0,0" Text="Best for a folder that a PACS server is using."/></StackPanel></RadioButton>
+        <RadioButton x:Name="GHyb" Style="{StaticResource Choice}"><StackPanel><TextBlock FontSize="16" FontWeight="SemiBold"><Run FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE8C8;"/><Run Text="  Edit copies only (recommended)"/></TextBlock><TextBlock Margin="0,4,0,0" Text="Files that need fixing are copied to a work folder and changed there. The DICOM folder is only read."/><TextBlock Style="{StaticResource D}" Margin="0,4,0,0" Text="Best for a folder that a PACS server is using."/></StackPanel></RadioButton>
         <RadioButton x:Name="GOpen" Style="{StaticResource Choice}"><StackPanel><TextBlock FontSize="16" FontWeight="SemiBold"><Run FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE70F;"/><Run Text="  Full access"/><Run Foreground="{DynamicResource Warn}" FontSize="13" FontWeight="Normal" Text="   can overwrite originals"/></TextBlock><TextBlock Margin="0,4,0,0" Text="Files can also be changed where they are. The originals are saved first. Copies are still the default."/><TextBlock Style="{StaticResource D}" Margin="0,4,0,0" Text="Best for files you have already copied, or a folder that no PACS server reads from."/></StackPanel></RadioButton></StackPanel></ScrollViewer>
-      <StackPanel x:Name="G2"><TextBlock x:Name="G2D" Margin="0,0,0,12"/><DockPanel><Button x:Name="GDirGo" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Browse..."/><TextBox x:Name="GDir"/></DockPanel><TextBlock x:Name="G2S" Margin="0,8,0,0" MinHeight="20" AutomationProperties.LiveSetting="Polite"/><TextBlock x:Name="G2I" Style="{StaticResource D}" Margin="0,2,0,0"/><Border x:Name="GTab" Style="{StaticResource CardB}" Margin="0,16,0,0" Padding="16,10" Visibility="Collapsed"><StackPanel><TextBlock FontWeight="SemiBold" Margin="0,0,0,6" Text="These folders are made there when they are needed"/><Grid x:Name="GRows"><Grid.ColumnDefinitions><ColumnDefinition Width="110"/><ColumnDefinition/><ColumnDefinition Width="240"/></Grid.ColumnDefinitions></Grid></StackPanel></Border><StackPanel x:Name="GDbP" Margin="0,24,0,0" Visibility="Collapsed"><CheckBox x:Name="GDb" Content="Save the list of files in a database on this computer"/><TextBlock Style="{StaticResource D}" Margin="26,2,0,0" Text="For search and reports without scanning again. It holds patient data. You can change this later under Settings, Storage."/></StackPanel><Button x:Name="GAdmin" HorizontalAlignment="Left" Margin="0,12,0,0" Content="Restart as administrator" Visibility="Collapsed"/></StackPanel></Grid></DockPanel></Border>
+      <StackPanel x:Name="G2"><TextBlock x:Name="G2D" Margin="0,0,0,12"/><DockPanel><Button x:Name="GDirGo" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Browse..."/><TextBox x:Name="GDir"/></DockPanel><TextBlock x:Name="G2S" Margin="0,8,0,0" MinHeight="20" AutomationProperties.LiveSetting="Polite"/><TextBlock x:Name="G2I" Style="{StaticResource D}" Margin="0,2,0,0"/><Border x:Name="GTab" Style="{StaticResource CardB}" Margin="0,16,0,0" Padding="16,10" Visibility="Collapsed"><StackPanel><TextBlock FontWeight="SemiBold" Margin="0,0,0,6" Text="These folders are made there when they are needed"/><Grid x:Name="GRows"><Grid.ColumnDefinitions><ColumnDefinition Width="110"/><ColumnDefinition/><ColumnDefinition Width="240"/></Grid.ColumnDefinitions></Grid></StackPanel></Border><StackPanel x:Name="GDbP" Margin="0,24,0,0" Visibility="Collapsed"><CheckBox x:Name="GDb" Content="Save the list of files in a database on this computer"/><TextBlock Style="{StaticResource D}" Margin="26,2,0,0" Text="For search and reports without scanning again. It holds patient data. You can change this later under Settings, Index database."/></StackPanel><Button x:Name="GAdmin" HorizontalAlignment="Left" Margin="0,12,0,0" Content="Restart as administrator" Visibility="Collapsed"/></StackPanel></Grid></DockPanel></Border>
 
   <Button x:Name="ThemeGo" Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,14,0" Style="{StaticResource Link}" Width="38" Height="34" Padding="0"><TextBlock x:Name="ThemeI" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" Width="18" TextAlignment="Center"/></Button>
 
@@ -13988,7 +16077,7 @@ function Set-Menu {
     if ($one) { $x = if ($null -ne $script:navPick) { $script:navPick } elseif ($mine) { $mine } elseif ($open.Count) { $open[-1] }; $open = @($x | Where-Object { $_ }) }
     $rows = $top; foreach ($g in $open) { $rows += $n[$g] }; if (-not $one) { $rows = $all }; $nav = [double][Math]::Max(30, [Math]::Min(34, [Math]::Floor(($h - $rest) / $rows))); if ($win.Resources['NavH'] -ne $nav) { $win.Resources['NavH'] = $nav }
     foreach ($g in $navGroups) {
-        $on = $open -contains $g; $b = $ui["Nav${g}H"]; Set-Vis $b ($use -contains $g); $b.IsChecked = $on; $s = $ui["Nav$g"].Parent; Set-Vis $s $on; $s.MaxHeight = if ($one) { [Math]::Max(3 * $nav, $h - $rest - $top * $nav) } else { [double]::PositiveInfinity }
+        $on = $open -contains $g; $b = $ui["Nav${g}H"]; Set-Vis $b ($use -contains $g); $b.IsChecked = $on; $s = $ui["Nav$g"].Parent; Set-Vis $s $on; $m = $h - $rest - $top * $nav; $s.MaxHeight = if ($one -and $m -ge 3 * $nav) { $m } else { [double]::PositiveInfinity }
         [Windows.Automation.AutomationProperties]::SetItemStatus($b, $(if ($on) { 'Open' } else { 'Closed' })); if ($mine -eq $g -and -not $on) { $b.SetResourceReference([Windows.Controls.Control]::BorderBrushProperty, 'Acc') } else { $b.BorderBrush = [Windows.Media.Brushes]::Transparent }
     }
 }
@@ -13998,7 +16087,10 @@ foreach ($g in $navGroups) { $ui["Nav${g}H"].Add_Click({ $x = $this.Name -replac
 if ($ui.NavTeam) { $ui.NavTeam.Height = 32 }; $ui.NavScroll.Add_SizeChanged({ if ($_.HeightChanged) { Set-Menu } })
 $forms = 'PDelete', 'PSettings'
 function Set-Layout {
-    $w = $ui.Root.ActualWidth - 216; $h = $ui.Root.ActualHeight; if ($w -lt 100) { return }; $tight = $w -lt 880 -or $h -lt 680; $m = if ($tight) { New-Object Windows.Thickness 18, 12, 18, 0 } else { New-Object Windows.Thickness 28, 20, 28, 0 }; if ($ui.Host.Margin -ne $m) { $ui.Host.Margin = $m; $ui.JobBar.Padding = New-Object Windows.Thickness $m.Left, 10, $m.Left, 10 }
+    $w = $ui.Root.ActualWidth - 236; $h = $ui.Root.ActualHeight; if ($w -lt 100) { return }; $tight = $w -lt 880 -or $h -lt 680; $m = if ($tight) { New-Object Windows.Thickness 18, 12, 18, 0 } else { New-Object Windows.Thickness 28, 20, 28, 0 }; if ($ui.Host.Margin -ne $m) { $ui.Host.Margin = $m; $ui.JobBar.Padding = New-Object Windows.Thickness $m.Left, 10, $m.Left, 10 }
+    $ui.TopQ.Width = if ($w -lt 700) { 226 } else { 270 }; $x = if ($w -lt 700) { 276 } else { 334 }; foreach ($k in 'ClinTabs', 'ClHeadGo') { $ui[$k].Margin = New-Object Windows.Thickness 14, 0, $x, 0 }
+    # In a small window the name of a step stands above its ring, so that it is on one line
+    $small = $w -lt 700; foreach ($c in $ovCard.Values) { [Windows.Controls.DockPanel]::SetDock($c.g, $(if ($small) { 'Bottom' } else { 'Left' })); $c.w.FontSize = if ($small) { 13 } else { 14 }; $c.w.TextWrapping = if ($small) { 'NoWrap' } else { 'Wrap' }; $c.b.Height = if ($small) { 126 } else { 106 }; $c.b.Content.Height = $c.b.Height - 24; $c.g.HorizontalAlignment = 'Left' }
     Set-Menu
     $in = $w - 2 * $m.Left; foreach ($k in $forms) { $ui[$k].HorizontalAlignment = 'Left'; $ui[$k].Width = [Math]::Floor([Math]::Min(900, $in)) - 1 }; $ui.Tiles.Columns = if ($in -ge 1180) { 8 } elseif ($in -ge 560) { 4 } else { 2 }
     $n = [int][Math]::Max(2, [Math]::Min(7, [Math]::Floor(($in - 34) / 230))); if ($ui.ExPick.Tag -ne $n) { $ui.ExPick.Tag = $n }
@@ -14025,19 +16117,21 @@ function Get-Handle { (New-Object Windows.Interop.WindowInteropHelper $win).Hand
 function Select-Folder([string]$Title, [string]$Start) { if ($Start -and [Dm.Space]::Lost($Start)) { $Start = '' }; $p = [Dm.Desk]::Folder((Get-Handle), $Title, $Start); if ($p) { Wait-For ([Dm.Away]::Unc($p)) } else { '' } }
 # '' when files may be written there
 function Test-Target([string]$Path) {
-    if (-not $Path) { return 'Choose a folder.' }; if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }; $e = Wait-For ([Dm.Away]::Write($Path, $cfg.dicom, ($cfg.mode -eq 'open')))
+    if (-not $Path) { return 'Choose a folder.' }; $e = Test-AutoClash $Path; if ($e) { return $e }; if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }; $e = Wait-For ([Dm.Away]::Write($Path, $cfg.dicom, ($cfg.mode -eq 'open')))
     if ($e.StartsWith('?')) { $e.Substring(1) } elseif ($e) { "The program cannot write in $Path. $($e.TrimEnd('.')). $(Get-Advice $e)" } else { '' }
 }
 # Links, shares and short names can lead to the same folder, so the disk is asked and not only the names. Gives the numbers of the folders in the list
 function Get-Clash([string]$Path, [string[]]$With) { $e = Wait-For ([Dm.Away]::Clash($Path, $With)); if ($e -match '^[\d,]*$') { @($e -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ }) } else { @(0..($With.Count - 1)) } }
+# A folder of Auto send cannot be used for anything else: what is put there is sent and moved away. '' or why not
+function Test-AutoClash([string]$Path) { $l = @(foreach ($a in $cfg.auto) { if ($a) { $a.dir; $a.handled; $a.problems } }) | Where-Object { $_ }; if (-not $Path -or -not @($l).Count) { return '' }; $h = @(Get-Clash $Path ([string[]]@($l))); if ($h.Count) { "Auto send uses $(@($l)[$h[0]]). Files there are sent and moved away, so choose a folder that is not in it or around it." } else { '' } }
 function Test-Room([string]$Path, [double]$Need) { $f = [Dm.Space]::Free($Path); if ($f -lt 0) { return '' }; if ($Need -gt $f * 0.95) { "!Needs $(Size $Need), but only $(Size $f) is free." } else { "Needs $(Size $Need). $(Size $f) is free." } }
 function Restart-Program([switch]$Admin) {
     if ($send -or $job) { Show-Error 'Wait until the job is done, or stop it first.'; return }
     # Network drives like Z: are not there for an administrator, and an administrator may not reach the share either
     if ($Admin) { try { $u = Wait-For ([Dm.Away]::Unc($ScriptPath)); if ($u.StartsWith('\\')) { $c = [IO.Path]::Combine($DataDir, 'DICOM-Migrator.ps1'); [IO.File]::Copy($ScriptPath, $c, $true); $script:ScriptPath = $c }; $script:DataDir = Wait-For ([Dm.Away]::Unc($DataDir)); if ($SharedArg -and -not [Dm.Shared]::IsWeb($SharedArg)) { $script:SharedArg = Wait-For ([Dm.Away]::Unc($SharedArg)) } } catch { Show-Error "The program could not be copied to $DataDir. $($_.Exception.InnerException.Message)"; return } }
-    Save-Config -Now; Stop-Sql; if ($state) { $state.Dispose(); $script:state = $null }; Unlock-Data; $e = Wait-For ([Dm.Away]::Start((New-Start -Admin:$Admin -Wait))) 100000
+    Close-Auto; Save-Config -Now; Stop-Sql; if ($state) { $state.Dispose(); $script:state = $null }; Stop-Life; Unlock-Data; $e = Wait-For ([Dm.Away]::Start((New-Start -Admin:$Admin -Wait))) 100000
     if (-not $e) { $script:quit = $true; $win.Close(); return }
-    [void](Lock-Data 2); if ($cfg.dicom) { Open-Data }; Show-Error $(if ($Admin) { 'The program was not restarted. An administrator has to approve it. You can go on as an ordinary user.' } else { "The program was not restarted: $e" })
+    [void](Lock-Data 2); Open-Auto; Start-Life; if ($cfg.dicom) { Open-Data }; Show-Error $(if ($Admin) { 'The program was not restarted. An administrator has to approve it. You can go on as an ordinary user.' } else { "The program was not restarted: $e" })
 }
 
 # ---------------------------------------------------------------- lists. What is selected, the place in the list and the cell being written in stay when rows are read again
@@ -14078,7 +16172,7 @@ function Update-Row([string]$k, $j, $m, [double]$bytes) {
     $isSend = $k -eq 'Snd'; $isScan = $j -is [Dm.Scanner]; $gone = -not $isSend -and $script:guard -and $script:guard.Gone
     $total = $j.Total; if ($isScan) { $total = $j.Found }; $t = $j.Title; if ($total -gt 0) { $t += ": $(N $j.Done) of $(N $total)" + $(if ($isScan -and -not $j.Listed) { ' found so far' } elseif ($bytes -gt 0 -and $j.Bytes -gt 0) { ", $(Size $j.Bytes) of $(Size ([Math]::Max($bytes, $j.Bytes)))" }) } elseif ($j.Done) { $t += ": $(N $j.Done)" }; if ($j.Failed) { $t += ", $(N $j.Failed) failed" }; if ($j.Now) { $t += "   $($j.Now)" }
     $r = ''; $ink = 'Mut'; if ($isSend -and $script:state -and $script:state.Problem) { $r = "What has been sent cannot be saved. $($script:state.Problem.TrimEnd('.')).$(if ($script:state.Problem -match 'disk|space|write') { " Free some space on the disk with $DataDir." })"; $ink = 'Err' }
-    elseif ($gone) { $r = "$($script:guard.Gone) cannot be reached. Continues when it is back."; $ink = 'Err' } elseif ($j.Wait) { $r = $j.Wait; $ink = 'Err' } elseif ($j.Stop) { $r = 'Stopping...' } elseif ($j.Paused) { $r = if ($isSend -and $clock -and $clock.Text) { $clock.Text } else { 'Paused' } }
+    elseif ($gone) { $r = "$($script:guard.Gone) cannot be reached. Continues when it is back."; $ink = 'Err' } elseif ($j.Wait) { $r = $j.Wait; $ink = 'Err' } elseif ($j.Stop) { $r = 'Stopping...' } elseif ($j.Paused) { $r = if ($isSend -and $clock -and $clock.Text) { $clock.Text } elseif ($j.Settling) { 'Pausing. The last images are on their way' } else { 'Paused' } }
     elseif ($m -and $j.Done -gt 0 -and $m.Files -gt 0) {
         $f = if ($m.Files -lt 10) { $m.Files.ToString('0.0', $inv) } else { N $m.Files }; $r = "$f $(if ($isSend) { 'images' } else { 'files' })/s"; if ($m.Mb -gt 0) { $r += ", $(if ($m.Mb -lt 10) { $m.Mb.ToString('0.0', $inv) } else { N $m.Mb }) MB/s" }
         if ($total -gt $j.Done -and (-not $isScan -or $j.Listed)) { $s = Get-Left $j $m $total $bytes; if ($s -gt 0) { $r += ", about $(Span $s) left"; if ($s -ge 600) { $r += ", done $([Dm.Meter]::Clock([DateTime]::Now, $s))" } } }
@@ -14089,7 +16183,7 @@ function Update-Row([string]$k, $j, $m, [double]$bytes) {
 $task = New-Object Windows.Shell.TaskbarItemInfo; $win.TaskbarItemInfo = $task
 function Update-Bar {
     $j = $script:job; $s = $script:send; Set-Vis $ui.JobBar ([bool]($j -or $s)); Set-Vis $ui.SndBar ([bool]$s); Set-Vis $ui.OneBar ([bool]$j); Set-Vis $ui.BarLine ([bool]($j -and $s)); $b = $null
-    if ($j) { $b = Update-Row 'Job' $j $script:meter $script:jobBytes; Set-Vis $ui.JobPause ($j -is [Dm.Trial] -or $j -is [Dm.Scanner] -or $j -is [Dm.EditJob] -or $j -is [Dm.TestJob] -or $j -is [Dm.UncopyJob] -or $j -is [Dm.TagSave] -or $j -is [Dm.SortJob] -or $j -is [Dm.RepairJob] -or $j -is [Dm.FixJob] -or $j -is [Dm.FilesJob] -or $j -is [Dm.PickJob] -or $j -is [Dm.ConvertJob] -or $j -is [Dm.ExportJob] -or $j -is [Dm.ListSave] -or $j -is [Dm.RestoreJob] -or $j -is [Dm.DeleteJob] -or $j -is [Dm.CloneJob] -or $j -is [Dm.CloneList]); if ($j -is [Dm.CloneJob]) { Update-CloneBar }; Set-Vis $ui.JobStop ($j -isnot [Dm.LoadJob] -and $j -isnot [Dm.NameJob]); if ($j -is [Dm.LoadJob] -or $j -is [Dm.NameJob] -or $j -is [Dm.Prep]) { $b = $null } }
+    if ($j) { $b = Update-Row 'Job' $j $script:meter $script:jobBytes; Set-Vis $ui.JobPause ($j -is [Dm.Trial] -or $j -is [Dm.Scanner] -or $j -is [Dm.EditJob] -or $j -is [Dm.TestJob] -or $j -is [Dm.UncopyJob] -or $j -is [Dm.TagSave] -or $j -is [Dm.SortJob] -or $j -is [Dm.RepairJob] -or $j -is [Dm.FixJob] -or $j -is [Dm.FilesJob] -or $j -is [Dm.PickJob] -or $j -is [Dm.ConvertJob] -or $j -is [Dm.ExportJob] -or $j -is [Dm.ListSave] -or $j -is [Dm.RestoreJob] -or $j -is [Dm.DeleteJob] -or $j -is [Dm.CloneJob] -or $j -is [Dm.CloneList] -or $j -is [Dm.RelayJob]); if ($j -is [Dm.CloneJob]) { Update-CloneBar } elseif ($j -is [Dm.RelayJob]) { $ui.JobR.Text = $ui.JobR.Text -replace 'files/s', 'images/s' } elseif ($j -is [Dm.RelayRead] -or $j -is [Dm.RelayLearn]) { $ui.JobR.Text = $ui.JobR.Text -replace 'files/s', $(if ($j.Total) { '/s' } else { 'studies/s' }) -replace ' /s', '/s' }; Set-Vis $ui.JobStop ($j -isnot [Dm.LoadJob] -and $j -isnot [Dm.NameJob]); if ($j -is [Dm.LoadJob] -or $j -is [Dm.NameJob] -or $j -is [Dm.Prep]) { $b = $null } }
     if ($s) { $b = Update-Row 'Snd' $s (Get-SendSpeed) $script:sendBytes }; $st = if ($b) { $b.s } else { 'None' }; if ("$($task.ProgressState)" -ne $st) { $task.ProgressState = $st }; if ($b -and [Math]::Abs($task.ProgressValue - $b.v) -ge 0.002) { $task.ProgressValue = $b.v }
 }
 function Switch-Pause($j) { if ($j) { $j.Paused = -not $j.Paused; Write-AppLog 'info' "$($j.Title): $(if ($j.Paused) { 'paused' } else { 'continues' })"; Update-Bar } }
@@ -14109,9 +16203,9 @@ function Invoke-Tick {
         $now = [DateTime]::UtcNow; $gap = ($now - $script:lastTick).TotalSeconds; $script:lastTick = $now; if ($gap -gt 90 -and ($job -or $send)) { Write-AppLog 'warn' "The computer was asleep for about $(Span $gap). The job continues" }
         $new = 0; foreach ($j in $script:job, $script:send) { if ($j) { $new += $book.Drain($j.Log, 500) } }; if ($new -and $page -eq 'Log') { $sv = Get-Scroll $ui.LogGrid; if ($sv -and $sv.VerticalOffset -gt 0) { $sv.ScrollToVerticalOffset($sv.VerticalOffset + $new) } }
         # the time to prepare the list says nothing about the speed
-        if ($script:job -is [Dm.CloneJob]) { Update-CloneJob } elseif ($script:job -is [Dm.CloneList] -and $page -eq 'Clone' -and $tickN % 5 -eq 0) { Update-Page }; if ($script:job) { $script:meter.Add(($job.Paused -or [bool]$job.Wait -or $job.Prepared -eq $false), $job.Done, $job.Bytes) }; if ($script:send) { $script:sendMeter.Add(($send.Paused -or [bool]$send.Wait -or $send.Prepared -eq $false), $send.Done, $send.Bytes) }
+        if ($script:job -is [Dm.CloneJob]) { Update-CloneJob } elseif ($script:job -is [Dm.CloneList] -and $page -eq 'Clone' -and $tickN % 5 -eq 0) { Update-Page }; if (Test-Relaying) { Update-RelayJob }; Update-RelayTicks; if ($script:job) { $script:meter.Add(($job.Paused -or [bool]$job.Wait -or $job.Prepared -eq $false), $job.Done, $job.Bytes) }; if ($script:send) { $script:sendMeter.Add(($send.Paused -or [bool]$send.Wait -or $send.Prepared -eq $false), $send.Done, $send.Bytes) }
         if ($script:job -is [Dm.SortJob]) { Update-SortAsk }; if ($script:tickN % 5 -eq 0) { Update-Look; Update-Working; if ($shared.ready -or $shared.show) { Update-Shared }
-            if (-not $Test) { Save-Place }; Update-Team; Update-Sql; if ($script:send) { Update-Sending }; if ($page -eq 'Verify' -and $ui.RepTab.IsChecked) { Read-Report }; if ([IO.File]::Exists($ShowFile)) { try { [IO.File]::Delete($ShowFile) } catch { }; Show-Front }
+            if (-not $Test) { Save-Place }; Update-Team; Update-Sql; Sync-Auto; Update-Share; Update-Life; if ($script:send) { Update-Sending }; if ($page -eq 'Verify' -and $ui.RepTab.IsChecked) { Read-Report }; if ([IO.File]::Exists($ShowFile)) { try { [IO.File]::Delete($ShowFile) } catch { }; Show-Front }
             if ($diskV -ne [Dm.Space]::Version) { $script:diskV = [Dm.Space]::Version; if (-not $send -or $page -ne 'Send') { Update-Page } }
             if ($saver.Problem -and -not $saveTold) { $script:saveTold = $true; Write-AppLog 'warn' "The settings could not be saved: $($saver.Problem)"; Show-Fail 'The settings could not be saved' $saver.Problem }
         }
@@ -14136,7 +16230,7 @@ foreach ($p in $pages) { $ui["Nav$p"].Add_Checked({ $n = $this.Name.Substring(3)
 function Update-Page {
     if ($script:busyUi) { return }; $script:busyUi = $true
     try {
-        $ui.ModeT.Text = @{ read = 'Read-only'; hybrid = 'Hybrid'; open = 'Full access'; '' = '' }[$cfg.mode]; $ui.ModeD.Text = @{ read = 'Nothing is changed.'; hybrid = 'The DICOM folder is only read.'; open = 'Originals change only if you choose it.'; '' = '' }[$cfg.mode]
+        $ui.ModeT.Text = @{ read = 'Read-only'; hybrid = 'Edit copies only'; open = 'Full access'; '' = '' }[$cfg.mode]; $ui.ModeD.Text = @{ read = 'Nothing is changed.'; hybrid = 'The DICOM folder is only read.'; open = 'Originals change only if you choose it.'; '' = '' }[$cfg.mode]
         if ($page) { & "Update-$page" }
     } finally { $script:busyUi = $false }
 }
@@ -14182,12 +16276,12 @@ $gTimer = New-Object Windows.Threading.DispatcherTimer; $gTimer.Interval = [Time
 $ui.GDir.Add_TextChanged({ $ui.GMsg.Text = ''; Set-GuideLook '' 'Mut'; $script:gLooked = $null; Set-Vis $ui.GAdmin $false; Update-Free; $gTimer.Stop(); if ($ui.GDir.Text.Trim()) { $gTimer.Start() } })
 $ui.GBack.Add_Click({ if ($script:gStep -eq 1) { Set-Vis $ui.Guide $false } else { Show-Guide ($script:gStep - 1) } })
 $ui.GAdmin.Add_Click({ $cfg.mode = Get-GuideMode; $cfg.dicom = $script:gDicom; if ($script:gStep -eq 3) { $cfg.work = Get-GuidePath }; Restart-Program -Admin })
-$gDicom = ''; $gWork = ''; $modeName = @{ read = 'Read-only'; hybrid = 'Hybrid'; open = 'Full access' }
+$gDicom = ''; $gWork = ''; $modeName = @{ read = 'Read-only'; hybrid = 'Edit copies only'; open = 'Full access' }
 $ui.GNext.Add_Click({
         if ($script:gStep -eq 1) { Show-Guide 2; return }
         $p = Wait-For ([Dm.Away]::Unc((Get-GuidePath))); if ($p.Length -gt 3) { $p = $p.TrimEnd('\') }
         if ($p -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { $ui.GMsg.Text = 'Write a full path, for example D:\DICOM or \\server\images'; return }
-        $mode = Get-GuideMode; Set-GuideLook '' 'Mut'
+        $mode = Get-GuideMode; Set-GuideLook '' 'Mut'; $e = Test-AutoClash $p; if ($e) { $ui.GMsg.Text = $e; return }
         if ($script:gStep -eq 2) {
             $script:gDicom = $p; $e = Test-Folder $p ($mode -eq 'open'); if ($e) { $ui.GMsg.Text = "$($e.TrimEnd('.')). $(Get-Advice $e)"; Set-Vis $ui.GAdmin ($e -eq 'Access denied' -and -not $IsAdmin); return }
             if ($mode -ne 'read') { Show-Guide 3; return }; $script:gWork = $cfg.work
@@ -14211,7 +16305,7 @@ function Complete-Guide {
 }
 # Overwriting is never left chosen for another folder or another access
 function Reset-How { foreach ($k in 'ChHow', 'TgHow', 'RpHow', 'SortHow') { $ui[$k].SelectedIndex = 0 } }
-function Set-Dicom([string]$p) { Reset-How; $new = $cfg.dicom -ne $p -or -not $cat; $cfg.dicom = $p; if ($new) { $cfg.copies = ''; $cfg.sorted = ''; $cfg.unpacked = ''; $cfg.pictures = ''; $cfg.originals = ''; $cfg.moved = ''; $cfg.repaired = '' }; Save-Config; Write-AppLog 'info' "Access: $($cfg.mode). DICOM folder: $p"; if ($new) { Open-Data }; Show-Page 'Scan' }
+function Set-Dicom([string]$p) { Reset-How; $new = $cfg.dicom -ne $p -or -not $cat; if ($cfg.dicom -ne $p) { $script:lifeTodo = $null }; $cfg.dicom = $p; if ($new) { $cfg.copies = ''; $cfg.sorted = ''; $cfg.unpacked = ''; $cfg.pictures = ''; $cfg.originals = ''; $cfg.moved = ''; $cfg.repaired = '' }; Save-Config; Write-AppLog 'info' "Access: $($cfg.mode). DICOM folder: $p"; if ($new) { Open-Data }; Show-Page 'Scan' }
 function Get-Home([string]$Of = $cfg.dicom) { $sha = [Security.Cryptography.SHA256]::Create(); Join-Path $DataDir ('data\' + ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Of.ToLowerInvariant()))) -replace '-').Substring(0, 12)) }
 function Get-Unpacked { if ($cfg.unpacked) { $cfg.unpacked } else { Sub 'Unpacked' } }
 # Every DICOM folder has a folder of its own in the work folder
@@ -14221,6 +16315,7 @@ function Get-FixFile { [Dm.Places]::Rules($cfg.work, $own) }
 # Results that belong to an earlier list of files. They would also keep the old list in memory
 function Clear-Results { $script:edit = $null; $script:tested = $null; $script:ver = $null; $script:verDiff = $null; $script:verMiss = $null; $script:verShown = ''; Set-Rows $ui.VerGrid $null; $script:fix = $null; $script:fixFound = $null; $script:fixShown = ''; Set-Rows $ui.FixGrid $null; $script:catV++; Clear-Problems; Clear-Report }
 function Open-Data {
+    if ($job) { Show-Error 'Wait until the job is done, or stop it first.'; return }   # nothing is closed that cannot be opened again
     Stop-Sql; if ($state) { $state.Dispose(); $script:state = $null }; $script:cat = $null; $script:own = ''; $script:fixes = $null; Close-Splits; $board.Clear(); Clear-Results; Clear-Skips; [Dm.Space]::Forget()
     $j = New-Object Dm.LoadJob((Get-Home), $cfg.target, (New-Object 'Collections.Generic.Dictionary[string,string]' $board.Links)); $j.Work = $cfg.work; $j.Dicom = $cfg.dicom; $j.Rule = Get-Likeness
     Start-Work $j { param($j) $script:state = $j.St; $script:cat = $j.Cat; $script:own = $j.Own; $script:fixes = $j.Active; Set-Splits $j.Splits; Start-Sql; if ($cat) { Show-Names $j } }
@@ -14272,10 +16367,10 @@ function Start-Scan([switch]$ForgetUnpacked) {
 $ui.ScanGo.Add_Click({ Start-Scan }); $ui.ScanDir.Add_Click({ $p = Select-Folder 'Where are the DICOM files?' $cfg.dicom; if ($p) { Request-Dicom $p } })
 # Asks first when a list of files is put away, or when the new folder can be changed
 function Request-Dicom([string]$p) {
-        if (-not $p -or $p -eq $cfg.dicom) { return }; if ($cfg.work -and @(Get-Clash $p @($cfg.work)).Count) { Show-Error "The folder and the work folder $($cfg.work) are inside each other. Choose another one, or change the work folder under Settings."; return }
+        if (-not $p -or $p -eq $cfg.dicom) { return }; if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; $e = Test-AutoClash $p; if ($e) { Show-Error $e; return }; if ($cfg.work -and @(Get-Clash $p @($cfg.work)).Count) { Show-Error "The folder and the work folder $($cfg.work) are inside each other. Choose another one, or change the work folder under Settings."; return }
         $e = Test-Folder $p ($cfg.mode -eq 'open'); if ($e) { Show-Fail 'The folder cannot be used' "$($e.TrimEnd('.')): $p"; return }; if (-not $cat -and $cfg.mode -ne 'open') { Set-Dicom $p; return }
         $script:dicomTo = $p; $mine = @(foreach ($k in 'copies', 'originals', 'sorted', 'unpacked', 'pictures') { if ($cfg[$k]) { $k } }).Count
-        Show-Ask 'Change the DICOM folder?' @("From $($cfg.dicom)", "To $p", $(if ($cat -and $cat.Images) { "The list of $(Plural $cat.Images 'image') is closed. It is kept, and comes back when you choose the old folder again." }), 'Clinics and AE titles stay. The new folder has to be scanned if it has not been scanned before.', $(if ($mine) { 'Folders of your own for copies, originals and other results go back to the root folder.' }), $(if ($cfg.mode -eq 'open') { 'You have Full access, so files in the new folder can be changed, moved and deleted. If a PACS server uses the folder, change the access to Hybrid first.' })) 'Change folder' { if ($job -or $send) { return '!Wait until the job is done, or stop it first.' }; Set-Dicom $script:dicomTo }
+        Show-Ask 'Change the DICOM folder?' @("From $($cfg.dicom)", "To $p", $(if ($cat -and $cat.Images) { "The list of $(Plural $cat.Images 'image') is closed. It is kept, and comes back when you choose the old folder again." }), 'Clinics and AE titles stay. The new folder has to be scanned if it has not been scanned before.', $(if ($mine) { 'Folders of your own for copies, originals and other results go back to the root folder.' }), $(if ($cfg.mode -eq 'open') { 'You have Full access, so files in the new folder can be changed, moved and deleted. If a PACS server uses the folder, change the access to Edit copies only first.' })) 'Change folder' { if ($job -or $send) { return '!Wait until the job is done, or stop it first.' }; Set-Dicom $script:dicomTo }
 }
 $ui.ScanNext.Add_Click({ Show-Page 'Clinics' }); $ui.ScanHow.Add_SelectionChanged({ Update-Page })
 
@@ -14299,13 +16394,13 @@ function Update-Send {
     Set-Vis $ui.SendGo (-not $send -and (-not $cat -or $left -gt 0)); Set-Vis $ui.SendNext ([bool]$cat -and $all -gt 0 -and -not $left -and -not $send); $ui.SendGo.IsEnabled = [bool]$cat -and $left -gt 0 -and -not $send -and -not $job; $ui.SendGo.Content = if ($bad) { 'Send again' } elseif ($left -and $state -and $state.NeedCount -ge $left) { 'Send' } elseif ($left) { "$(if ($sent) { 'Continue, send' } else { 'Send' }) $(Plural $left 'image')" } else { 'Send' }; $ui.SendMsg.Text = if (-not $cat) { Get-Need } elseif ($send -or $bad) { '' } elseif ($all -and -not $left) { if ($w = Get-WaitText) { "The rest is sent. $w" } else { 'Everything is sent.' } } elseif ($cfg.one -and -not $cfg.rae.Trim()) { 'Which AE title should get the files?' } else { '' }
     $hide = if ($state) { $state.Hiding } else { 0 }; $need = if ($hide -eq 1) { [Math]::Max($left, 1) } elseif ($state) { $state.NeedCount } else { 0 }; Set-Vis $ui.SendHeld ($need -gt 0); $ui.HeldGo.Content = if ($hide -eq 1) { 'Save the copies...' } else { 'Finish corrections' }; $ui.HeldAs.Content = if ($hide) { 'Switch Anonymise off...' } else { 'Send them as they are' }
     if ($hide -eq 1) { $ui.SendGo.Content = 'Send'; $ui.SendGo.IsEnabled = $false; Set-Vis $ui.SendRetry $false }
-    if ($need) { $ui.HeldT.Text = if ($hide -eq 1) { 'Anonymise is on, but the anonymised copies are not saved. No image is sent before that.' + $(if ($sent) { " $(Plural $sent 'image') $(if ($sent -eq 1) { 'was' } else { 'were' }) sent before this." }) } elseif ($hide) { "$(Plural $need 'image') $(if ($need -eq 1) { 'has' } else { 'have' }) no finished anonymised copy and $(if ($need -eq 1) { 'is' } else { 'are' }) not sent." } else { "$(Plural $need 'image') still $(if ($need -eq 1) { 'needs' } else { 'need' }) a correction and $(if ($need -eq 1) { 'is' } else { 'are' }) not sent." }; foreach ($k in 'HeldGo', 'HeldAs') { $ui[$k].IsEnabled = -not $send -and -not $job }; if (-not $bad -and $left -gt $need) { $ui.SendGo.Content = "$(if ($sent) { 'Continue, send' } else { 'Send' }) $(Plural ($left - $need) 'image')" } }
+    if ($need) { $ui.HeldT.Text = if ($hide -eq 1) { $(if ($fixes -and $fixes.Old) { $anonOld } else { 'Anonymise is on, but the anonymised copies are not saved. No image is sent before that.' }) + $(if ($sent) { " $(Plural $sent 'image') $(if ($sent -eq 1) { 'was' } else { 'were' }) sent before this." }) } elseif ($hide) { "$(Plural $need 'image') $(if ($need -eq 1) { 'has' } else { 'have' }) no finished anonymised copy and $(if ($need -eq 1) { 'is' } else { 'are' }) not sent." } else { "$(Plural $need 'image') still $(if ($need -eq 1) { 'needs' } else { 'need' }) a correction and $(if ($need -eq 1) { 'is' } else { 'are' }) not sent." }; foreach ($k in 'HeldGo', 'HeldAs') { $ui[$k].IsEnabled = -not $send -and -not $job }; if (-not $bad -and $left -gt $need) { $ui.SendGo.Content = "$(if ($sent) { 'Continue, send' } else { 'Send' }) $(Plural ($left - $need) 'image')" } }
     if (-not $send -and $cat -and (Test-PacsMoved)) { $ui.SendMsg.Text = 'The address of the PACS has changed.'; Set-Vis $ui.SendNext $false; Set-Vis $ui.SendGo $true; $ui.SendGo.Content = 'Continue...'; $ui.SendGo.IsEnabled = -not $job }
     if ($hide -eq 1) { $ui.SendGo.IsEnabled = $false }; if ($state -and $state.Problem -and -not $send) { $ui.SendMsg.Text = 'Sending is stopped. The list of sent or corrected images has a problem.' }
 }
 # Lost: only these images start over from the originals. Patients that would become one are asked about in both cases
 function Request-Finish($Lost) {
-    if ($cfg.mode -eq 'read') { Show-Error 'Read-only does not save copies. Change the access to Hybrid first, at the top of the menu.'; return }
+    if ($cfg.mode -eq 'read') { Show-Error 'Read-only does not save copies. Change the access to Edit copies only first, at the top of the menu.'; return }
     if (-not (Test-Fixes)) { if ($Lost) { Start-Finish (Get-Fixes) $Lost } else { Show-Left @() }; return }; $script:finLost = $Lost; $jj = New-Object Dm.JoinJob($cat, $fixes); $jj.Saved = Get-TagAsk; Start-Work $jj { param($j) if ($j.Stop) { return }; if (-not $j.Joins.Count) { Start-Finish (Get-Fixes) $script:finLost; return }; $script:joins = $j.Joins
         Show-Ask 'New images change which patients become one' (New-JoinBox $j.Joins) 'Correct the images' { if (-not $script:joinBox.IsChecked) { return '!Tick the box if they are the same patient. Otherwise press Cancel and change the corrections under Change tags.' }; foreach ($x in $script:joins) { [void]$fixes.Joined.Add($x.Key) }; $e = Wait-For ([Dm.Away]::Keep($fixes, (Get-FixFile))); if ($e) { return "!$e" }; Start-Finish (Get-Fixes) $script:finLost } }
 }
@@ -14317,9 +16412,9 @@ function Start-Finish($Set, $Lost) {
 }
 # What still waits, why, and the way on
 function Show-Left($Lines) {
-    $script:leftLines = $Lines; Start-Work (New-Object Dm.LeftJob($cat, $state)) { param($j) $n = $state.NeedCount; $script:lost = $j.Lost; $k = $j.Lost.Count; $l = @($script:leftLines) + "$(Plural $n 'image') $(if ($n -eq 1) { 'is' } else { 'are' }) still not sent:"; foreach ($x in @($j.Reasons) | Select-Object -First 3) { $l += "$(N $x.Value): $($x.Key)" }; if (@($j.Reasons | Where-Object { $_.Key -eq [Dm.State]::PickText }).Count) { $l += 'Which image is sent for an ID is chosen under Problem files, Same ID.' }
+    $script:leftLines = $Lines; Start-Work (New-Object Dm.LeftJob($cat, $state)) { param($j) $n = $state.NeedCount; $script:lost = $j.Lost; $k = $j.Lost.Count; $l = @($script:leftLines) + "$(Plural $n 'image') $(if ($n -eq 1) { 'is' } else { 'are' }) still not sent:"; foreach ($x in @($j.Reasons) | Select-Object -First 3) { $l += "$(N $x.Value): $($x.Key)" }; if (@($j.Reasons | Where-Object { $_.Key -eq [Dm.State]::PickText }).Count) { $l += 'Which image is sent for an ID is chosen under Problem files, Same ID.' }; if (@($j.Reasons | Where-Object { $_.Key -eq [Dm.State]::OldWhy }).Count) { $l += [Dm.Many]::Cure([Dm.State]::OldWhy) }
         if ($k) { $l += "$(Plural $k 'image') $(if ($k -eq 1) { 'has' } else { 'have' }) a copy with changes that were never saved. $(if ($k -eq 1) { 'It' } else { 'They' }) can start over from the originals."; Show-Ask $(if ($script:leftLines) { 'Some images still wait' } else { 'The correction has to be made again' }) $l 'Start over from the originals...' { Request-Over } }
-        elseif (-not (Test-Fixes) -and $j.Plain) { Show-Ask 'The correction has to be made again' @('It was stopped before it was ready, and what it should change is not saved.', 'Make it again under Change tags or View and edit tags. If the images are right, choose Send them as they are.') 'OK' $null } else { Show-Ask 'Some images still wait' $l 'OK' $null } }
+        elseif (-not (Test-Fixes) -and $j.Plain) { Show-Ask 'The correction has to be made again' @('It was stopped before it was ready, and what it should change is not saved.', 'Make it again under Change tags or DICOM tag editor. If the images are right, choose Send them as they are.') 'OK' $null } else { Show-Ask 'Some images still wait' $l 'OK' $null } }
 }
 function Request-Over {
     $k = $script:lost.Count; Show-Ask "Start over with $(Plural $k 'image')?" @("$(if ($k -eq 1) { 'A new copy is made from the original' } else { 'New copies are made from the originals' })$(if ($fixes -and $fixes.Any) { ' with the saved corrections' }). The other images are not touched.", 'Changes that were made in the tag editor before are lost for these images and have to be made again.', $(if (-not $fixes -or -not $fixes.Any) { 'There are no saved corrections, so these images are then sent with their original values.' })) 'Start over' { Request-Finish $script:lost }
@@ -14347,18 +16442,19 @@ function New-CheckLines($checks, [switch]$Ways) {   # what must be fixed comes f
     foreach ($c in $all) { $g = New-Object Windows.Controls.DockPanel; $g.Margin = '0,0,0,10'; $i = New-Object Windows.Controls.TextBlock; $i.Width = 26; $i.FontFamily = 'Segoe Fluent Icons, Segoe MDL2 Assets'; $i.FontSize = 15; $i.Text = [string][char]@{ ok = 0xE73E; warn = 0xE7BA; bad = 0xE711 }[$c.Level]; Set-Ink $i @{ ok = 'Good'; warn = 'Warn'; bad = 'Err' }[$c.Level]; [Windows.Automation.AutomationProperties]::SetName($i, @{ ok = 'Ready'; warn = 'Good to know'; bad = 'Must be fixed' }[$c.Level]); [void]$g.Children.Add($i); $way = if ($Ways -and $c.Level -ne 'ok') { New-CheckWay $c }; $s = New-Object Windows.Controls.StackPanel; $a = New-Object Windows.Controls.TextBlock; $a.Text = $c.Text; $b = New-Object Windows.Controls.TextBlock; $b.Text = $c.Detail; $b.Style = $win.Resources['D']; [void]$s.Children.Add($a); [void]$s.Children.Add($b); if ($way) { [Windows.Controls.DockPanel]::SetDock($way, 'Right'); [void]$g.Children.Add($way) }; [void]$g.Children.Add($s); $g }
 }
 function Start-Check([bool]$Then) {
+    $go = $script:goingOn; $script:goingOn = $false; if ($Then -and -not $go -and $script:lifeTodo -and $script:lifeTodo.wait) { $script:lifeTodo = $null }   # the user has taken over
     Save-Aes; try { $t = Get-Target } catch { Show-Error $_.Exception.Message; return }; $l = if ($cat) { if ($Then) { Get-SendList } else { $board.ToSend($cfg.one, $cfg.rae.Trim()) } }; if ($Then) {
         if (-not $state -or -not $cat -or -not (Confirm-Sql)) { return }; if ($state.Hiding -eq 1) { Show-Ask 'Nothing can be sent yet' @('Anonymise is on, but the anonymised copies are not saved. Save them under Change tags, or switch Anonymise off.') 'Open Change tags' { Show-Anon }; return }; if (-not (Confirm-Pacs { if ($ui.SendGo.IsVisible -and ($ui.SendGo.IsEnabled -or $sendOnly)) { Start-Check $true } })) { return }
         if ($state.Problem -and $state.Problem -match 'damaged|missing|not complete') {
             Show-Ask 'Sending cannot start yet' @("$($state.Problem.TrimEnd('.')).", 'The program can go on with the part of the list that could be read. What could not be read is lost. All files are checked against the saved corrections again, but values that were typed in the tag editor may be lost.', $(if ($state.Problem -match 'damaged') { 'The damaged file is kept with .damaged at the end of its name.' })) 'Go on without what is lost' { try { $state.Accept() } catch { return "!$($_.Exception.InnerException.Message)" }; Write-AppLog 'warn' 'A damaged list was replaced with the part that could be read'; if ($fixes) { $fixes.Seen = '' }; Start-Work (New-Object Dm.ApplyJob($state, $cat)) { param($j) Set-Clinics; Start-Check $true } }; return
         }
         if ($state.Problem) { Show-Ask 'Sending cannot start' @("$($state.Problem.TrimEnd('.')).", 'The program keeps a list of what has been sent and corrected. Without a list that is whole, wrong images could be sent.', $(if ($state.Problem -match 'disk|space|write') { "Free some space on the disk with $DataDir, then start the program again." } else { 'Do the corrections under Change tags again. The log has the details.' })) 'OK' $null; return }
-        if (-not (Test-Checked)) { Start-Need { Start-Check $true }; return }
+        if (-not (Test-Checked)) { $script:needGo = $go; Start-Need { $script:goingOn = $script:needGo; Start-Check $true }; return }
     }
     $used = @(if ($l) { $l.Used } else { $cfg.rae.Trim() | Where-Object { $_ } })
-    if (-not $used.Count) { Show-Error $(if ($cfg.one) { 'All files are in one group. Fill in the AE title that should get them.' } else { 'Fill in an AE title to send to.' }); return }; $names = $null; if ($Then -and $l) { $names = $l.Names }; $script:preThen = $Then; $script:preMissing = if ($l) { $l.Missing } else { 0 }
+    if (-not $used.Count) { Show-Error $(if ($cfg.one) { 'All files are in one group. Fill in the AE title that should get them.' } else { 'Fill in an AE title to send to.' }); return }; $names = $null; if ($Then -and $l) { $names = $l.Names }; $script:preThen = $Then; $script:preGo = $go; $script:preMissing = if ($l) { $l.Missing } else { 0 }
     Find-Trial $Then $l
-    $pre = New-Object Dm.PreCheck($cfg.dicom, $DataDir, $t, [string[]]$used, $cat, $names, $script:onlyFailed, $(if ($Then -and $l) { $l.Ae }), $(if ($Then -and -not $cfg.one) { Get-NameChanges })); $pre.St = $state; if ($Then -and $sendOnly -and $sendOnly.study) { $pre.Study = $sendOnly.study }; if ($Then -and $l.Images -le $l.Sent -and $sendOnly) { Show-Error "There is nothing left to send for $($sendOnly.name)."; return }
+    $pre = New-Object Dm.PreCheck($cfg.dicom, $DataDir, $t, [string[]]$used, $cat, $names, $script:onlyFailed, $(if ($Then -and $l) { $l.Ae }), $(if ($Then -and -not $cfg.one) { Get-NameChanges })); $pre.St = $state; if ($Then) { $pre.Homes = [IO.Path]::Combine($DataDir, 'data'); $pre.Open = Get-Home }; if ($Then -and $sendOnly -and $sendOnly.study) { $pre.Study = $sendOnly.study }; if ($Then -and $l.Images -le $l.Sent -and $sendOnly) { Show-Error "There is nothing left to send for $($sendOnly.name)."; return }
     Start-Work $pre { param($j) if ($j.Stop) { return }; for ($i = 0; $i -lt $nodeRows.Count -and $i -lt $j.NodeState.Count; $i++) { $nodeRows[$i].Status = $j.NodeState[$i] }
         $c = @($j.Checks.ToArray()); if ($script:preMissing) { $c += New-Object Dm.Check('AE titles', "$(Plural $script:preMissing 'clinic') without AE title $(if ($script:preMissing -eq 1) { 'is' } else { 'are' }) left out", 'warn') }
         if ($script:preThen) {
@@ -14369,18 +16465,18 @@ function Start-Check([bool]$Then) {
             if ($cat.Undecided) { $c += New-Object Dm.Check('Same ID, different content', "$(Plural $cat.Undecided 'file') $(if ($cat.Undecided -eq 1) { 'has' } else { 'have' }) the ID of another image and $(if ($cat.Undecided -eq 1) { 'is' } else { 'are' }) not sent. Choose what to send under Problem files", 'warn') }
             if (-not $cfg.one -and $board.Suggestions) { $c += New-Object Dm.Check('Clinic suggestions', "$(Plural $board.Suggestions 'suggestion') not accepted. Those names count as their own clinics. See Clinics", 'warn') }
             if ($j.Uncorrected) { $c += New-Object Dm.Check('Clinic names in the files', "$(Plural $j.Uncorrected 'image') $(if ($j.Uncorrected -eq 1) { 'is' } else { 'are' }) sent with the old name. Correct it under Change tags", 'warn') }
-            if ($cat.Zips) { $c += New-Object Dm.Check('Archives', "$(Plural $cat.Zips 'archive') not unpacked. Images in them are not sent. See Unpack archives", 'warn') }
+            if ($cat.Zips) { $c += New-Object Dm.Check('Archives', "$(Plural $cat.Zips 'archive') not unpacked. Images in them are not sent. See Unpack zipped studies", 'warn') }
             if ($cat.Held) { $c += New-Object Dm.Check('Images that are not complete', "$(Plural $cat.Held 'repaired image') $(if ($cat.Held -eq 1) { 'is' } else { 'are' }) not sent. See Repair files, Not complete", 'warn') }
             $q = Get-SqlCheck; if ($q) { $c += $q }
             if (-not $cfg.tls) { $c += New-Object Dm.Check('Encryption', 'The images are sent without encryption. That is common inside a clinic network', 'warn') }
         }
         $bad = @($c | Where-Object { $_.Level -eq 'bad' }).Count; $sum = if ($bad) { 'Something must be fixed first.' } else { 'Everything that is needed works.' }
-        if ($script:preThen) { $script:sendBytes = $j.LeftBytes; if (-not $bad) { $sum += " $(Plural $j.Left 'image'), $(Size $j.LeftBytes), will be sent." }; Show-Ask 'Check before start' (@($j.Who, $(if ($sendOnly) { "Only $($sendOnly.name)." }), (New-CheckSum $sum)) + @(New-CheckLines $c -Ways) + @(New-TroubleLink)) 'Start sending' { Start-Sending } -NoOk:([bool]$bad); Show-TrialButton } else { Show-Ask 'Test' (@($sum) + @(New-CheckLines $c) + @(New-TroubleLink)) 'OK' $null } }
+        if ($script:preThen) { $script:sendBytes = $j.LeftBytes; if (-not $bad) { $sum += " $(Plural $j.Left 'image'), $(Size $j.LeftBytes), will be sent." }; if ($script:preGo -and -not $bad) { Write-AppLog 'info' 'Sending goes on by itself'; $r = Start-Sending; if ($r -is [string]) { Write-AppLog 'warn' $r.TrimStart('!') }; return }; if ($script:preGo -and (Set-GoLater "$(@($c | Where-Object { $_.Level -eq 'bad' } | ForEach-Object { "$($_.Text), $($_.Detail)" })[0])")) { return }; Show-Ask 'Check before start' (@($j.Who, $(if ($sendOnly) { "Only $($sendOnly.name)." }), (New-CheckSum $sum)) + @(New-CheckLines $c -Ways) + @(New-TroubleLink)) 'Start sending' { Start-Sending } -NoOk:([bool]$bad); Show-TrialButton } else { Show-Ask 'Test' (@($sum) + @(New-CheckLines $c) + @(New-TroubleLink)) 'OK' $null } }
 }
 $ui.SrvTest.Add_Click({ $script:onlyFailed = $false; Start-Check $false }); $ui.SendGo.Add_Click({ $script:sendBytes = 0; $script:onlyFailed = [bool]$script:sendFiles; $script:sendOnly = $(if ($script:sendFiles -and $errClinic) { @{ name = $errClinic; clinic = $errClinic; names = $null; study = '' } }); Start-Check $true }); $onlyFailed = $false; $sendFiles = $false
 function Start-Sending {
     if ($send) { return }; $q = Test-SqlSend; if ($q) { return "!$q" }; if ($helper) { return "!This computer helps $($helper.MainName) now. Choose Leave under Several computers first." }; if (-not $state) { return '!Open the list of files first.' }; $t = Get-Target; $l = Get-SendList; if ($l.Images -le $l.Sent) { return '!There is nothing left to send.' }
-    $from = $cat.For($l.Names); if ($sendOnly -and $sendOnly.study) { $from = [Dm.Home]::Only($from, $sendOnly.study) }; if ($script:onlyFailed) { $from = [Dm.Many]::Failed($from) }; $n = if ($script:onlyFailed) { $board.Sum($cfg.one)[2] } else { $l.Images - $l.Sent }; $s = New-Sending $t $from $l; Write-AppLog 'info' "Sending started: $(N $n) images to $(($t.Nodes | ForEach-Object Address) -join ', ')"; $script:nodesAt = 0; $script:sendMeter = New-Object Dm.Meter; $script:keptAt = $state.KeptCount; [void]$state.Rep.Begin($s, '', (Get-PacsText)); $script:send = $s; Start-Follow $s; [void]$s.Start(); Update-Bar; Update-Page
+    $from = $cat.For($l.Names); if ($sendOnly -and $sendOnly.study) { $from = [Dm.Home]::Only($from, $sendOnly.study) }; if ($script:onlyFailed) { $from = [Dm.Many]::Failed($from) }; $n = if ($script:onlyFailed) { $board.Sum($cfg.one)[2] } else { $l.Images - $l.Sent }; $s = New-Sending $t $from $l; Write-AppLog 'info' "Sending started: $(N $n) images to $(($t.Nodes | ForEach-Object Address) -join ', ')"; $script:nodesAt = 0; $script:sendMeter = New-Object Dm.Meter; $script:keptAt = $state.KeptCount; [void]$state.Rep.Begin($s, '', (Get-PacsText)); $script:sendAim = Get-SendAim $l; $script:send = $s; Start-Follow $s; [void]$s.Start(); Update-Bar; Update-Page
 }
 function Update-Sending {
     $s = $script:send; $day = Get-Day; for ($i = 0; $i -lt $nodeRows.Count -and $i -lt $s.Target.Nodes.Count; $i++) { $n = $s.Target.Nodes[$i]; $r = $nodeRows[$i]; $r.DayBytes = $n.DayBytes; $r.DayOf = $day; $r.Status = if ($n.Down) { "Not answering: $($n.Message)" } else { "$(N $n.Sent) sent" }; $r.Now = if ($n.Down) { 'Tried again every 30 seconds' } else { '{0} images/s, {1} MB/s, {2}' -f (N $n.Rate), (N $n.MbRate), (Plural $n.Open 'connection') } }
@@ -14400,7 +16496,7 @@ function Complete-Sending($s) {
     else { $x = Get-LeftOut; if ($x -and -not $ui.Ask.IsVisible) { Show-Ask 'Sending is stopped' @("$(Plural $ok 'image') sent.", $x) 'OK' $null } }; Update-Page; Complete-Report $s
 }
 $ui.SendRetry.Add_Click({ $script:sendFiles = -not $script:sendFiles; $script:errClinic = ''; Update-Page })
-# ---------------------------------------------------------------- the list of images that failed, on the Send page. Problem files and Unpack archives are in 4-Files.ps1, Repair files in 4-Repair.ps1
+# ---------------------------------------------------------------- the list of images that failed, on the Send page. Problem files and Unpack zipped studies are in 4-Files.ps1, Repair files in 4-Repair.ps1
 $fileNone = @{ error = 'No images have failed.' }
 $fixFound = $null; $fixShown = ''; $fixKind = ''; $fixAt = [DateTime]::MinValue; $ui.FixGrid.Add_Sorting({ $_.Handled = $true; Start-Order $ui.FixGrid $_.Column })
 # From the cards on the Scan page and from the report
@@ -14518,6 +16614,177 @@ function Update-Settings {
 $sayAs = @{ ClinQ = 'Search or add a clinic'; ClinList = 'Clinics'; LooseGrid = 'Names that are not matched'; LooseQ = 'Search name'; SavedGrid = 'Saved names'; SavedQ = 'Search saved names'; SavedName = 'Name in the files'; SavedTo = 'Clinic'; OneName = 'Name of the group'; ClueGrid = 'Studies with this name'; ClinPopList = 'Clinics to choose from'; SrvAe = 'Your AE title'; SrvRae = 'AE title to send to'; SrvShare = 'Split the load'; VerShow = 'Studies to show'; RpHow = 'Where the result is saved'; TgHow = 'Where the result is saved'; ChHow = 'Where the result is saved'; TgQ = 'Search tag or value'; TgFiles = 'Files'; DelWhat = 'What is deleted'; ExFmt = 'File type'; ExPer = 'Rows'; LogQ = 'Search the log'; LogShow = 'Lines to show'; SetFiles = 'Files at the same time'; SetFilesN = 'Number of files at the same time'; SetConn = 'Connections to each PACS server'; SetConnN = 'Number of connections'; SetPsN = 'Max images per second to each server'; SetGbN = 'Max GB per day to each server'; GDir = 'Folder'; AskI = 'Answer'; ScanHow = 'Check of the files'
     ClinGrid = 'Names of this clinic'; ChGrid = 'Changes'; SrvGrid = 'PACS servers'; VerGrid = 'Studies'; FixGrid = 'Files'; TgGrid = 'Tags'; LogGrid = 'Log'; ExPick = 'Tags in the list'; JobP = 'Progress'; SndP = 'Progress of the sending'; ModeGo = 'Change access'; SndPause = 'Pause the sending'; SndStop = 'Stop the sending' }
 foreach ($k in $sayAs.Keys) { [Windows.Automation.AutomationProperties]::SetName($ui[$k], $sayAs[$k]) }
+# ---------------------------------------------------------------- auto send: a folder in, a PACS out. Every folder has its own lane in the engine (9-Auto.cs). $cfg.auto has the choices
+$lanes = @{}; $laneKey = @{}; $laneEnd = @(); $autoNow = ''; $autoEdit = $null; $autoRead = $false; $autoShut = $false; $autoSeen = ''; $autoDrops = @(); $autoLook = ''; $autoNum = @{}; $autoBusy = ''; $autoRows = $null; $autoNews = ''
+foreach ($t in @('wait', 'Waiting'), @('send', 'Sending now'), @('done', 'Handled today'), @('bad', 'Problems')) { $s = New-Object Windows.Controls.StackPanel; $s.Margin = '0,0,12,0'; foreach ($i in 0..2) { $x = New-Object Windows.Controls.TextBlock; [void]$s.Children.Add($x) }; $s.Children[0].Text = $t[1]; $s.Children[0].Style = $win.Resources['D']; $s.Children[1].FontSize = 20; $s.Children[1].FontWeight = 'SemiBold'; $s.Children[2].Style = $win.Resources['D']; [void]$ui.AuNums.Children.Add($s); $autoNum[$t[0]] = $s }
+# Whatever is in the settings file becomes whole choices
+function Read-Auto {
+    $script:autoRead = $true; $seen = @{}; $cfg.auto = @(foreach ($o in $cfg.auto) {
+            if (-not $o) { continue }; $a = @{}; foreach ($k in 'id', 'dir', 'handled', 'problems', 'pacs', 'ae', 'rae', 'at', 'key') { $a[$k] = "$(Get-Field $o $k)" }; foreach ($k in 'on', 'pause', 'fix') { $a[$k] = (Get-Field $o $k) -eq $true }; $n = 0; [void][int]::TryParse("$(Get-Field $o 'keep')", [ref]$n); $a.keep = [Math]::Max(0, [Math]::Min(9999, $n))
+            if ($a.id -cnotmatch '^[0-9a-f]{8}$' -or $seen[$a.id]) { $a.id = New-AutoId }; $seen[$a.id] = $true; if (-not $a.at) { $a.at = Get-AutoAt $a }; if (-not $a.key) { $a.key = $a.at }; if ($a.dir -and $a.handled -and $a.problems) { $a } })
+}
+function New-AutoId { [Guid]::NewGuid().ToString('N').Substring(0, 8) }
+function Get-Auto([string]$Id = $autoNow) { foreach ($a in $cfg.auto) { if ($a.id -ceq $Id) { return $a } }; if (@($cfg.auto).Count) { $cfg.auto[0] } }
+function Get-AutoHome([string]$Id) { [IO.Path]::Combine($DataDir, 'auto', $Id) }
+function Get-AutoName($a) { [IO.Path]::GetFileName($a.dir.TrimEnd('\')) }
+# Where the PACS was when the user chose it. Another address is asked about, like under Send
+function Get-AutoAt($a) { $p = Get-Pacs $a.pacs; if ($p) { @($p.nodes | Where-Object { $_.host } | ForEach-Object { "$($_.host):$($_.port)".Trim().ToLowerInvariant() }) -join ', ' } else { '' } }
+# Why Send would not start now either, @(text, goes away by itself). Nothing when it may
+function Get-AutoHold {
+    if ($helper) { return @("This computer helps $($helper.MainName) now, so the files wait.", $true) }; if (-not $cfg.dicom) { return }
+    if (-not $state) { return $(if ($job -is [Dm.LoadJob] -or $job -is [Dm.NameJob]) { @('The list of files is being opened. The files wait.', $true) } else { @('The list of files is not open, so nobody knows what is held. The files wait. See the page Scan.', $false) }) }
+    if ($state.Hiding -or ($fixes -and $fixes.Kinds.Count)) { return @('Anonymise is on under Change tags. Images in this folder are not anonymised, so they wait.', $false) }
+    $n = $sqlStops; $q = Test-SqlSend; $script:sqlStops = $n; if ($q) { return @("$($q.TrimEnd('.')). The files wait.", ($q -match 'in a moment')) }
+}
+# Everything the lane needs. Block says why nothing may be sent now
+function Get-AutoSet($a) {
+    $s = New-Object Dm.AutoSet; $s.Id = $a.id; $s.Folder = $a.dir; $s.Handled = $a.handled; $s.Problems = $a.problems; $s.Work = $(if ($cfg.work) { $cfg.work } else { $DataDir }); $s.Home = Get-AutoHome $a.id; $s.PacsId = "$($a.pacs)|$($a.key)"; $s.Homes = [IO.Path]::Combine($DataDir, 'data'); if ($cfg.dicom) { $s.Open = Get-Home }; $s.Called = $a.rae; $s.KeepDays = $a.keep; $s.Hours = Get-Hours
+    $t = New-Object Dm.Target; $t.Calling = $a.ae; $t.Timeout = [Math]::Max(5, $cfg.timeout); $t.Retries = $cfg.retries; $t.Connections = $cfg.conn; $s.Target = $t; $p = Get-Pacs $a.pacs
+    if (-not $p) { $s.Block = 'The PACS is not in the list any more. Choose another one under Settings.' }
+    else {
+        $t.Tls = $p.tls; $t.Thumb = $p.thumb; $t.Share = @('auto', 'even', 'weight', 'reserve')[$p.share]
+        foreach ($n in $p.nodes) { $port = 0; if (-not $n.host -or -not [int]::TryParse($n.port, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { continue }; $used = [long]0; if ($n.day -eq (Get-Day)) { [void][long]::TryParse("$($n.used)", [ref]$used) }; $t.Nodes.Add([Dm.Node]::Make($n.host, $port, [Dm.NodeRow]::Num($n.share), [Dm.NodeRow]::Num($n.ps), [Dm.NodeRow]::Num($n.gb), $used)) }
+        if (-not $t.Nodes.Count) { $s.Block = "$($p.name) has no address. Fill it in under Settings, PACS." }
+    }
+    if ($s.Block -eq '' -and (Get-AutoAt $a) -cne $a.at) { $s.Block = "The address of $($p.name) is now $(Get-AutoAt $a). Is it the same PACS? Choose Settings and Save to answer." }
+    $h = Get-AutoHold; if ($h) { $s.Block = $h[0]; $s.Soon = $h[1] }
+    if ($state) {
+        $s.Main = $state; $s.List = $cat; if (-not $a.fix) { $s.Saved = $fixes }; if ($splits) { $s.Split = New-Object 'Collections.Generic.HashSet[string]' (, [string[]]@($splits.By.Keys)) }
+        if (-not $cfg.one -and $board.Off.Count) { $o = New-Object 'Collections.Generic.HashSet[string]' (, [string[]]@($board.Off)); foreach ($k in $board.Links.Keys) { if ($board.Off.Contains($board.Links[$k])) { [void]$o.Add($k) } else { [void]$o.Remove($k) } }; $s.Off = $o }
+    }
+    if ($a.fix) { $s.Fix = $true; if ($state) { $f = [Dm.AutoSet]::Mix($fixes, $board.Links); $s.Fixes = $f } else { $s.Block = 'The corrections are not open yet. The files wait.'; $s.Soon = $true } }
+    if (-not $t.Calling -or -not $s.Called) { $s.Block = 'An AE title is missing. Fill it in under Settings.' }; $s
+}
+# When this text is the same nothing has changed that the lane must know. The amount sent today is not a change
+function Get-AutoKey($s) { $t = $s.Target; "$($s.Folder)|$($s.Handled)|$($s.Problems)|$($s.Work)|$($s.PacsId)|$($s.Open)|$($s.Called)|$($s.KeepDays)|$($s.Block)|$($s.Fix)|$([Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($s.Main))|$([Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($s.List))|$(if ($s.Main) { "$($s.Main.NeedCount) $($s.Main.EditedCount)" })|$(if ($s.List) { "$($s.List.Undecided) $($s.List.Held)" })|$(if ($s.Saved) { [Dm.AutoSet]::Print($s.Saved) })|$(if ($s.Split) { @($s.Split | Sort-Object) -join ',' })|$(if ($s.Off) { @($s.Off | Sort-Object) -join ',' })|$(if ($s.Fixes) { [Dm.AutoSet]::Print($s.Fixes) })|$(if ($s.Hours) { "$($s.Hours.From) $($s.Hours.To) $($s.Hours.Weekend)" })|$($t.Calling)|$($t.Tls)|$($t.Thumb)|$($t.Timeout)|$($t.Retries)|$($t.Connections)|$($t.Share)|" + (@($t.Nodes | ForEach-Object { "$($_.Host):$($_.Port):$($_.Weight):$($_.MaxPerSecond):$($_.MaxGbDay)" }) -join ',') }
+# What auto send has sent counts in the limit per day of the PACS
+function Save-AutoUsed($a, $l) {
+    $u = $l.TakeUsed(); if (-not @($u | Where-Object { $_ }).Count) { return }; Add-PacsUsed $a.pacs $u; foreach ($b in $cfg.auto) { if ($b.id -cne $a.id -and $b.pacs -ceq $a.pacs -and $lanes[$b.id]) { $lanes[$b.id].Others($u) } }
+    if ($rlPacs -ceq $a.pacs -and $job -is [Dm.RelayJob]) { $n = [long]0; foreach ($x in $u) { $n += $x }; $job.Pace.Add($n); $script:rlDayAt += $n }
+}
+# Bytes that were sent to each server of a PACS now
+function Add-PacsUsed([string]$Id, [long[]]$u) {
+    $p = Get-Pacs $Id; if (-not $p) { return }; $d = Get-Day
+    for ($i = 0; $i -lt $u.Count -and $i -lt @($p.nodes).Count; $i++) { if (-not $u[$i]) { continue }; if ($Id -ceq $cfg.target -and $i -lt $nodeRows.Count) { $r = $nodeRows[$i]; $r.DayBytes = $(if ($r.DayOf -eq $d) { $r.DayBytes } else { 0 }) + $u[$i]; $r.DayOf = $d; if ($send -and $i -lt $send.Target.Nodes.Count) { $send.Target.Nodes[$i].DayBytes += $u[$i] } } else { $n = $p.nodes[$i]; $h = [long]0; if ($n.day -eq $d) { [void][long]::TryParse("$($n.used)", [ref]$h) }; $n.used = "$($h + $u[$i])"; $n.day = $d } }
+    if ($Id -ceq $cfg.target) { Save-Nodes } else { Save-Config }
+}
+# How many connections each server may get. The engine counts the places and shares them between PACS to PACS and Auto send. Called every second, so a change is used at once
+function Update-Share { [Dm.Seats]::Most = [Math]::Max(0, [int]$cfg.conn) }
+# Called every second. Starts and stops the lanes so that they are as the choices say
+function Sync-Auto([switch]$Now) {
+    if ($script:gone -or $script:autoShut) { return }; if (-not $autoRead) { Read-Auto }
+    if ($script:autoDrops.Count) { Update-AutoDrops }; $script:laneEnd = @($laneEnd | Where-Object { [void]$book.Drain($_.Log, 500); $_.Alive })
+    if (-not @($cfg.auto).Count -and -not $lanes.Count) { return }; if (-not $busyUi) { Save-Pacs }; $news = "$(if ($sql) { $sql.Stops }) $($cfg.one) $(@($board.Off) -join "`t") $(Get-AutoHold) $(foreach ($a in $cfg.auto) { Get-AutoAt $a })"; $check = $Now -or $script:tickN % 25 -eq 0 -or $news -cne $script:autoNews; $script:autoNews = $news; $bad = 0
+    foreach ($id in @($lanes.Keys)) { $a = @($cfg.auto | Where-Object { $_.id -ceq $id })[0]; if (-not $a -or -not $a.on -or $cfg.mode -eq 'read' -or -not $cfg.mode) { $l = $lanes[$id]; $l.Stop(); $lanes.Remove($id); $laneKey.Remove($id); $script:laneEnd += $l } }
+    foreach ($a in $cfg.auto) {
+        $l = $lanes[$a.id]
+        if (-not $l) { if (-not $a.on -or $cfg.mode -eq 'read' -or -not $cfg.mode -or @($laneEnd | Where-Object { $_.Set.Id -ceq $a.id }).Count) { continue }; $s = Get-AutoSet $a; $l = New-Object Dm.AutoLane $s; $l.Paused = $a.pause; $lanes[$a.id] = $l; $laneKey[$a.id] = Get-AutoKey $s; [void]$l.Start(); Write-AppLog 'info' "Auto send: started. $($a.dir) to $((Get-Pacs $a.pacs).name)" }
+        [void]$book.Drain($l.Log, 500); $bad += $l.Problems; if ($check) { Save-AutoUsed $a $l; $s = Get-AutoSet $a; $k = Get-AutoKey $s; if ($k -cne $laneKey[$a.id]) { $laneKey[$a.id] = $k; $l.Change($s) } }
+    }
+    $t = if ($bad) { "Auto send ($(N $bad))" } else { 'Auto send' }; if ("$($ui.NavAuto.Content)" -cne $t) { $ui.NavAuto.Content = $t }; if ($page -eq 'Auto') { Update-Page }
+}
+# Stops everything and waits until it has ended. The window answers meanwhile
+function Close-Auto([int]$Seconds = 60) {
+    $script:autoShut = $true; foreach ($j in $script:autoDrops) { $j.Stop = $true }; foreach ($l in @($lanes.Values)) { $l.Stop() }; $all = @($lanes.Values) + @($laneEnd); $w = [Diagnostics.Stopwatch]::StartNew()
+    while (@($all | Where-Object { $_.Alive }).Count + @($script:autoDrops | Where-Object { $_.Running }).Count -and $w.Elapsed.TotalSeconds -lt $Seconds) { $f = New-Object Windows.Threading.DispatcherFrame; [void]$win.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [Action] { $f.Continue = $false }.GetNewClosure()); [Windows.Threading.Dispatcher]::PushFrame($f); Start-Sleep -Milliseconds 20 }
+    foreach ($id in @($lanes.Keys)) { $a = @($cfg.auto | Where-Object { $_.id -ceq $id })[0]; if ($a) { Save-AutoUsed $a $lanes[$id] } }; foreach ($l in $all) { while ($book.Drain($l.Log, 500) -ge 500) { } }; $lanes.Clear(); $laneKey.Clear(); $script:laneEnd = @(); $script:autoDrops = @()
+}
+function Open-Auto { $script:autoShut = $false }   # they start again by themselves
+function Test-AutoOn { @($lanes.Values | Where-Object { -not $_.Paused }).Count + $script:autoDrops.Count -gt 0 }
+
+# ---- the choices
+function Edit-Auto($a) {
+    if ($a) { $script:autoEdit = $a.Clone() } else { $p = Get-Pacs; $script:autoEdit = @{ id = ''; dir = ''; handled = ''; problems = ''; pacs = $cfg.target; ae = $p.ae; rae = $p.rae; on = $true; pause = $false; fix = $false; keep = 0 } }
+    $e = $autoEdit; $had = $script:busyUi; $script:busyUi = $true; try { $ui.AuPacs.ItemsSource = @($cfg.servers | ForEach-Object { $_.name }); $ui.AuPacs.SelectedIndex = [Array]::IndexOf(@($cfg.servers | ForEach-Object { $_.id }), $e.pacs); $ui.AuAe.Text = $e.ae; $ui.AuRae.Text = $e.rae; $ui.AuFix.IsChecked = $e.fix; $ui.AuKeep.IsChecked = $e.keep -gt 0; $ui.AuKeepN.Text = $(if ($e.keep) { "$($e.keep)" } else { '30' }); $ui.AuMore.IsExpanded = $e.fix -or $e.keep -gt 0 } finally { $script:busyUi = $had }; $script:autoBusy = ''; Update-Page
+}
+function Get-AutoLack {
+    $e = $autoEdit; if ($cfg.mode -eq 'read') { return 'Auto send moves files. Choose Edit copies only or Full access at the bottom left first.' }; if (-not $e.dir) { return 'Choose the folder.' }; $p = Get-Pacs $e.pacs; if (-not $p) { return 'Choose the PACS.' }; if (-not @($p.nodes | Where-Object { $_.host -and $_.port }).Count) { return "Fill in the address of $($p.name) under PACS settings." }
+    foreach ($x in @($e.ae, 'Send as'), @($e.rae, 'AE title of the PACS')) { if (-not $x[0]) { return "Fill in: $($x[1])." }; $w = [Dm.TitleRow]::Wrong($x[0]); if ($w) { return "$($x[1]): $w" } }; if ($ui.AuKeep.IsChecked -and $e.keep -lt 1) { return 'Write how many days, 1 or more.' }; ''
+}
+function Update-AutoSetup {
+    $e = $autoEdit; $p = Get-Pacs $e.pacs; Set-Path $ui.AuDirP $(if ($e.dir) { $e.dir } else { '(not chosen)' }); $ui.AuDirD.Text = if ($e.dir) { "$([IO.Path]::GetFileName($e.handled)) and $([IO.Path]::GetFileName($e.problems)) are made beside it, in the same place." } else { 'A folder that is only for this, on this computer or on a share. Sub-folders are included.' }
+    $ui.AuPacsD.Text = if ($p) { (@($p.nodes | Where-Object { $_.host } | ForEach-Object { "$($_.host):$($_.port)" }) -join ', ') } else { '' }; if (-not $ui.AuPacsD.Text) { $ui.AuPacsD.Text = 'No address yet' }; Set-Vis $ui.AuBack ([bool]@($cfg.auto).Count)
+    if ($ui.AuMore.IsExpanded) { $f = [Dm.AutoSet]::Mix($fixes, $board.Links); $n = @($(if ($f.Rules.Count) { Plural $f.Rules.Count 'tag correction' }), $(if ($f.Clinic.Count) { Plural $f.Clinic.Count 'clinic name' }) | Where-Object { $_ }) -join ' and '; $ui.AuFixD.Text = "$(if ($n) { "Uses what you have saved under Change tags and Clinics, now $n." } else { 'Nothing is saved yet under Change tags or Clinics.' }) The files that are moved to Handled are the originals."; $ui.AuWinT.Text = "Start with Windows: $(if ((Get-Command Test-StartWin -ErrorAction SilentlyContinue) -and (Test-StartWin)) { 'on' } else { 'off' })" }
+    $lack = Get-AutoLack; $ui.AuGo.Content = if ($e.id) { 'Save' } else { 'Start' }; $ui.AuGo.IsEnabled = -not $lack -and -not $autoBusy; $ui.AuSetMsg.Text = if ($autoBusy) { $autoBusy } else { $lack }; Set-Ink $ui.AuSetMsg 'Ink'
+}
+$ui.AuDirGo.Add_Click({ $p = Select-Folder 'Which folder should be sent from?' $autoEdit.dir; if ($p) { Set-AutoFolder $p } })
+function Set-AutoFolder([string]$p) {
+    $p = $p.TrimEnd('\'); $a = Get-Auto $autoEdit.id; if ($a -and $autoEdit.id -and $a.dir -eq $p) { $autoEdit.dir = $a.dir; $autoEdit.handled = $a.handled; $autoEdit.problems = $a.problems; Update-Page; return }
+    $script:autoBusy = 'Looking at the folder...'; $keep = @($cfg.dicom, $cfg.work, $cfg.copies, $cfg.sorted, $cfg.unpacked, $cfg.moved, $cfg.repaired, $cfg.pictures, $cfg.originals, $(if ($cfg.sqlfile) { [IO.Path]::GetDirectoryName($cfg.sqlfile) }), $DataDir, [IO.Path]::GetDirectoryName((Get-ProgramFile)), $clPlan.Folder, $clPlan.ToFolder, $clPlan.Space | Where-Object { $_ }); $others = @(foreach ($x in $cfg.auto) { if ($x.id -cne $autoEdit.id) { $x.dir; $x.handled; $x.problems } })
+    $j = New-Object Dm.AutoCheck($p, [string[]]$keep, [string[]]$others); Start-Look 'autodir' $j { param($j) $script:autoBusy = ''; if (-not $autoEdit) { return }; if ($j.Problem) { Show-Ask 'Choose another folder' @("$($j.Problem.TrimEnd('.')).") 'OK' $null; Update-Page; return }; $script:autoFound = $j; if ($j.Many) { Show-Ask "The folder has $(if ($j.Files -ge 100000) { 'more than ' })$(N $j.Files) files" @($j.Folder, 'When you start, all of them are sent and moved out of the folder.') 'Use this folder' { Use-AutoFolder $script:autoFound.Folder } } else { Use-AutoFolder $j.Folder } }; Update-Page
+}
+function Use-AutoFolder([string]$p) { if (-not $autoEdit) { return }; $b = [Dm.AutoSet]::Beside($p, [string[]]@(foreach ($x in $cfg.auto) { if ($x.id -cne $autoEdit.id) { $x.handled; $x.problems } })); $autoEdit.dir = $p; $autoEdit.handled = $b[0]; $autoEdit.problems = $b[1]; Update-Page }
+$ui.AuPacs.Add_SelectionChanged({ if ($busyUi -or -not $autoEdit -or $this.SelectedIndex -lt 0) { return }; $o = Get-Pacs $autoEdit.pacs; $p = $cfg.servers[$this.SelectedIndex]; if (-not $o -or $autoEdit.ae -ceq $o.ae) { $ui.AuAe.Text = $p.ae }; if (-not $o -or $autoEdit.rae -ceq $o.rae) { $ui.AuRae.Text = $p.rae }; $autoEdit.pacs = $p.id; Update-Page })
+foreach ($k in 'AuAe', 'AuRae') { $ui[$k].Add_TextChanged({ if ($busyUi -or -not $autoEdit) { return }; $autoEdit[$(if ($this.Name -eq 'AuAe') { 'ae' } else { 'rae' })] = $this.Text.Trim(); Update-Page }) }; $ui.AuAeGo.Add_Click({ Show-Pick $ui.AuAeGo $ui.AuAe }); $ui.AuRaeGo.Add_Click({ Show-Pick $ui.AuRaeGo $ui.AuRae })
+function Read-AutoMore { if ($busyUi -or -not $autoEdit) { return }; $autoEdit.fix = [bool]$ui.AuFix.IsChecked; $n = 0; [void][int]::TryParse($ui.AuKeepN.Text.Trim(), [ref]$n); $autoEdit.keep = $(if ($ui.AuKeep.IsChecked) { [Math]::Max(0, $n) } else { 0 }); Update-Page }
+$ui.AuFix.Add_Click({ Read-AutoMore }); $ui.AuKeep.Add_Click({ Read-AutoMore }); $ui.AuKeepN.Add_TextChanged({ Read-AutoMore }); $ui.AuMore.Add_Expanded({ if ($autoEdit) { Update-Page } }); $ui.AuPacsGo.Add_Click({ Show-Settings 'Pacs' 'Auto' }); $ui.AuWinGo.Add_Click({ Show-Settings 'Program' 'Auto' })
+$ui.AuBack.Add_Click({ $script:autoEdit = $null; Update-Page })
+$ui.AuGo.Add_Click({
+        $e = $autoEdit; $old = if ($e.id) { Get-Auto $e.id }
+        if ($e.keep -and (-not $old -or -not $old.keep -or $old.keep -gt $e.keep)) { Show-Ask "Delete files in Handled after $(Plural $e.keep 'day')?" @("Files in $($e.handled) that are older are deleted for good, today and every day. They are not in the recycle bin.", 'The PACS has confirmed each image in them, or it had the same image already. The files as they came are gone.') 'Delete old files' { Confirm-Auto } } else { $r = Confirm-Auto | Select-Object -Last 1; if ($r -is [string] -and $r.StartsWith('!')) { Show-Error $r.Substring(1) } }
+    })
+# What has been sent belongs to one PACS. A new address is asked about, like under Send
+function Confirm-Auto {
+    $e = $autoEdit; $old = if ($e.id) { Get-Auto $e.id }; $a = Get-AutoAt $e; if (-not $old -or $old.pacs -cne $e.pacs) { $e.key = $a; return Save-Auto }; if ($a -ceq $old.at) { return Save-Auto }
+    Show-Ask 'Is this the same PACS?' @("Before: $($old.at)", "Now: $a", 'Same PACS: what has been sent is remembered.', 'Another PACS: a new list is started, so nothing counts as sent there.') 'Same PACS' { Save-Auto } -Other 'Another PACS' -OtherAct { $script:autoEdit.key = Get-AutoAt $autoEdit; $r = Save-Auto; if ($r -is [string] -and $r) { Show-Error $r.TrimStart('!') } }
+}
+function Save-Auto {
+    $e = $autoEdit; foreach ($d in $e.handled, $e.problems) { $w = Wait-For ([Dm.Away]::Target($d)); if ($w) { return "!$($w.TrimEnd('.')): $d" } }; if (-not $e.id) { $e.id = New-AutoId; $cfg.auto = @($cfg.auto | Where-Object { $_ }) + $e } else { $old = Get-Auto $e.id; foreach ($k in 'on', 'pause') { $e[$k] = $old[$k] }; $cfg.auto = @($cfg.auto | ForEach-Object { if ($_.id -ceq $e.id) { $e } else { $_ } }) }
+    $e.at = Get-AutoAt $e; $script:autoNow = $e.id; $script:autoEdit = $null; $script:autoSeen = ''; $ui.AuMsg.Text = ''; Save-Config; [void](Sync-Titles); Sync-Auto -Now; Update-Page
+}
+
+# ---- the page
+function Update-Auto {
+    if (-not $autoRead) { Read-Auto }; if (-not $autoEdit -and -not @($cfg.auto).Count) { $script:busyUi = $false; Edit-Auto $null; return }
+    $set = [bool]$autoEdit; Set-Vis $ui.AuSet $set; Set-Vis $ui.AuRun (-not $set); if ($set) { Update-AutoSetup; return }
+    $a = Get-Auto; $script:autoNow = $a.id; $l = $lanes[$a.id]; $many = @($cfg.auto).Count -gt 1; Set-Vis $ui.AuWhich $many; if ($many) { $names = @($cfg.auto | ForEach-Object { "$(Get-AutoName $_), $((Get-Pacs $_.pacs).name)" }); if ((@($ui.AuWhich.ItemsSource) -join '|') -cne ($names -join '|')) { $ui.AuWhich.ItemsSource = $names }; $ui.AuWhich.SelectedIndex = [Array]::IndexOf(@($cfg.auto | ForEach-Object { $_.id }), $a.id) }
+    $read = $cfg.mode -eq 'read'; $mood = if ($read -or -not $l) { 'pause' } else { $l.Mood }; $ui.AuT.Text = if ($read) { 'Off in Read-only. Auto send moves files. Choose Edit copies only or Full access at the bottom left.' } elseif (-not $l) { 'Stopped' } else { $l.Status }; $ink = @{ run = 'Good'; wait = 'Warn'; bad = 'Err'; pause = 'Mut' }[$mood]; if ($ui.AuDot.Tag -ne $ink) { $ui.AuDot.Tag = $ink; Set-Ink $ui.AuDot $ink }
+    Set-Path $ui.AuFrom $a.dir; $p = Get-Pacs $a.pacs; $ui.AuTo.Text = "To $($p.name) ($($a.rae)). Sent as $($a.ae)$(if ($a.fix) { ', corrected on the way' })."; $ui.AuPause.Content = if ($a.pause) { 'Continue' } else { 'Pause' }; $ui.AuPause.IsEnabled = [bool]$l
+    $w = if ($l) { [Math]::Max(0, $l.Waiting - $(if ($l.Doing) { 0 } else { $l.Sending })) } else { 0 }; $x = if ($l) { @(@('wait', (N $w), $(if ($w) { "$(if ($w -eq 1) { 'file' } else { 'files' }), $(Size $l.WaitingBytes)" } else { 'nothing' })), @('send', $(if ($l.Doing) { N $l.Sending } else { '0' }), $(if ($l.Doing) { $(if ($l.Doing -eq 'Sending' -and $l.Rate -gt 0) { "$(N $l.SentNow) sent, $(N $l.Rate) images/s" } else { $l.Doing }) } else { 'nothing' })), @('done', (N $l.HandledImages), "$(if ($l.HandledImages -eq 1) { 'image' } else { 'images' }), $(Plural $l.HandledFiles 'file')"), @('bad', (N $l.Problems), $(if ($l.Problems) { 'files need you' } else { 'none' }))) } else { @(@('wait', '-', ''), @('send', '-', ''), @('done', '-', ''), @('bad', '-', '')) }
+    foreach ($r in $x) { $s = $autoNum[$r[0]]; foreach ($i in 1, 2) { if ($s.Children[$i].Text -cne $r[$i]) { $s.Children[$i].Text = $r[$i] } } }; $ink = if ($l -and $l.Problems) { 'Err' } else { 'Ink' }; if ($ui.AuNums.Tag -ne $ink) { $ui.AuNums.Tag = $ink; Set-Ink $autoNum.bad.Children[1] $ink }
+    $copy = @($script:autoDrops)[0]; $ui.AuDropT.Text = if ($copy) { "Copying $(N $copy.Done) of $(N $copy.Total) to the folder" } else { 'Drop files, folders or zip here' }; $ui.AuDropD.Text = if ($IsAdmin) { 'The program runs as administrator, and then Windows does not let files be dropped here. Copy them to the folder instead.' } else { 'They are copied to the folder. The originals stay where they are.' }
+    $n = if ($l) { $l.Problems + $l.Standing } else { 0 }; $ui.AuTabP.Content = if ($n) { "Problems ($(N $n))" } else { 'Problems' }; $tab = [bool]$ui.AuTabP.IsChecked; $ui.AuAgain.Content = if ($l -and $l.Problems) { "Try $(Plural $l.Problems 'problem') again" } else { 'Try problems again' }; $ui.AuAgain.IsEnabled = $l -and $l.Problems -gt 0 -and -not $read -and -not $looks.autoagain
+    $key = "$($a.id) $tab $(if ($l) { $l.Version })"; if ($key -cne $script:autoSeen -and -not ($tab -and $looks.autorows)) { $script:autoSeen = $key; if (-not $l) { Set-AutoRows @() $tab } elseif (-not $tab) { Set-AutoRows $l.Latest(200) $false } else { Start-Look 'autorows' (New-Object Dm.AutoWork $l) { param($j) if ($page -eq 'Auto' -and $ui.AuTabP.IsChecked) { Set-AutoRows $j.Rows $true } } } }
+    Set-Vis $ui.AuMsg ([bool]$ui.AuMsg.Text)
+}
+# What is chosen and the place in the list stay
+function Set-AutoRows($Rows, [bool]$Bad) {
+    $old = $ui.AuGrid.SelectedItem; $sv = Get-Scroll $ui.AuGrid; $y = if ($sv) { $sv.VerticalOffset } else { 0 }; $ui.AuGrid.ItemsSource = [Dm.AutoRow[]]@($Rows); if ($old) { foreach ($r in $Rows) { if ($r.Name -ceq $old.Name -and $r.What -ceq $old.What) { $ui.AuGrid.SelectedItem = $r; break } } }; if ($sv -and $y) { $sv.ScrollToVerticalOffset($y) }
+    Set-Vis $ui.AuNone (-not @($Rows).Count); $ui.AuNone.Text = if ($Bad) { 'No problems. A file that is broken, that the PACS refuses or that is not DICOM is shown here with the reason.' } else { 'Nothing has been sent yet. Put files in the folder, or drop them above.' }
+}
+foreach ($k in 'AuTabL', 'AuTabP') { $ui[$k].Add_Checked({ $script:autoSeen = ''; if ($page -eq 'Auto') { Update-Page } }) }
+$ui.AuWhich.Add_SelectionChanged({ if ($busyUi -or $this.SelectedIndex -lt 0) { return }; $script:autoNow = $cfg.auto[$this.SelectedIndex].id; $script:autoSeen = ''; $ui.AuMsg.Text = ''; Update-Page })
+$ui.AuPause.Add_Click({ $a = Get-Auto; $a.pause = -not $a.pause; $l = $lanes[$a.id]; if ($l) { $l.Paused = $a.pause }; Save-Config; Write-AppLog 'info' "Auto send: $(if ($a.pause) { 'paused' } else { 'continues' }). $($a.dir)"; Update-Page })
+$ui.AuEdit.Add_Click({ Edit-Auto (Get-Auto) })
+function Open-Place([string]$Path, [switch]$Select) { $i = New-Object Diagnostics.ProcessStartInfo('explorer.exe', $(if ($Select) { "/select,`"$Path`"" } else { "`"$Path`"" })); [void][Dm.Away]::Start($i) }
+$ui.AuOpen.Add_Click({ Open-Place (Get-Auto).dir })
+function New-AutoMenu($Items) { $m = New-Object Windows.Controls.ContextMenu; foreach ($i in $Items) { if (-not $i) { continue }; if ($i -eq '-') { [void]$m.Items.Add((New-Object Windows.Controls.Separator)); continue }; $x = New-Object Windows.Controls.MenuItem; $x.Header = $i[0]; $x.Tag = $i[2]; $x.Add_Click($i[1]); [void]$m.Items.Add($x) }; foreach ($k in 'Card', 'Line', 'Ink', 'Hov') { $m.Resources[$k] = $win.Resources[$k] }; $m.FontFamily = $win.FontFamily; , $m }
+$ui.AuMenu.Add_Click({ $m = New-AutoMenu @(@('Open Handled', { Open-Place (Get-Auto).handled }), @('Open Problems', { Open-Place (Get-Auto).problems }), '-', @('Another folder...', { $script:autoEdit = $null; Edit-Auto $null }), @('Stop using this folder...', { Request-AutoRemove })); $m.PlacementTarget = $ui.AuMenu; $m.Placement = 'Bottom'; $m.IsOpen = $true; $script:autoMenu = $m })
+function Request-AutoRemove { $a = Get-Auto; Show-Ask "Stop using $(Get-AutoName $a)?" @($a.dir, 'Nothing more is sent from it. All files stay where they are, also in Handled and Problems.') 'Stop using it' { $a = Get-Auto; $cfg.auto = @($cfg.auto | Where-Object { $_.id -cne $a.id }); Save-Config; $script:autoNow = ''; $script:autoSeen = ''; Write-AppLog 'info' "Auto send: the folder is not used any more. $($a.dir)"; Sync-Auto -Now; Update-Page } }
+function Start-AutoAgain($Row, [bool]$Anyway) { $l = $lanes[(Get-Auto).id]; if (-not $l) { return }; $ui.AuMsg.Text = 'Moving the files back...'; Start-Look 'autoagain' (New-Object Dm.AutoWork($l, $Row, $Anyway)) { param($j) $ui.AuMsg.Text = "$(Plural $j.Count 'file') moved back to the folder and $(if ($j.Count -eq 1) { 'is' } else { 'are' }) tried again."; $script:autoSeen = ''; Update-Page }; Update-Page }
+$ui.AuAgain.Add_Click({ Start-AutoAgain $null $false })
+$ui.AuGrid.Add_ContextMenuOpening({
+        $r = $_.OriginalSource; while ($r -and $r -isnot [Windows.Controls.DataGridRow]) { $r = if ($r -is [Windows.Media.Visual]) { [Windows.Media.VisualTreeHelper]::GetParent($r) } else { [Windows.LogicalTreeHelper]::GetParent($r) } }; $r = if ($r) { $r.Item } else { $ui.AuGrid.SelectedItem }; $_.Handled = $true; if ($r -isnot [Dm.AutoRow]) { return }; $ui.AuGrid.SelectedItem = $r; $bad = $r.Path -and $r.Kind -eq 'bad'; $same = $bad -and $r.What -like '*same ID*'
+        $m = New-AutoMenu @($(if ($bad) { , @('Try again', { Start-AutoAgain $this.Tag $false }, $r) }), $(if ($same) { , @('Send anyway...', { $script:autoRow = $this.Tag; Show-Ask "Send $(if ($autoRow.Alone) { 'this image' } else { "$(Plural $autoRow.Files 'file')" }) anyway?" @($autoRow.Name, 'The PACS has another image with the same ID. It depends on the PACS whether the new one takes its place or is refused. If the PACS keeps the old one, the file comes back here.') 'Send anyway' { Start-AutoAgain $script:autoRow $true } }, $r) }), $(if ($r.Path) { , @('Show in the folder', { Open-Place $this.Tag.Path -Select }, $r) } else { , @('Open Handled', { Open-Place (Get-Auto).handled }) }), @('Copy the text', { try { [Windows.Clipboard]::SetText("$($this.Tag.Name)`t$($this.Tag.What)") } catch { } }, $r))
+        $m.PlacementTarget = $ui.AuGrid; $m.Placement = 'MousePoint'; $m.IsOpen = $true; $script:autoMenu = $m
+    })
+$ui.AuGrid.ContextMenu = New-Object Windows.Controls.ContextMenu
+
+# ---- files that are dropped are copied into the folder
+function Test-AutoDrop { $page -eq 'Auto' -and -not $autoEdit -and $cfg.mode -ne 'read' -and [bool](Get-Auto) }
+$ui.AuDrop.Add_DragEnter({ if (Test-AutoDrop) { $ui.AuDropB.SetResourceReference([Windows.Shapes.Shape]::StrokeProperty, 'Acc'); $ui.AuDropB.StrokeThickness = 2 } }); $dropOff = { $ui.AuDropB.SetResourceReference([Windows.Shapes.Shape]::StrokeProperty, 'Edge'); $ui.AuDropB.StrokeThickness = 1 }; $ui.AuDrop.Add_DragLeave($dropOff)
+$ui.AuDrop.Add_DragOver({ $_.Effects = if ((Test-AutoDrop) -and $_.Data.GetDataPresent('FileDrop')) { 'Copy' } else { 'None' }; $_.Handled = $true })
+$ui.AuDrop.Add_Drop({ & $dropOff; $_.Handled = $true; $_.Effects = 'Copy'; if (Test-AutoDrop) { $f = [string[]]$_.Data.GetData('FileDrop'); if ($f) { Copy-AutoFiles $f } } })
+function Copy-AutoFiles([string[]]$Files) { $a = Get-Auto; $j = New-Object Dm.AutoDrop($Files, $a.dir); $script:autoDrops += $j; $ui.AuMsg.Text = ''; if ($script:autoDrops.Count -eq 1) { [void]$j.Start() }; Update-Page }
+function Update-AutoDrops {
+    $j = $script:autoDrops[0]; if ($j.Running -or (-not $j.Done -and -not $j.Error -and -not $j.Stop -and $j.Began.Year -le 1)) { return }; [void]$book.Drain($j.Log, 500); $script:autoDrops = @($script:autoDrops | Select-Object -Skip 1); if ($script:autoDrops.Count) { [void]$script:autoDrops[0].Start() }
+    if ($j.Error) { Write-AppLog 'error' "Auto send: $($j.Error)"; Show-Fail 'The files could not be copied' $j.Error } elseif ($j.Failed) { Show-Ask 'Some files were not copied' @("$(Plural $j.Files 'file') copied, $(N $j.Failed) could not be read. They are listed in the log. See the log.") 'OK' $null } elseif (-not $j.Files) { $ui.AuMsg.Text = 'There were no files in it.' } else { $ui.AuMsg.Text = "$(Plural $j.Files 'file') copied to the folder." }
+    foreach ($l in $lanes.Values) { $l.Look() }
+}
+# In a low window the list gets the room
+$ui.PAuto.Add_SizeChanged({ $ui.AuDrop.Height = if ($ui.PAuto.ActualHeight -lt 560) { 52 } else { 84 } })
+# In a small window there is no room for the buttons between the title and the search field: they get a row of their own
+$ui.AuRun.Add_SizeChanged({ $n = $ui.AuRun.ActualWidth -lt 730; $d = if ($n) { 'Bottom' } else { 'Right' }; if ("$([Windows.Controls.DockPanel]::GetDock($ui.AuTop))" -ne $d) { [Windows.Controls.DockPanel]::SetDock($ui.AuTop, $d); $ui.AuTop.Margin = if ($n) { '0,10,0,0' } else { '0,0,334,0' } } })
 # ---------------------------------------------------------------- clinics: names that mean the same clinic are linked to one main name. The board in the engine has the rows, this only shows them
 $ui.ClinList.ItemsSource = $board.Groups; $ui.ClinGrid.ItemsSource = $board.Shown; $ui.LooseGrid.ItemsSource = $board.Loose; [Dm.Names]::Everything = $cfg.oneName
 $clinBusy = $false; $clinTo = $null; $clinRows = @(); $clinFrom = @{ ClinGrid = -1; LooseGrid = -1; SavedGrid = -1 }; $clinMenu = $null; $clinRow = $null; $clueRow = $null; $clueList = @(); $clueMost = 40; $clueJob = $null; $clueV = -1; $clueSay = ''; $splits = $null; $splitSaver = $null; $savedV = ''; $clinSame = ''
@@ -14740,7 +17007,7 @@ function Read-ClonePlan {
 foreach ($k in 'ClFrom', 'ClTo', 'ClShare', 'ClAuto', 'ClSame', 'ClGet') { $ui[$k].Add_SelectionChanged({ $script:clTest = ''; Read-ClonePlan }) }; foreach ($k in 'ClHost', 'ClPort', 'ClAe', 'ClListen') { $ui[$k].Add_TextChanged({ $script:clTest = ''; Read-ClonePlan }) }
 $ui.ClHalf.Add_Click({ $ui.ClShare.SelectedIndex = 4 })
 function Set-CloneFolder([string]$Which, [string]$Path) { $clPlan.$Which = $Path; if ($clone) { $clone.SavePlan() }; Update-Page }
-$ui.ClFromGo.Add_Click({ $p = Select-Folder 'Which folder on the server has the images?' $clPlan.Folder; if ($p) { Set-CloneFolder 'Folder' $p } })
+$ui.ClFromGo.Add_Click({ $p = Select-Folder 'Which folder on the server has the images?' $clPlan.Folder; if ($p) { $e = Test-AutoClash $p; if ($e) { Show-Error $e } else { Set-CloneFolder 'Folder' $p } } })
 $ui.ClToGo.Add_Click({ $p = Select-Folder 'Where should the files be uploaded?' $clPlan.ToFolder; if ($p) { $e = Test-Target $p; if ($e) { Show-Error $e } else { Set-CloneFolder 'ToFolder' $p } } })
 $ui.ClSpGo.Add_Click({ $p = Select-Folder 'Where should the batches be put on this computer?' $clPlan.Space; if ($p) { $e = Test-Target $p; if ($e) { Show-Error $e } else { Set-CloneFolder 'Space' $p } } })
 function Get-CloneSource { $s = $clPlan.Server; $s.Calling = $cfg.ae.Trim(); $s.Timeout = [Math]::Max(5, $cfg.timeout); if ($cfg.conn) { $s.Connections = $cfg.conn }; $s }
@@ -14752,25 +17019,25 @@ function Update-ClonePacs { Set-Vis $ui.ClPick (@($cfg.servers | Where-Object { 
 $ui.ClBack.Add_Click({ $script:clEdit = $false; Update-Page }); $ui.ClEdit.Add_Click({ $script:clEdit = $true; $script:clPlan = $clone.Plan; Show-ClonePlan; Update-Page })
 # '' or why the list cannot be made yet
 function Get-CloneLack {
-    $p = $clPlan; if ($cfg.mode -eq 'read') { return 'Cloning saves files on this computer. Choose Hybrid or Full access at the bottom left first.' }
+    $p = $clPlan; if ($cfg.mode -eq 'read') { return 'A backup saves files on this computer. Choose Edit copies only or Full access at the bottom left first.' }
     if ($p.Dicom) { if (-not $p.Server.Host -or -not $p.Server.Called -or -not $p.Server.Port) { return 'Fill in address, port and AE title of the PACS.' }; if (-not $p.Server.Get -and -not $p.Server.Listen) { return 'Fill in a port to receive on.' } } elseif (-not $p.Folder) { return 'Choose the folder on the server.' }
     if ($p.To -eq 'folder' -and -not $p.ToFolder) { return 'Choose where the files are uploaded.' }; if ($p.To -eq 'pacs' -and -not (Get-PacsAt)) { return 'Fill in the PACS under Send.' }; if ($p.To -eq 'pacs' -and -not $cfg.rae.Trim()) { return 'Fill in the AE title to send to under Send.' }; if (-not $p.Space) { return 'Choose where the batches are put.' }; ''
 }
-function Test-CloneFolders { $p = $clPlan; $l = @($p.Space); if ($p.To -eq 'folder') { $l += $p.ToFolder }; if (-not $p.Dicom) { $e = Test-Folder $p.Folder $false; if ($e) { return "The folder on the server cannot be read: $($p.Folder). $e" }; foreach ($x in $l) { if (@(Get-Clash $x @($p.Folder)).Count) { return "$x and $($p.Folder) are in each other. The server is only read, so choose another folder." } } }; if ($l.Count -gt 1 -and @(Get-Clash $l[0] @($l[1])).Count) { return 'The batches and the new place cannot be in each other.' }; '' }
+function Test-CloneFolders { $p = $clPlan; $l = @($p.Space); if ($p.To -eq 'folder') { $l += $p.ToFolder }; foreach ($x in @($l) + $(if (-not $p.Dicom) { $p.Folder })) { $e = Test-AutoClash $x; if ($e) { return $e } }; if (-not $p.Dicom) { $e = Test-Folder $p.Folder $false; if ($e) { return "The folder on the server cannot be read: $($p.Folder). $e" }; foreach ($x in $l) { if (@(Get-Clash $x @($p.Folder)).Count) { return "$x and $($p.Folder) are in each other. The server is only read, so choose another folder." } } }; if ($l.Count -gt 1 -and @(Get-Clash $l[0] @($l[1])).Count) { return 'The batches and the new place cannot be in each other.' }; '' }
 
 # ---- the page
 function Update-Clone {
-    if (-not $clOpened) { $script:clOpened = $true; if ([Dm.Clone]::Exists((Get-CloneHome))) { Start-Look 'clopen' (New-Object Dm.CloneOpen (Get-CloneHome)) { param($j) $script:clone = $j.C; $script:clPlan = $j.C.Plan; Show-ClonePlan; Update-Page; if ($clone.Damage) { Write-AppLog 'warn' $clone.Damage; Show-Ask 'The status of the clone was damaged' @($clone.Damage) 'OK' $null } } } else { if (-not $clPlan.Space -and $cfg.work) { $clPlan.Space = [Dm.Win]::Join($cfg.work, 'Clone') }; Show-ClonePlan } }
+    if (-not $clOpened) { $script:clOpened = $true; if ([Dm.Clone]::Exists((Get-CloneHome))) { Start-Look 'clopen' (New-Object Dm.CloneOpen (Get-CloneHome)) { param($j) $script:clone = $j.C; $script:clPlan = $j.C.Plan; Show-ClonePlan; Update-Page; if ($clone.Damage) { Write-AppLog 'warn' $clone.Damage; Show-Ask 'The status of the backup was damaged' @($clone.Damage) 'OK' $null } } } else { if (-not $clPlan.Space -and $cfg.work) { $clPlan.Space = [Dm.Win]::Join($cfg.work, 'Clone') }; Show-ClonePlan } }
     $set = -not $clone -or $clEdit; Update-AnonClone $(if ($set) { $clPlan } else { $clone.Plan }); Set-Vis $ui.ClSet $set; Set-Vis $ui.ClRun (-not $set); if ($set) { Update-CloneSet } else { Update-CloneRun }
 }
 function Update-CloneSet {
     $p = $clPlan; $on = Test-Cloning; $used = $clone -and $clone.Batches.Count -gt 0; $ui.ClFrom.IsEnabled = -not $clone; foreach ($k in 'ClFromGo', 'ClFromS') { $ui[$k].IsEnabled = -not $clone -or ($k -eq 'ClFromS' -and -not $on) }; $ui.ClTo.IsEnabled = -not $used -and -not $on; $ui.ClToGo.IsEnabled = $ui.ClTo.IsEnabled; $ui.ClSpGo.IsEnabled = -not $on -and (-not $clone -or $clone.Sum('Left') -eq 0); $ui.ClSame.IsEnabled = -not $used -and -not $on; $ui.ClAuto.IsEnabled = -not $on
-    $d = $p.Dicom; $ui.ClFromD.Text = if ($d) { 'The images are fetched with DICOM. Nothing is changed in the PACS.' } else { 'A shared folder or a disk. It is only read, never changed.' }; Set-Vis $ui.ClFromF (-not $d); Set-Vis $ui.ClFromS $d; Set-Vis $ui.ClTestP $d; Set-Vis $ui.ClListenP (-not $p.Server.Get); Set-Path $ui.ClFromP $(if ($p.Folder) { $p.Folder } else { '(not chosen)' })
+    $d = $p.Dicom; Set-Vis $ui.ClFrom.Items[1] $d; $ui.ClFromD.Text = if ($d) { 'The images are fetched with DICOM. Nothing is changed in the PACS.' } else { 'A shared folder or a disk. It is only read, never changed. Without access to the disk, use PACS to PACS.' }; Set-Vis $ui.ClFromF (-not $d); Set-Vis $ui.ClFromS $d; Set-Vis $ui.ClTestP $d; Set-Vis $ui.ClListenP (-not $p.Server.Get); Set-Path $ui.ClFromP $(if ($p.Folder) { $p.Folder } else { '(not chosen)' })
     $t = if ($clTest) { $clTest } elseif ($p.Server.Get) { "IT adds this program to the PACS: AE title $($cfg.ae)." } else { "IT adds this program to the PACS: AE title $($cfg.ae), computer $(Get-ThisHost), port $($p.Server.Listen). The port is only open while images are fetched." }; $ui.ClTestT.Text = $t.TrimStart('!'); Set-Ink $ui.ClTestT $(if ($t.StartsWith('!')) { 'Err' } else { 'Mut' }); $ui.ClTest.IsEnabled = $p.Server.Host -and $p.Server.Called -and $p.Server.Port -and -not $looks.cltest
-    $ui.ClToD.Text = switch ($p.To) { 'folder' { 'Every file is read back and compared before it is removed here. Clinics that are left out under Send are cloned too.' } 'pacs' { $a = Get-PacsAt; if ($a) { "$(Format-Pacs $a). The PACS is asked for every image before it is removed here. Clinics that are left out under Send are cloned too." } else { 'No PACS is filled in under Send.' } } default { 'The batches stay on this computer until you remove them.' } }; Set-Vis $ui.ClToF ($p.To -eq 'folder'); Set-Path $ui.ClToP $(if ($p.ToFolder) { $p.ToFolder } else { '(not chosen)' })
+    $ui.ClToD.Text = switch ($p.To) { 'folder' { 'Every file is read back and compared before it is removed here. Clinics that are left out under Send are copied too.' } 'pacs' { $a = Get-PacsAt; if ($a) { "$(Format-Pacs $a). The PACS is asked for every image before it is removed here. Clinics that are left out under Send are copied too." } else { 'No PACS is filled in under Send.' } } default { 'The batches stay on this computer until you remove them.' } }; Set-Vis $ui.ClToF ($p.To -eq 'folder'); Set-Path $ui.ClToP $(if ($p.ToFolder) { $p.ToFolder } else { '(not chosen)' })
     Set-Path $ui.ClSpP $(if ($p.Space) { $p.Space } else { '(not chosen)' }); $f = (Get-CloneFree $p); $two = $p.Auto -and $p.To -ne 'none'; $ui.ClShareD.Text = if ($f -lt 0) { 'Free space is not known yet.' } else { $b = ($f + $(if ($clone) { $clone.Sum('LeftBytes') } else { 0 })) * $p.Share / 100; "At most $(Size $b) of $(Size $f) free.$(if ($two) { " Two batches of $(Size ($b / 2)) at the same time." })$(if ($clone) { ' A change applies from the next batch.' })" }; Set-Vis $ui.ClWarnP ($p.Share -gt 60)
     Set-Vis $ui.ClAutoP ($p.To -ne 'none'); Set-Vis $ui.ClSameP (-not $d); $ui.ClSameP.Margin = $(if ($p.To -ne 'none') { '0,12,0,0' } else { '0' }); Set-Vis $ui.ClHowP ($p.To -ne 'none' -or -not $d); $ui.ClAutoD.Text = if ($p.Auto) { 'Uploads it as it is and fetches the next one meanwhile.' } else { 'You can correct the batch with the other tools before it is uploaded.' }; $lv = (Get-Levels | ForEach-Object { [Dm.SortPlan]::Show($_) }) -join ', '; $ui.ClSameD.Text = if ($p.Same) { 'Names and folders are kept.' } else { "By $(if ($lv) { $lv } else { 'nothing' }). Change it under Sort into folders." }
-    Update-ClonePacs; $lack = Get-CloneLack; Set-Vis $ui.ClBack ([bool]$clone); Set-Vis $ui.ClList (-not $clone); $ui.ClList.IsEnabled = -not $lack -and -not $job -and -not $looks.clopen; $ui.ClSetMsg.Text = if ($looks.clopen) { 'Opening the clone...' } elseif ($clone) { '' } elseif ($lack) { $lack } elseif ($job) { 'Wait until the other job is done.' } else { 'Counts the files first. Nothing is fetched yet.' }
+    Update-ClonePacs; $lack = Get-CloneLack; Set-Vis $ui.ClBack ([bool]$clone); Set-Vis $ui.ClList (-not $clone); $ui.ClList.IsEnabled = -not $lack -and -not $job -and -not $looks.clopen; $ui.ClSetMsg.Text = if ($looks.clopen) { 'Opening the backup...' } elseif ($clone) { '' } elseif ($lack) { $lack } elseif ($job) { 'Wait until the other job is done.' } else { 'Counts the files first. Nothing is fetched yet.' }
 }
 function Set-CloneNum([string]$k, [string]$a, [string]$b) { $s = $clNum[$k]; if ($s.Children[1].Text -cne $a) { $s.Children[1].Text = $a }; if ($s.Children[2].Text -cne $b) { $s.Children[2].Text = $b } }
 $phaseText = @{ Fetching = 'Not completely fetched'; Ready = 'Fetched and checked'; Uploading = 'Not completely uploaded'; Rest = 'Some files are left here'; Done = 'Done' }
@@ -14785,10 +17052,10 @@ function Update-CloneRun {
     $c = $clone; $p = $c.Plan; $on = Test-Cloning; $w = if ($job) { $null } else { $c.Waiting }; $v = $c.Verdict; $bad = $c.MissCount + $c.BadFolders; $rest = $c.Resting; $restN = 0; if ($rest) { foreach ($b in $c.Batches) { if ("$($b.Phase)" -eq 'Rest') { $restN += $b.Left } } }; $unit = if ($p.Dicom) { 'image' } else { 'file' }
     if ($p.Dicom) { [void](Get-CloneSource) }; Set-Path $ui.ClA $p.Source; Set-Path $ui.ClB $(switch ($p.To) { 'folder' { $p.ToFolder } 'pacs' { Format-Pacs $(if (Get-PacsAt) { Get-PacsAt } else { '||' }) } default { 'Only this computer: ' + $p.Space } }); Set-Vis $clNum.up ($p.To -ne 'none'); $ui.ClColUp.Visibility = $(if ($p.To -ne 'none') { 'Visible' } else { 'Collapsed' })
     $about = if ($p.Dicom) { 'about ' } else { '' }; Set-CloneNum 'all' "$(N $c.Files)" "$(if ($p.Dicom) { "$(Plural $c.Items 'study'), " })$about$(Size $c.Bytes)"; Set-CloneNum 'got' (N $c.Sum('Got')) (Size $c.Sum('GotBytes')); Set-CloneNum 'up' (N $c.Sum('Up')) (Size $c.Sum('UpBytes')); $f = (Get-CloneFree $p); Set-CloneNum 'left' (Size $c.Sum('LeftBytes')) $(if ($f -ge 0) { "$(Size $f) free on the disk" } else { '' })
-    Update-CloneRows; Set-Vis $ui.ClTabs ([bool]($bad + $restN)); if (-not ($bad + $restN)) { $ui.ClTabB.IsChecked = $true }; $showBad = [bool]$ui.ClTabP.IsChecked; $ui.ClTabP.Content = "Not cloned ($(N ($bad + $restN)))"; Set-Vis $ui.ClGrid (-not $showBad); Set-Vis $ui.ClBad $showBad; if ($showBad -and ($key = "$bad $restN $($c.Round)") -ne $clBadKey) { $script:clBadKey = $key; Set-Rows $ui.ClBad $c.Problems(5000) }
+    Update-CloneRows; Set-Vis $ui.ClTabs ([bool]($bad + $restN)); if (-not ($bad + $restN)) { $ui.ClTabB.IsChecked = $true }; $showBad = [bool]$ui.ClTabP.IsChecked; $ui.ClTabP.Content = "Not copied ($(N ($bad + $restN)))"; Set-Vis $ui.ClGrid (-not $showBad); Set-Vis $ui.ClBad $showBad; if ($showBad -and ($key = "$bad $restN $($c.Round)") -ne $clBadKey) { $script:clBadKey = $key; Set-Rows $ui.ClBad $c.Problems(5000) }
     $msg = ''; $go = ''; $act = ''; $drop = ''; $free = [Math]::Max([long]0, $f); $nr = $c.Batches.Count + 1; $eq = ''
     if ($on) { $msg = Get-CloneSpeed }
-    elseif ($cfg.mode -eq 'read') { $msg = 'Cloning saves files on this computer. Choose Hybrid or Full access at the bottom left first.' }
+    elseif ($cfg.mode -eq 'read') { $msg = 'A backup saves files on this computer. Choose Edit copies only or Full access at the bottom left first.' }
     elseif ($c.Problem) { $msg = $c.Problem }
     if (-not $on -and $cfg.mode -ne 'read') {
         $up = $p.To -ne 'none'; $o = $c.Open2
@@ -14798,7 +17065,7 @@ function Update-CloneRun {
         elseif ($w -and $up) { $go = "Upload batch $($w.Nr)..."; $act = 'upload'; if (-not $msg) { $msg = "Batch $($w.Nr) is fetched and checked. Correct it with the other tools, or upload it as it is." } }
         elseif ($c.Next -lt $c.Items) { $go = "Fetch batch $nr..."; $act = 'fetch' }
         elseif ($v -eq 'new') { $go = 'Look for new files'; $act = 'list'; if (-not $msg) { $msg = "Everything in the list is $(if ($up) { 'uploaded' } else { 'fetched' }). A last look finds what has come to the server since then." } }
-        elseif ($v -eq 'problems') { if (-not $msg) { $msg = "The clone is not complete. $(if ($c.MissCount) { "$(Plural $c.MissCount $unit) could not be fetched. " })$(if ($c.BadFolders) { "$(Plural $c.BadFolders 'place') could not be listed. " })$(if ($restN) { "$(Plural $restN 'file') could not be uploaded and $(if ($restN -eq 1) { 'is' } else { 'are' }) still here." })" }; if ($c.MissCount) { $go = "Fetch $(Plural $c.MissCount $unit) again..."; $act = 'again' } elseif ($rest) { $go = "Upload $(Plural $restN 'file') again..."; $act = 'rest' } else { $go = 'List the server again'; $act = 'list' } }
+        elseif ($v -eq 'problems') { if (-not $msg) { $msg = "The backup is not complete. $(if ($c.MissCount) { "$(Plural $c.MissCount $unit) could not be fetched. " })$(if ($c.BadFolders) { "$(Plural $c.BadFolders 'place') could not be listed. " })$(if ($restN) { "$(Plural $restN 'file') could not be uploaded and $(if ($restN -eq 1) { 'is' } else { 'are' }) still here." })" }; if ($c.MissCount) { $go = "Fetch $(Plural $c.MissCount $unit) again..."; $act = 'again' } elseif ($rest) { $go = "Upload $(Plural $restN 'file') again..."; $act = 'rest' } else { $go = 'List the server again'; $act = 'list' } }
         elseif ($v -eq 'done') { if (-not $msg) { $msg = "Done. Every $unit that is on the server is $(if ($up) { 'uploaded and confirmed in the new place' } else { 'fetched and checked' })." } }
         if (-not $up) { foreach ($b in $c.Batches) { if ("$($b.Phase)" -eq 'Ready' -or "$($b.Phase)" -eq 'Rest') { $drop = "Remove batch $($b.Nr) here..."; $script:clDrop = $b.Nr; break } } }
         if (-not $msg -and $act -in 'fetch', 'run') { $n = if ($f -lt 0) { 0 } else { $c.Expect($free) }; $msg = "$(if ($n) { "About $((Plural $n 'batch') -replace 'batchs', 'batches') of up to $(Size $c.BatchSize($free)). " })$(if ($c.Guess -gt 0 -and -not $c.Batches.Count) { "Fetching takes about $(Span $c.Guess)." } elseif (-not $c.Batches.Count) { 'The time is known when the first batch is fetched.' })" }
@@ -14813,7 +17080,7 @@ foreach ($k in 'ClTabB', 'ClTabP') { $ui[$k].Add_Checked({ $script:clBadKey = ''
 function Format-Rate($m) { "$(if ($m.Files -lt 10) { $m.Files.ToString('0.0', $inv) } else { N $m.Files }) files/s, $(if ($m.Mb -lt 10) { $m.Mb.ToString('0.0', $inv) } else { N $m.Mb }) MB/s" }
 function Get-CloneAverage { $j = $job; $s = $clWatch.Elapsed.TotalSeconds; $b = [Math]::Max($j.InBytes, $j.OutBytes); if ($s -lt 5 -or -not $b) { return '' }; $r = $b / 1e6 / $s; "average $(if ($r -lt 10) { $r.ToString('0.0', $inv) } else { N $r }) MB/s" }
 function Get-CloneSpeed {
-    if ($job -isnot [Dm.CloneJob]) { return "$(N $job.Done) files found, $(Size $job.Bytes)" }; $t = @(); if ($job.FetchWait) { $t += $job.FetchWait } elseif ($job.FetchAt -and $job.In.Files -gt 0) { $t += "Fetching $(Format-Rate $job.In)" }; if ($job.UpWait) { $t += $job.UpWait } elseif ($job.UpAt -and $job.Out.Files -gt 0) { $t += "uploading $(Format-Rate $job.Out)" }; $a = Get-CloneAverage; if ($a) { $t += $a }; $l = $job.LeftSeconds; $r = $t -join ', '; if ($r) { $r = $r.Substring(0, 1).ToUpperInvariant() + $r.Substring(1) }; if ($l -gt 0) { $r = "$($r.TrimEnd('.')). About $(Span $l) left for the whole clone." }; $r
+    if ($job -isnot [Dm.CloneJob]) { return "$(N $job.Done) files found, $(Size $job.Bytes)" }; $t = @(); if ($job.FetchWait) { $t += $job.FetchWait } elseif ($job.FetchAt -and $job.In.Files -gt 0) { $t += "Fetching $(Format-Rate $job.In)" }; if ($job.UpWait) { $t += $job.UpWait } elseif ($job.UpAt -and $job.Out.Files -gt 0) { $t += "uploading $(Format-Rate $job.Out)" }; $a = Get-CloneAverage; if ($a) { $t += $a }; $l = $job.LeftSeconds; $r = $t -join ', '; if ($r) { $r = $r.Substring(0, 1).ToUpperInvariant() + $r.Substring(1) }; if ($l -gt 0) { $r = "$($r.TrimEnd('.')). About $(Span $l) left for the whole backup." }; $r
 }
 $clWatch = New-Object Diagnostics.Stopwatch; $clDay = New-Object Diagnostics.Stopwatch
 # Called by the timer while a clone is running
@@ -14822,7 +17089,7 @@ function Update-CloneJob { $j = $script:job; if ($j.Part -ne $script:clPart) { $
 function New-CloneHide([int]$Nr) { $script:plainBox = $null; $ask = $false; $t = (New-CloneJob).HideText($Nr, [ref]$ask); if (-not $t) { return }; "$t."; if ($ask) { $c = New-Object Windows.Controls.CheckBox; $c.Content = 'Upload the files as they are, not anonymised'; $c.Margin = '0,2,0,10'; $script:plainBox = $c; $c } }
 function Set-ClonePlain($j) { $j.Plain = [bool]($script:plainBox -and $script:plainBox.IsChecked) }
 # Called when the row of the job has been written
-function Update-CloneBar { if ($job.Paused -or $job.Wait -or $job.Stop) { return }; $t = (Get-CloneSpeed) -replace '\. About (.+) left for the whole clone\.$', ', $1 left'; if ($t) { $ui.JobR.Text = $t } }
+function Update-CloneBar { if ($job.Paused -or $job.Wait -or $job.Stop) { return }; $t = (Get-CloneSpeed) -replace '\. About (.+) left for the whole backup\.$', ', $1 left'; if ($t) { $ui.JobR.Text = $t } }
 function Save-CloneDay($j) { $d = Get-Day; $v = "$d|$($j.Pace.DayBytes)"; if ($cfg.clDay -ne $v -and $j.Pace.DayBytes) { $cfg.clDay = $v; Save-Config } }
 
 # ---- the work
@@ -14834,13 +17101,13 @@ function New-CloneJob {
     $n = $nodeRows[0]; $j.Pace.PerSecond = [Dm.NodeRow]::Num($n.PerSecond); $j.Pace.GbDay = [Dm.NodeRow]::Num($n.GbDay); $d = "$($cfg.clDay)".Split('|'); if ($d.Count -eq 2 -and $d[0] -eq (Get-Day)) { $j.Pace.DayBytes = [long]$d[1] }; if (Get-Command Get-Hours -ErrorAction SilentlyContinue) { $h = Get-Hours; if ($h) { $j.Pace.Open = [Delegate]::CreateDelegate([Func[DateTime, bool]], $h, 'Open') } }; $j
 }
 # The address or the AE title has been changed since the clone began
-function Test-CloneSame($j, [scriptblock]$Next) { $o = $j.Other(); if (-not $o) { return $true }; $script:clAsk = $j; $script:clNext = $Next; $n = if ($clone.Plan.Dicom -or $clone.Plan.To -eq 'pacs') { 'PACS' } else { 'place' }; Show-Ask "Is this the same $($n)?" @("$o.", "The same $($n): the clone goes on, and what is done is not done again.", "Another $($n): cancel, and change it back or choose New clone. Otherwise some images would be in one $n and some in another.") "Same $n" { $clAsk.Accept = $true; Write-AppLog 'info' "Clone: confirmed as the same. $($clAsk.Other())"; & $clNext $clAsk }; $false }
-function Start-Clone($j) { if (-not $j.Accept -and -not (Test-CloneSame $j { param($j) Start-Clone $j })) { return }; $clWatch.Reset(); $clWatch.Start(); $script:clPart = -1; Write-AppLog 'info' "Clone: $($clone.Plan.Source) to $(if ($clone.Plan.Target) { $clone.Plan.Target } else { $clone.Plan.Space })"; Start-Work $j -Root '' -Done { param($j) $clWatch.Stop(); Save-CloneDay $j; Complete-Clone $j } }
+function Test-CloneSame($j, [scriptblock]$Next) { $o = $j.Other(); if (-not $o) { return $true }; $script:clAsk = $j; $script:clNext = $Next; $n = if ($clone.Plan.Dicom -or $clone.Plan.To -eq 'pacs') { 'PACS' } else { 'place' }; Show-Ask "Is this the same $($n)?" @("$o.", "The same $($n): the backup goes on, and what is done is not done again.", "Another $($n): cancel, and change it back or choose New clone. Otherwise some images would be in one $n and some in another.") "Same $n" { $clAsk.Accept = $true; Write-AppLog 'info' "Back up PACS: confirmed as the same. $($clAsk.Other())"; & $clNext $clAsk }; $false }
+function Start-Clone($j) { if (-not $j.Accept -and -not (Test-CloneSame $j { param($j) Start-Clone $j })) { return }; $clWatch.Reset(); $clWatch.Start(); $script:clPart = -1; Write-AppLog 'info' "Back up PACS: $($clone.Plan.Source) to $(if ($clone.Plan.Target) { $clone.Plan.Target } else { $clone.Plan.Space })"; Start-Work $j -Root '' -Done { param($j) $clWatch.Stop(); Save-CloneDay $j; Complete-Clone $j } }
 function Complete-Clone($j) {
     [Dm.Space]::Forget(); $script:clBadKey = ''
     # The batch that was the DICOM folder is gone, so the folder before it is opened again
     if ($clFrom -and $cfg.dicom.StartsWith($clone.Plan.Space, [StringComparison]::OrdinalIgnoreCase) -and -not [IO.Directory]::Exists($cfg.dicom)) { $f = $clFrom; $script:clFrom = ''; Set-Dicom $f; Show-Page 'Clone' }
-    if ($j.Stop) { return }; if ($j.WaitSay) { Show-Ask 'Not everything is uploaded' @("$($j.WaitSay).", $(if ($j.Failed) { "$(Plural $j.Failed 'file') could not be fetched or uploaded. See Not cloned." })) 'OK' $null } elseif ($j.Failed) { Show-Ask 'Some files are not cloned' @("$(Plural $j.Failed 'file') could not be fetched or uploaded. They are listed under Not cloned, with the reason, and can be tried again.") 'OK' $null }
+    if ($j.Stop) { return }; if ($j.WaitSay) { Show-Ask 'Not everything is uploaded' @("$($j.WaitSay).", $(if ($j.Failed) { "$(Plural $j.Failed 'file') could not be fetched or uploaded. See Not copied." })) 'OK' $null } elseif ($j.Failed) { Show-Ask 'Some files are not copied' @("$(Plural $j.Failed 'file') could not be fetched or uploaded. They are listed under Not copied, with the reason, and can be tried again.") 'OK' $null }
 }
 function Start-CloneList { if (-not $clone) { $e = Test-CloneFolders; if ($e) { Show-Error $e; return }; if ($clPlan.Dicom) { [void](Get-CloneSource) }; $clPlan.PacsName = $(if ($clPlan.To -eq 'pacs') { Format-Pacs (Get-PacsAt) } else { '' }); $clPlan.Levels = (Get-Levels) -join ';'; if ($clPlan.Dicom) { $clPlan.Same = $false }; $script:clone = New-Object Dm.Clone((Get-CloneHome), $clPlan) }; $script:clEdit = $false; $j = New-Object Dm.CloneList $clone; if (Test-CloneSame $j { param($j) Start-CloneLook $j }) { Start-CloneLook $j } }
 function Start-CloneLook($j) { Start-Work $j -Root '' -Done { param($j) $script:clBadKey = ''; if ($clone.Round -gt 1 -and -not $j.Stop) { Show-Ask 'The server has been listed again' @($(if ($clone.Added) { "$(Plural $clone.Added 'new file') $(if ($clone.Added -eq 1) { 'was' } else { 'were' }) found. Fetch them as a batch." } else { 'Nothing new was found.' })) 'OK' $null } } }
@@ -14853,7 +17120,7 @@ $ui.ClGo.Add_Click({
         $where = switch ($p.To) { 'folder' { $p.ToFolder } 'pacs' { Format-Pacs (Get-PacsAt) } default { '' } }
         switch ($a) {
             'fetch' { if ($c.Open2) { $j = New-CloneJob; $j.Fetch = $true; Start-Clone $j; return }; $f = [Math]::Max([long]0, (Get-CloneFree $p)); $g = [Math]::Min($c.BatchSize($f), [Math]::Max([long]0, $c.Bytes - $c.Sum('GotBytes'))); $n = [long][Math]::Min($c.Files - $c.Sum('Got'), [Math]::Max(1, $(if ($c.Bytes) { [double]$c.Files * $g / $c.Bytes } else { $c.Files }))); Show-Ask "Fetch batch $($c.Batches.Count + 1)?" @("About $(Plural $n 'file'), at most $(Size $g), $(if ($n -eq 1) { 'is' } else { 'are' }) copied from the server to:", "$($p.Space)\Batch $($c.Batches.Count + 1)", (Get-CloneFull), 'The server is only read.') 'Fetch' { $j = New-CloneJob; $j.Fetch = $true; Start-Clone $j } }
-            'run' { Show-Ask 'Start the clone?' (@("$(N ($c.Files - $c.Sum('Up'))) files, $(Size ([Math]::Max([long]0, $c.Bytes - $c.Sum('UpBytes')))), are fetched in batches to $($p.Space) and uploaded to:", $where, 'Each file is removed from this computer when it is confirmed in the new place. The server is only read. Nothing is overwritten.', (Get-CloneFull)) + @(New-CloneHide 0)) 'Start' { $j = New-CloneJob; $j.Fetch = $true; Set-ClonePlain $j; Start-Clone $j } }
+            'run' { Show-Ask 'Start the backup?' (@("$(N ($c.Files - $c.Sum('Up'))) files, $(Size ([Math]::Max([long]0, $c.Bytes - $c.Sum('UpBytes')))), are fetched in batches to $($p.Space) and uploaded to:", $where, 'Each file is removed from this computer when it is confirmed in the new place. The server is only read. Nothing is overwritten.', (Get-CloneFull)) + @(New-CloneHide 0)) 'Start' { $j = New-CloneJob; $j.Fetch = $true; Set-ClonePlain $j; Start-Clone $j } }
             'upload' { $b = $c.Waiting; $held = if ($state -and $cfg.dicom -eq "$($p.Space)\Batch $($b.Nr)" -and $state.NeedCount) { "$(Plural $state.NeedCount 'image') still $(if ($state.NeedCount -eq 1) { 'needs' } else { 'need' }) a correction. $(if ($state.NeedCount -eq 1) { 'It is' } else { 'They are' }) not uploaded, and stay here." }; Show-Ask "Upload batch $($b.Nr)?" (@("$(Plural $b.Left 'file'), $(Size $b.LeftBytes), $(if ($b.Left -eq 1) { 'is' } else { 'are' }) uploaded to:", $where, 'Corrected copies are used when there are any. Nothing is overwritten.', 'Each file is removed from this computer when it is confirmed in the new place.', $held) + @(New-CloneHide $b.Nr)) 'Upload' { $j = New-CloneJob; Set-ClonePlain $j; $clone.Approve($clone.Waiting.Nr); Start-Clone $j } }
             'again' { Show-Ask 'Fetch the files again?' @("$((Plural $c.MissCount $(if ($p.Dicom) { 'image or study' } else { 'file' })) -replace 'image or studies', 'images or studies') could not be fetched before. $(if ($c.MissCount -eq 1) { 'It is' } else { 'They are' }) put in a batch of $(if ($c.MissCount -eq 1) { 'its' } else { 'their' }) own in:", $p.Space) 'Fetch again' { $j = New-CloneJob; $j.Again = $true; Start-Clone $j } }
             'rest' { Show-Ask 'Upload the files again?' (@('The files that are still on this computer are tried again:', $where) + @(New-CloneHide 0)) 'Upload' { $j = New-CloneJob; Set-ClonePlain $j; foreach ($b in $clone.Batches) { if ("$($b.Phase)" -eq 'Rest') { $clone.Approve($b.Nr) } }; Start-Clone $j } }
@@ -14861,9 +17128,9 @@ $ui.ClGo.Add_Click({
     })
 $ui.ClWork.Add_Click({ $b = $clone.HeldBack; if (-not $b -or ($clone.Waiting -and $cfg.dicom -eq "$($clone.Plan.Space)\$($b.Folder)")) { $b = $clone.Waiting }; $script:clDir = "$($clone.Plan.Space)\Batch $($b.Nr)"; Show-Ask "Work with batch $($b.Nr)" @('This folder becomes the DICOM folder, so that Scan, Change tags, Repair files and the other tools work with it:', $clDir, 'Scan it, correct what is needed and come back here to upload it. Do not use Send for it.') 'Open the batch' { if (-not $cfg.dicom.StartsWith($clone.Plan.Space, [StringComparison]::OrdinalIgnoreCase)) { $script:clFrom = $cfg.dicom }; Set-Dicom $clDir } })
 $ui.ClDrop.Add_Click({ $b = @($clone.Batches | Where-Object Nr -eq $clDrop)[0]; Show-Ask "Remove batch $($b.Nr) from this computer?" @("$(Plural $b.Left 'file'), $(Size $b.LeftBytes), $(if ($b.Left -eq 1) { 'is' } else { 'are' }) deleted for good in:", "$($clone.Plan.Space)\Batch $($b.Nr)", 'They have not been uploaded by this program. The server still has them, and they are not fetched again.') 'Remove' { $j = New-CloneJob; $j.Release = $clDrop; Start-Clone $j } })
-$ui.ClSave.Add_Click({ $d = New-Object Microsoft.Win32.SaveFileDialog; $d.FileName = 'Not cloned.txt'; $d.Filter = 'Text (*.txt)|*.txt'; if ($d.ShowDialog($win)) { try { $n = $clone.SaveProblems($d.FileName); Show-Ask 'Saved' @("$(Plural $n 'row') in:", $d.FileName) 'OK' $null } catch { Show-Error $_.Exception.InnerException.Message } } })
+$ui.ClSave.Add_Click({ $d = New-Object Microsoft.Win32.SaveFileDialog; $d.FileName = 'Not copied.txt'; $d.Filter = 'Text (*.txt)|*.txt'; if ($d.ShowDialog($win)) { try { $n = $clone.SaveProblems($d.FileName); Show-Ask 'Saved' @("$(Plural $n 'row') in:", $d.FileName) 'OK' $null } catch { Show-Error $_.Exception.InnerException.Message } } })
 # The status of the old clone is kept beside the new one, because it is the proof of what was uploaded
-$ui.ClNew.Add_Click({ $left = $clone.Sum('Left'); Show-Ask 'Start a new clone?' @("The clone of $($clone.Plan.Source) is put aside. What has been uploaded stays where it is.", $(if ($left) { "$(Plural $left 'file'), $(Size $clone.Sum('LeftBytes')), $(if ($left -eq 1) { 'is' } else { 'are' }) still in $($clone.Plan.Space). $(if ($left -eq 1) { 'It is' } else { 'They are' }) not removed." }), 'Its status is kept in the settings folder.') 'New clone' { $p = $clone.Plan; $clone.Dispose(); $script:clone = $null; $script:clEdit = $false; [IO.Directory]::Move((Get-CloneHome), "$(Get-CloneHome) $([DateTime]::Now.ToString('yyyy-MM-dd HHmmss'))"); $script:clPlan = New-Object Dm.ClonePlan; $clPlan.To = $p.To; $clPlan.Space = $p.Space; $clPlan.Share = $p.Share; $clRows.Clear(); Show-ClonePlan; Update-Page } })
+$ui.ClNew.Add_Click({ $left = $clone.Sum('Left'); Show-Ask 'Start a new backup?' @("The backup of $($clone.Plan.Source) is put aside. What has been uploaded stays where it is.", $(if ($left) { "$(Plural $left 'file'), $(Size $clone.Sum('LeftBytes')), $(if ($left -eq 1) { 'is' } else { 'are' }) still in $($clone.Plan.Space). $(if ($left -eq 1) { 'It is' } else { 'They are' }) not removed." }), 'Its status is kept in the settings folder.') 'New backup' { $p = $clone.Plan; $clone.Dispose(); $script:clone = $null; $script:clEdit = $false; [IO.Directory]::Move((Get-CloneHome), "$(Get-CloneHome) $([DateTime]::Now.ToString('yyyy-MM-dd HHmmss'))"); $script:clPlan = New-Object Dm.ClonePlan; $clPlan.To = $p.To; $clPlan.Space = $p.Space; $clPlan.Share = $p.Share; $clRows.Clear(); Show-ClonePlan; Update-Page } })
 # ---------------------------------------------------------------- convert to images
 # Saved as five numbers and the tags: image type, films, size, folders, tags|tag,tag
 $picFrom = ''; $picFiles = @(); $picShown = ''; $picLook = $null; $picNum = $null; $picNumKey = ''; $picTurn = 0; $picSets = 'PicFmt', 'PicSize', 'PicDirs', 'PicTags'; $picKeep = "$($cfg.pics)".Split('|'); $picList = New-Object 'Collections.ObjectModel.ObservableCollection[Dm.Pick]'; $ui.PicPick.ItemsSource = $picList
@@ -14933,13 +17200,13 @@ function Start-Convert2 {
     Start-Work (New-PicJob 'work' (Get-PicOptions) $script:picTo) -Root $root -Done {
         param($j) $n = @(); if ($j.Pictures -or -not $j.Films) { $n += Plural $j.Pictures 'picture' }; if ($j.Films) { $n += Plural $j.Films 'film' }; $why = $j.Reasons.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1
         $x = @("$($n -join ' and ') ready.", $(if ($j.Kept) { "$(Plural $j.Kept 'file') $(if ($j.Kept -eq 1) { 'was' } else { 'were' }) ready from before." }), $(if ($j.Held) { "$(Plural $j.Held 'image') $(if ($j.Held -eq 1) { 'waits' } else { 'wait' }) for a correction and $(if ($j.Held -eq 1) { 'was' } else { 'were' }) skipped." }), $(if ($j.Other + $j.NoPicture) { "$(Plural ($j.Other + $j.NoPicture) 'file') had no image." }), $j.Mp4Missing, $(if ($j.Failed) { "$(Plural $j.Failed 'file') could not be converted.$(if ($why) { " Most common reason: $($why.Key)." }) See the log." }), $(if ($j.Stop) { 'Press Convert again to go on where it stopped.' }))
-        Write-AppLog 'info' "Convert to images$(if ($j.Stop) { ', stopped' }): $(N $j.Pictures) pictures, $(N $j.Films) films, $(N $j.Kept) from before, $(N $j.Held) waiting, $(N $j.Failed) failed. Saved in $script:picTo"
+        Write-AppLog 'info' "DICOM to image/video$(if ($j.Stop) { ', stopped' }): $(N $j.Pictures) pictures, $(N $j.Films) films, $(N $j.Kept) from before, $(N $j.Held) waiting, $(N $j.Failed) failed. Saved in $script:picTo"
         Show-Ask $(if ($j.Stop) { 'Stopped' } else { 'Done' }) $x 'OK' $null -Other 'Open the folder' -OtherAct { [void][Dm.Away]::Start((New-Object Diagnostics.ProcessStartInfo('explorer.exe', "`"$script:picTo`""))) }
     }
 }
 $ui.PicGo.Add_Click({ Start-Convert })
 foreach ($k in @(@('PicFmt', 'Format'), @('PicSize', 'Size'), @('PicDirs', 'Folders'), @('PicTags', 'Tags'), @('PicPick', 'Tags to use'), @('PicView', 'Example'), @('PicFile', 'Choose files to convert'), @('PicDir', 'Choose a folder to convert'), @('PicToDir', 'Change the folder for the pictures'))) { [Windows.Automation.AutomationProperties]::SetName($ui[$k[0]], $k[1]) }
-# ---------------------------------------------------------------- the common list of files, with ticks. Used by Problem files, Unpack archives and Repair files
+# ---------------------------------------------------------------- the common list of files, with ticks. Used by Problem files, Unpack zipped studies and Repair files
 # 1. Make it once, when the program starts:
 #      New-FileList 'broken' $ui.BrkPlace @(@{ h = 'File'; b = 'File'; w = '2*'; s = 'Path' }, @{ h = 'Size'; b = 'SizeText'; w = 100; s = 'Size' }, @{ h = 'Reason'; b = 'Detail'; w = '1.2*'; s = 'Detail' }) @{ Kinds = 'All reasons'; Changed = { Update-Page } }
 #    name, the Border it is put in, the columns (h heading, b what is shown: File, Name, Folder, Path, SizeText, Kind, Detail, Extra, CountText or DateText, b2 a second line in grey, two = $true up to two lines of text, w width, s sorted by: Path, Size, Date, Kind, Detail, Extra or Count, ink colour) and options:
@@ -14952,6 +17219,7 @@ foreach ($k in @(@('PicFmt', 'Format'), @('PicSize', 'Size'), @('PicDirs', 'Fold
 #      Start-Look 'broken' (New-Object Dm.ListFiles($cat, 'broken', (New-Object Dm.ListText), $true)) { param($j) Set-FileList 'broken' $j.List }
 #    The last argument: all are ticked from the start. Own texts: inherit Dm.ListText in the engine. Headings that can be opened: give Dm.PickList a list of Dm.FileGroup
 # 3. Use it: $fileLists.broken.list is a Dm.PickList (or $null) with Ticked, TickedBytes, Summary ("12 of 86 ticked, 141 KB"), Chosen() = the ticked files, Tick(which, on), Refresh() when texts have changed
+# A list of something else than files (Dm.StudyList) has its own NewView, and the option Fill that makes the whole right-click menu: param($Menu, $Row)
 $fileLists = @{}
 $fileListXaml = @'
 <DockPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
@@ -14974,7 +17242,7 @@ function New-FileList([string]$Name, $Place, $Columns, [hashtable]$Opt = @{}) {
     $h.Add_Click({ $l = $fileLists[$this.Uid]; if ($l.list) { $l.list.All($l.list.AllOn -ne $true) }; Update-FileTicks $l }); $l.Q.Add_TextChanged({ Update-FileView $this.Uid }); $l.K.Add_SelectionChanged({ $l = $fileLists[$this.Uid]; if (-not $l.busy) { Update-FileView $this.Uid } })
     $l.G.Add_Sorting({ $_.Handled = $true; $l = $fileLists[$this.Uid]; $l.down = $l.col -eq $_.Column.SortMemberPath -and -not $l.down; $l.col = $_.Column.SortMemberPath; Update-FileView $this.Uid })
     $l.G.Add_PreviewMouseLeftButtonDown({ Invoke-FileClick $fileLists[$this.Uid] $_ }); $l.G.Add_PreviewKeyDown({ Invoke-FileKey $fileLists[$this.Uid] $_ }); $l.G.Add_MouseDoubleClick({ $l = $fileLists[$this.Uid]; $r = Get-FileRow $_.OriginalSource; if ($r -and -not $r.IsGroup -and $_.GetPosition($l.G).X -ge 46) { $_.Handled = $true; if ($l.opt.Double) { & $l.opt.Double $r } else { Open-File $r.Rec } } })
-    $m = New-Object Windows.Controls.ContextMenu; $m.Uid = $Name; $l.G.ContextMenu = $m; $l.G.Add_ContextMenuOpening({ $l = $fileLists[$this.Uid]; $r = Get-FileRow $_.OriginalSource; if (-not $r -and $l.G.SelectedItem -and $_.CursorLeft -lt 0) { $r = $l.G.SelectedItem }; if (-not $r) { $_.Handled = $true; return }; $l.G.SelectedItem = $r; Set-FileMenu $l $r })
+    $m = New-Object Windows.Controls.ContextMenu; $m.Uid = $Name; $l.G.ContextMenu = $m; $l.G.Add_ContextMenuOpening({ $l = $fileLists[$this.Uid]; $r = Get-FileRow $_.OriginalSource; if (-not $r -and $l.G.SelectedItem -and $_.CursorLeft -lt 0) { $r = $l.G.SelectedItem }; if (-not $r) { $_.Handled = $true; return }; $l.G.SelectedItem = $r; if ($l.opt.Fill) { & $l.opt.Fill $l.G.ContextMenu $r } else { Set-FileMenu $l $r } })
     $Place.Child = $x; Set-FileList $Name $null
 }
 # Shows a new list. $null = nothing to show, and Text says why
@@ -14987,11 +17255,11 @@ function Set-FileList([string]$Name, $List, [string]$Text = '') {
 }
 function Update-FileView([string]$Name) {
     $l = $fileLists[$Name]; if (-not $l.list) { return }; $k = if ($l.K.SelectedItem) { "$($l.K.SelectedItem.Tag)" } else { '' }
-    Start-Look "view $Name" (New-Object Dm.ViewJob($l.list, $l.Q.Text, $k, "$($l.col)", [bool]$l.down)) { param($j, $n) $l = $fileLists[$n.Substring(5)]; if (-not [object]::ReferenceEquals($l.list, $j.List)) { return }; $l.G.ItemsSource = $j.Use(); foreach ($c in $l.G.Columns) { $c.SortDirection = if ($l.col -and $c.SortMemberPath -eq $l.col) { if ($l.down) { 'Descending' } else { 'Ascending' } } else { $null } }; $l.None.Text = if ($j.List.Rows.Count) { '' } elseif ($l.opt.None) { $l.opt.None } else { 'No file matches the search.' }; Set-Vis $l.G ($j.List.Rows.Count -gt 0); Update-FileTicks $l }
+    Start-Look "view $Name" $(if ($l.list -is [Dm.PickList]) { New-Object Dm.ViewJob($l.list, $l.Q.Text, $k, "$($l.col)", [bool]$l.down) } else { $l.list.NewView($l.Q.Text, $k, "$($l.col)", [bool]$l.down) }) { param($j, $n) $l = $fileLists[$n.Substring(5)]; if (-not [object]::ReferenceEquals($l.list, $j.List)) { return }; $l.G.ItemsSource = $j.Use(); foreach ($c in $l.G.Columns) { $c.SortDirection = if ($l.col -and $c.SortMemberPath -eq $l.col) { if ($l.down) { 'Descending' } else { 'Ascending' } } else { $null } }; $l.None.Text = if ($j.List.Rows.Count) { '' } elseif ($l.opt.None) { $l.opt.None } else { 'No file matches the search.' }; Set-Vis $l.G ($j.List.Rows.Count -gt 0); Update-FileTicks $l }
 }
 # The box in the heading, and the page
 function Update-FileTicks($l, [switch]$Quiet) { $l.H.IsChecked = $(if ($l.list) { $l.list.AllOn } else { $false }); $l.H.IsEnabled = $l.list -and $l.list.CanTickN -gt 0; if (-not $Quiet -and $l.opt.Changed) { & $l.opt.Changed } }
-function Get-FileRow($e) { while ($e -and $e -isnot [Windows.Controls.DataGridRow]) { if ($e -is [Windows.Media.Visual]) { $e = [Windows.Media.VisualTreeHelper]::GetParent($e) } elseif ($e -is [Windows.FrameworkContentElement]) { $e = $e.Parent } else { return $null } }; if ($e -and $e.Item -is [Dm.PickRow]) { $e.Item } }
+function Get-FileRow($e) { while ($e -and $e -isnot [Windows.Controls.DataGridRow]) { if ($e -is [Windows.Media.Visual]) { $e = [Windows.Media.VisualTreeHelper]::GetParent($e) } elseif ($e -is [Windows.FrameworkContentElement]) { $e = $e.Parent } else { return $null } }; if ($e -and ($e.Item -is [Dm.PickRow] -or $e.Item -is [Dm.RelayRow])) { $e.Item } }
 function Switch-FileGroup($l, $Row) { if ($l.opt.Group) { & $l.opt.Group $Row; return }; $g = $Row.Group; Edit-Rows $l.G { $l.list.Open($g, -not $g.Open); $l.G.ItemsSource = $l.list.Rows } }
 function Invoke-FileClick($l, $e) {
     $r = Get-FileRow $e.OriginalSource; if (-not $r -or -not $l.list) { return }; $o = $e.OriginalSource; while ($o -and $o -isnot [Windows.Controls.DataGridRow]) { if ($o -is [Windows.Controls.Button]) { return }; if ($o -isnot [Windows.Media.Visual]) { break }; $o = [Windows.Media.VisualTreeHelper]::GetParent($o) }
@@ -15101,7 +17369,7 @@ function Request-Rule {
     Show-Ask "$(Plural $n 'image') $(if ($n -eq 1) { 'has' } else { 'have' }) already been sent" @("Of the $(Plural $a.Count 'image ID') that $(if ($a.Count -eq 1) { 'is' } else { 'are' }) ticked, $(N $n) already $(if ($n -eq 1) { 'has' } else { 'have' }) an image in the PACS.", 'If another image is chosen for them, it is sent with the same ID. The PACS may keep the old image, or replace it.') $(if ($b.Count) { 'Leave those as they are' } else { 'Change nothing' }) { if ($script:picks[1].Count) { Start-Pick $script:picks[1] } } -Other 'Use the rule for them too' -OtherAct { Start-Pick $script:picks[0] }
 }
 function Start-Pick($Wants, [switch]$Next) {
-    if ($send) { Show-Error 'Wait until the sending is done, or stop it first.'; return }; $to = Sub 'New image IDs'; if ($Wants[0].How -eq 'all') { if ($cfg.mode -eq 'read') { Show-Error 'Read-only does not save copies. Change the access to Hybrid first, at the top of the menu.'; return }; $e = Test-Target $to; if ($e) { Show-Error $e; return } } elseif (-not $to) { $to = [IO.Path]::Combine((Get-Home), 'New image IDs') }
+    if ($send) { Show-Error 'Wait until the sending is done, or stop it first.'; return }; $to = Sub 'New image IDs'; if ($Wants[0].How -eq 'all') { if ($cfg.mode -eq 'read') { Show-Error 'Read-only does not save copies. Change the access to Edit copies only first, at the top of the menu.'; return }; $e = Test-Target $to; if ($e) { Show-Error $e; return } } elseif (-not $to) { $to = [IO.Path]::Combine((Get-Home), 'New image IDs') }
     $prob.next = [bool]$Next; Start-Work (New-Object Dm.PickJob($cat, $state, $Wants, $to, $fixes)) { param($j)
         Write-AppLog 'info' "Same ID: a choice was made for $(Plural $j.Groups 'image ID'), $(Plural $j.Copies 'copy') with new IDs, $(N $j.Failed) failed"; if ($j.Result) { Use-Catalog $j.Result }
         if ($j.Failed) { Show-Ask 'Some choices could not be carried out' @("$(Plural $j.Failed 'file') could not be used, so $(if ($j.Failed -eq 1) { 'its' } else { 'their' }) image IDs are as before. See the log.") 'OK' $null }
@@ -15138,7 +17406,7 @@ function Request-One($Rec) {
 function Start-SideRule([string]$How) { $f = Get-SideFiles; $w = New-Object 'Collections.Generic.List[Dm.Want]'; $w.Add((New-Object Dm.Want($f[0], $How, $null, 'sent'))); Start-Pick $w }
 $ui.SideAll.Add_Click({ Start-SideRule 'all' }); $ui.SideNone.Add_Click({ Start-SideRule 'none' }); $ui.SideUndo.Add_Click({ Start-SideRule 'undo' })
 
-# ---------------------------------------------------------------- Unpack archives
+# ---------------------------------------------------------------- Unpack zipped studies
 function Test-ZipIn { $cfg.mode -eq 'open' -and $ui.ZipIn.SelectedIndex -eq 1 }
 function Update-Unpack {
     Set-AnonNote $ui.ZipAnon $anonNot $true; $far = [bool]$ui.ZipOwn.IsChecked; $ui.ZipScan.Content = "Found by the scan ($(N (Get-ProblemCount 'zip')))"; Set-Vis $ui.ZipFrom $far; Set-Path $ui.ZipPath $(if ($prob.zipFrom) { $prob.zipFrom } else { 'Not chosen yet' }); $ready = Update-ProblemList 'zip'; $l = $fileLists.zip.list; $open = $cfg.mode -eq 'open'; if (-not $open -and $ui.ZipThen.SelectedIndex) { $ui.ZipThen.SelectedIndex = 0 }; if (-not $open -and $ui.ZipIn.SelectedIndex) { $ui.ZipIn.SelectedIndex = 0 }
@@ -15273,9 +17541,9 @@ $ovCard = @{}; $ovDo = $null; $ovAltDo = $null; $ovSkip = @{}; $oldNames = @{ k 
 foreach ($t in @('Scan', 'Scan'), @('Clinics', 'Clinics'), @('Change', 'Change tags'), @('Send', 'Send'), @('Verify', 'Verify')) {
     $b = New-Object Windows.Controls.Button; $b.Style = $win.Resources['Tile']; $b.Tag = $t[0]; $b.Height = 106; $b.Margin = '0,0,8,8'; $d = New-Object Windows.Controls.DockPanel; $g = New-Object Windows.Controls.Grid; $g.Width = 44; $g.Height = 44; $g.Margin = '0,0,10,0'
     $e = @(foreach ($k in 'Line', 'Good') { $x = New-Object Windows.Shapes.Ellipse; $x.StrokeThickness = 5; $x.SetResourceReference([Windows.Shapes.Shape]::StrokeProperty, $k); [void]$g.Children.Add($x); $x }); $e[1].RenderTransformOrigin = '0.5,0.5'; $e[1].RenderTransform = New-Object Windows.Media.RotateTransform -90
-    $p = New-Object Windows.Controls.TextBlock; $p.HorizontalAlignment = 'Center'; $p.VerticalAlignment = 'Center'; $p.FontSize = 11.5; [void]$g.Children.Add($p); [void]$d.Children.Add($g)
-    $s = New-Object Windows.Controls.StackPanel; $s.Height = 82; $n = New-Object Windows.Controls.TextBlock; $n.Text = $t[1]; $n.FontWeight = 'SemiBold'; $n.VerticalAlignment = 'Center'; [void]$d.Children.Add($n); $x = New-Object Windows.Controls.TextBlock; $x.FontSize = 12.5; $x.MaxHeight = 34; $x.Margin = '0,4,0,0'; $x.TextTrimming = 'CharacterEllipsis'; [void]$s.Children.Add($d); [void]$s.Children.Add($x)
-    $b.Content = $s; $b.Add_Click({ Show-Page $this.Tag }); [void]$ui.OvSteps.Children.Add($b); $ovCard[$t[0]] = @{ b = $b; r = $e[1]; p = $p; t = $x; n = $t[1] }
+    $p = New-Object Windows.Controls.TextBlock; $p.HorizontalAlignment = 'Center'; $p.VerticalAlignment = 'Center'; $p.FontSize = 11.5; [void]$g.Children.Add($p)
+    $s = New-Object Windows.Controls.StackPanel; $s.Height = 82; $n = New-Object Windows.Controls.TextBlock; $n.Text = $t[1]; $n.FontWeight = 'SemiBold'; $n.VerticalAlignment = 'Center'; [void]$d.Children.Add($g); [void]$d.Children.Add($n); $x = New-Object Windows.Controls.TextBlock; $x.FontSize = 12.5; $x.MaxHeight = 34; $x.Margin = '0,4,0,0'; $x.TextTrimming = 'CharacterEllipsis'; [void]$s.Children.Add($d); [void]$s.Children.Add($x)
+    $b.Content = $s; $b.Add_Click({ Show-Page $this.Tag }); [void]$ui.OvSteps.Children.Add($b); $ovCard[$t[0]] = @{ b = $b; r = $e[1]; p = $p; t = $x; n = $t[1]; w = $n; g = $g }
 }
 # Part: 0-1, or below zero when it is not known. Ink: colour of the text
 function Set-Step([string]$k, [double]$Part, [string]$Text, [string]$Ink = 'Mut') {
@@ -15303,13 +17571,13 @@ function Get-NextStep {
     if (-not $cfg.mode -or -not $cfg.dicom) { return @{ t = 'Choose the DICOM folder'; d = 'The program asks what it may do with the files, and where they are.'; go = 'Start'; do = { Show-Guide 1 } } }
     if ($job -is [Dm.LoadJob]) { return @{ t = 'Opening the list of files...'; d = $cfg.dicom } }
     if (-not $cat) { if ($job -is [Dm.Scanner]) { return @{ t = 'The files are being scanned'; d = "$(N $job.Done) files read. The numbers are under Scan."; go = 'Show the scan'; do = { Show-Page 'Scan' } } }; return @{ t = 'Scan the files'; d = "Reads the files in $($cfg.dicom) and shows what is there. Nothing is changed."; go = 'Scan'; do = { Show-Page 'Scan'; Start-Scan } } }
-    if (-not $cat.Images) { $w = Get-WaitStep $false; if ($w) { return $w }; return @{ t = 'No DICOM images here'; d = "Nothing in $($cfg.dicom) can be sent."; go = 'Change folder...'; do = { Show-Page 'Scan'; Invoke-Click $ui.ScanDir }; alt = $(if ($cat.Zips) { 'Unpack archives' }); altDo = { Show-Files 'zip' } } }
+    if (-not $cat.Images) { $w = Get-WaitStep $false; if ($w) { return $w }; return @{ t = 'No DICOM images here'; d = "Nothing in $($cfg.dicom) can be sent."; go = 'Change folder...'; do = { Show-Page 'Scan'; Invoke-Click $ui.ScanDir }; alt = $(if ($cat.Zips) { 'Unpack zipped studies' }); altDo = { Show-Files 'zip' } } }
     if ($send) { return @{ t = 'Images are being sent'; d = "$(N $send.Done) of $(N $send.Total) are done$(if ($send.Failed) { ", $(N $send.Failed) could not be sent" }). You can use the other pages meanwhile."; go = 'Show the sending'; do = { Show-Page 'Send' } } }
     if (-not $a) { return @{ t = 'Counting...'; d = '' } }
-    if ($state -and $state.Hiding -eq 1) { return @{ t = 'Save the anonymised copies'; d = 'Anonymise is on, and no image is sent before the copies are saved.'; go = 'Open Change tags'; do = { Show-Anon } } }
+    if ($state -and $state.Hiding -eq 1) { $old = $fixes -and $fixes.Old; return @{ t = "Save the anonymised copies$(if ($old) { ' again' })"; d = $(if ($old) { $anonOld } else { 'Anonymise is on, and no image is sent before the copies are saved.' }); go = 'Open Change tags'; do = { Show-Anon } } }
     if ($a.Wrong) { return @{ t = "$(Plural $a.Wrong 'image') $(if ($a.Wrong -eq 1) { 'is' } else { 'are' }) missing in the PACS"; d = 'They were sent, but the PACS does not have them or has something else. Send them again. They are compared again after that.'; go = "Send $(Plural $a.Wrong 'image') again..."; do = { Start-Again }; alt = 'Show them'; altDo = { Show-Report 'missing' } } }
     if (-not $a.Sent) {
-        if ($cat.Zips -and -not $ovSkip.zip) { return @{ t = "Unpack $(Plural $cat.Zips 'archive')"; d = 'Images inside archives are not sent before they are unpacked.'; go = 'Unpack archives'; do = { Show-Files 'zip' }; alt = 'Skip'; altDo = { $ovSkip.zip = $true; Update-Page } } }
+        if ($cat.Zips -and -not $ovSkip.zip) { return @{ t = "Unpack $(Plural $cat.Zips 'archive')"; d = 'Images inside archives are not sent before they are unpacked.'; go = 'Unpack zipped studies'; do = { Show-Files 'zip' }; alt = 'Skip'; altDo = { $ovSkip.zip = $true; Update-Page } } }
         $n = Get-ToLink; if ($n -and -not $ovSkip.names) { return @{ t = "Link $(Plural $n 'clinic name')"; d = "$(if ($board.Suggestions) { 'The program suggests which ones belong together.' } else { 'They were found in the files.' }) A name that is not linked counts as a clinic of its own."; go = 'Match names'; do = { Show-Page 'Clinics' }; alt = 'Skip'; altDo = { $ovSkip.names = $true; Update-Page } } }
         $o = $oldNames.j; if ($o -and $o.Old -and -not $ovSkip.old -and $cfg.mode -ne 'read' -and -not $a.Held) { return @{ t = "$(Plural $o.Old 'image') $(if ($o.Old -eq 1) { 'has' } else { 'have' }) an old clinic name"; d = 'The names can be corrected before the images are sent. The PACS then gets the name of the clinic.'; go = 'Correct in the files...'; do = { Open-Correct }; alt = 'Skip'; altDo = { $ovSkip.old = $true; Update-Page } } }
     }
@@ -15326,8 +17594,13 @@ function Get-NextStep {
     if ($v.LeftOut) { return @{ t = 'All chosen clinics are sent'; d = "$(Plural $v.LeftOut 'image') $(if ($v.LeftOut -eq 1) { 'belongs' } else { 'belong' }) to clinics that are not ticked under Send."; go = 'Choose clinics'; do = { Show-Page 'Send' } } }
     @{ t = 'Everything is done'; d = "All images are sent and confirmed.$(if ($cat.Broken) { " $(Plural $cat.Broken 'broken file') cannot be sent." })$(if ($cat.Zips) { " $(Plural $cat.Zips 'archive') $(if ($cat.Zips -eq 1) { 'is' } else { 'are' }) not unpacked." })"; go = 'Show the report'; do = { Show-Report '' }; ok = $true }
 }
+# What runs beside the archive: PACS to PACS and Auto send. '' when nothing does
+function Get-Beside {
+    $bad = 0; $run = 0; $wait = 0; foreach ($l in $lanes.Values) { $bad += $l.Problems; if (-not $l.Paused) { if ($l.Mood -eq 'run') { $run++ } else { $wait++ } } }
+    @($(if ($job -is [Dm.RelayJob]) { "PACS to PACS $(if ($job.Paused) { 'is paused' } else { 'is running' }): $(N $job.StudiesDone) of $(Plural $job.Studies 'study') done." } elseif ($job -is [Dm.RelayRead]) { 'PACS to PACS reads the list of studies.' }), $(if ($wait) { 'Auto send waits. The reason is on its page.' } elseif ($run) { 'Auto send is running.' }), $(if ($bad) { "Auto send has $(Plural $bad 'problem')." }) | Where-Object { $_ }) -join ' '
+}
 function Update-Overview {
-    if (-not $ui.OvGrid.ItemsSource) { $ui.OvGrid.ItemsSource = $rep.Clinics }; Read-Report; Read-OldNames; $v = $rep.Last; $a = if ($v -and $cat) { $v.All }; $s = Get-NextStep; $script:ovDo = $s.do; $script:ovAltDo = $s.altDo; $ui.OvT.Text = $s.t; $ui.OvD.Text = "$($s.d)"; Set-Ink $ui.OvT $(if ($s.ok) { 'Good' } else { 'Ink' }); Set-Vis $ui.OvD ([bool]$s.d); Set-Vis $ui.OvGo ([bool]$s.go); Set-Vis $ui.OvAlt ([bool]$s.alt); if ($s.go) { $ui.OvGo.Content = $s.go }; if ($s.alt) { $ui.OvAlt.Content = $s.alt }
+    if (-not $ui.OvGrid.ItemsSource) { $ui.OvGrid.ItemsSource = $rep.Clinics }; Read-Report; Read-OldNames; $v = $rep.Last; $a = if ($v -and $cat) { $v.All }; $s = Get-NextStep; $script:ovDo = $s.do; $script:ovAltDo = $s.altDo; $ui.OvT.Text = $s.t; $ui.OvD.Text = "$($s.d) $(Get-Beside)".Trim(); Set-Ink $ui.OvT $(if ($s.ok) { 'Good' } else { 'Ink' }); Set-Vis $ui.OvD ([bool]$ui.OvD.Text); Set-Vis $ui.OvGo ([bool]$s.go); Set-Vis $ui.OvAlt ([bool]$s.alt); if ($s.go) { $ui.OvGo.Content = $s.go }; if ($s.alt) { $ui.OvAlt.Content = $s.alt }
     if ($cat) { Set-Step 'Scan' 1 $(if ($cat.Broken) { Plural $cat.Broken 'broken file' } else { Plural $cat.Images 'image' }) $(if ($cat.Broken) { 'Warn' } else { 'Mut' }) } elseif ($job -is [Dm.Scanner]) { Set-Step 'Scan' $(if ($job.Listed -and $job.Found) { [Math]::Min(0.99, $job.Done / $job.Found) } else { 0 }) "$(N $job.Done) files read" } else { Set-Step 'Scan' 0 'Not scanned yet' }
     if (-not $cat) { foreach ($k in 'Clinics', 'Change', 'Send', 'Verify') { Set-Step $k -1 'Not known yet' } } else {
         $n = Get-ToLink; if ($cfg.one) { Set-Step 'Clinics' 1 'Skipped, all in one group' } elseif (-not $nameRows.Count) { Set-Step 'Clinics' 1 'Nothing to link' } else { Set-Step 'Clinics' (($nameRows.Count - $n) / $nameRows.Count) $(if ($n) { "$(N $n) $(if ($n -eq 1) { 'name is' } else { 'names are' }) not linked" } else { "$(Plural $nameRows.Count 'name') linked" }) $(if ($n) { 'Warn' } else { 'Mut' }) }
@@ -15342,7 +17615,7 @@ function Update-Overview {
 $ui.OvGo.Add_Click({ if ($script:ovDo) { & $script:ovDo } }); $ui.OvAlt.Add_Click({ if ($script:ovAltDo) { & $script:ovAltDo } }); $ui.OvRep.Add_Click({ Show-Report '' })
 function Show-Report([string]$What) { $ui.RepTab.IsChecked = $true; Show-Page 'Verify'; if ($What -eq 'missing') { $script:repClinic = ''; $ui.RepShow.SelectedIndex = 1 } else { $ui.RepShow.SelectedIndex = 0 }; Update-Page }
 # Change tags with the clinic names ticked
-function Open-Correct { if ($cfg.mode -eq 'read') { Show-Error 'Read-only does not save copies. Change the access to Hybrid first, at the bottom of the menu.'; return }; if (-not $ui.ChClinic.IsChecked) { $ui.ChClinic.IsChecked = $true; $cfg.clinicTag = $true; $script:edit = $null; Save-Config }; Show-Page 'Change' }
+function Open-Correct { if ($cfg.mode -eq 'read') { Show-Error 'Read-only does not save copies. Change the access to Edit copies only first, at the bottom of the menu.'; return }; if (-not $ui.ChClinic.IsChecked) { $ui.ChClinic.IsChecked = $true; $cfg.clinicTag = $true; $script:edit = $null; Save-Config }; Show-Page 'Change' }
 
 # ---- the buttons of one clinic, in the overview and in the report
 $sendOnly = $null   # only this clinic or this study is sent: @{ name; clinic; names; study }
@@ -15451,7 +17724,7 @@ $ui.FiTags.Add_Click({ Open-FoundTags }); $ui.FiDir.Add_Click({ $r = $ui.FiGrid.
 $ui.FiGrid.Add_MouseDoubleClick({ $x = $_.OriginalSource; while ($x -is [Windows.Media.Visual] -and $x -isnot [Windows.Controls.DataGridRow]) { $x = [Windows.Media.VisualTreeHelper]::GetParent($x) }; if ($x -is [Windows.Controls.DataGridRow]) { Open-FoundTags } }); $ui.FiGrid.Add_PreviewKeyDown({ if ($_.Key -eq 'Return') { $_.Handled = $true; Open-FoundTags } elseif ($_.Key -eq 'Escape') { $_.Handled = $true; Close-Find; [void]$ui.TopQ.Focus() } })
 $m = New-Object Windows.Controls.ContextMenu; $ui.FiGrid.ContextMenu = $m
 $ui.FiGrid.Add_ContextMenuOpening({ $x = $_.OriginalSource; while ($x -is [Windows.Media.Visual] -and $x -isnot [Windows.Controls.DataGridRow]) { $x = [Windows.Media.VisualTreeHelper]::GetParent($x) }; if ($x -is [Windows.Controls.DataGridRow]) { $ui.FiGrid.SelectedItem = $x.Item } elseif ($_.CursorLeft -ge 0) { $_.Handled = $true; return }; $r = $ui.FiGrid.SelectedItem; if (-not $r) { $_.Handled = $true; return }
-        $m = $ui.FiGrid.ContextMenu; $m.Items.Clear(); if ($r.Far) { Add-FileMenu $m 'Open this folder...' { Open-FoundFolder } $r $ui.FiOpen.IsEnabled; return }; Add-FileMenu $m 'View and edit tags' { Open-FoundTags } $r $ui.FiTags.IsEnabled; Add-FileMenu $m 'Show in folder' { Invoke-Click $ui.FiDir } $r $ui.FiDir.IsEnabled; Add-FileMenu $m "$($ui.FiSend.Content)" { Send-Found } $r $ui.FiSend.IsEnabled; [void]$m.Items.Add((New-Object Windows.Controls.Separator)); Add-FileMenu $m 'Copy patient ID' { param($r) try { [Windows.Clipboard]::SetText("$($r.PatientId)") } catch { } } $r ([bool]$r.PatientId); Add-FileMenu $m 'Copy study UID' { param($r) try { [Windows.Clipboard]::SetText("$($r.Study)") } catch { } } $r })
+        $m = $ui.FiGrid.ContextMenu; $m.Items.Clear(); if ($r.Far) { Add-FileMenu $m 'Open this folder...' { Open-FoundFolder } $r $ui.FiOpen.IsEnabled; return }; Add-FileMenu $m 'DICOM tag editor' { Open-FoundTags } $r $ui.FiTags.IsEnabled; Add-FileMenu $m 'Show in folder' { Invoke-Click $ui.FiDir } $r $ui.FiDir.IsEnabled; Add-FileMenu $m "$($ui.FiSend.Content)" { Send-Found } $r $ui.FiSend.IsEnabled; [void]$m.Items.Add((New-Object Windows.Controls.Separator)); Add-FileMenu $m 'Copy patient ID' { param($r) try { [Windows.Clipboard]::SetText("$($r.PatientId)") } catch { } } $r ([bool]$r.PatientId); Add-FileMenu $m 'Copy study UID' { param($r) try { [Windows.Clipboard]::SetText("$($r.Study)") } catch { } } $r })
 foreach ($p in $pages) { $ui["Nav$p"].Add_Click({ if ($finding) { Close-Find } }) }
 
 # ---- keys: F5 reads the page again, and on Scan it scans. Ctrl+F goes to the search box of the page, and once more to the one at the top
@@ -15464,6 +17737,211 @@ function Invoke-PageKey($Key, $Mods) {
 }
 $win.Add_PreviewKeyDown({ if (-not $_.Handled -and ($_.Key -eq 'F5' -or $_.Key -eq 'F')) { $_.Handled = Invoke-PageKey "$($_.Key)" ([Windows.Input.Keyboard]::Modifiers) } })
 $ui.VerLink.Add_Click({ Show-Settings 'Program' })
+# ---------------------------------------------------------------- PACS to PACS: the studies of one PACS are copied to another, or saved as files
+$relay = $null; $rlEdit = $false; $rlOpened = $false; $rlPlan = New-Object Dm.RelayPlan; $rlTest = $null; $rlSums = $null; $rlTally = $null; $rlNum = @{}; $rlAct = ''; $rlTickAt = 0; $rlTo = ''; $rlFromNew = $false; $rlFail = ''; $rlJoin = $null; $rlPacs = ''; $rlDayAt = [long]0; $rlWatch = New-Object Diagnostics.Stopwatch; $rlPlan.From.Get = $true; $rlPlan.From.Port = 104
+foreach ($t in @('all', 'In the old PACS'), @('there', 'There already'), @('done', 'Copied and confirmed'), @('left', 'Not copied yet')) { $s = New-Object Windows.Controls.StackPanel; $s.Margin = '0,0,12,0'; foreach ($i in 0..2) { $x = New-Object Windows.Controls.TextBlock; [void]$s.Children.Add($x) }; $s.Children[0].Text = $t[1]; $s.Children[0].Style = $win.Resources['D']; $s.Children[1].FontSize = 20; $s.Children[1].FontWeight = 'SemiBold'; $s.Children[2].Style = $win.Resources['D']; [void]$ui.RlNums.Children.Add($s); $rlNum[$t[0]] = $s }
+New-FileList 'relay' $ui.RlPlace @(@{ h = 'Date'; b = 'Date'; w = 98; s = 'Date' }, @{ h = 'Patient'; b = 'Patient'; w = '1.1*'; s = 'Patient' }, @{ h = 'Patient ID'; b = 'PatientId'; w = 96; s = 'PatientId' }, @{ h = 'Type'; b = 'Modality'; w = 58; s = 'Modality' }, @{ h = 'Description'; b = 'Text'; w = '1.3*'; s = 'Text' }, @{ h = 'Clinic'; b = 'Clinic'; w = '1.3*'; s = 'Clinic' }, @{ h = 'Images'; b = 'Images'; w = 72; s = 'Images' }, @{ h = 'Status'; b = 'State'; w = '1.7*'; s = 'State' }) @{ Kinds = 'Not copied yet'; Search = 'Search patient, ID or description'; Changed = { $script:rlTickAt = $tickN; Update-Page }; Double = { param($r) Show-RelayStudy $r.Id }; Fill = { param($m, $r) Set-RelayMenu $m $r } }
+# The changes under Change tags that are used: rules that are on, and lists
+function Get-RelayRules { @($ruleRows | Where-Object On).Count + @($listSets.Values | Where-Object { $_.Rows.Count }).Count }
+# '' or why nothing may be copied while Anonymise is on for the DICOM folder. The engine looks too
+function Get-RelayVeil { [Dm.RelayJob]::Hidden($state, $(if ($cfg.dicom) { Get-Home } else { '' })) }
+function Get-RelayHome { [IO.Path]::Combine($DataDir, 'relay') }
+function Test-Relaying { $job -is [Dm.RelayJob] -or $job -is [Dm.RelayRead] -or $job -is [Dm.RelayLearn] }
+function Get-HostText($p) { $n = @($p.nodes | Where-Object { "$($_.host)" })[0]; if ($n) { "$($n.host) port $($n.port), AE title $($p.rae)" } else { '' } }
+function Get-Hosts($p) { @($p.nodes | Where-Object { "$($_.host)".Trim() } | ForEach-Object { "$($_.host):$($_.port)".Trim() }) -join ';' }
+function Get-RelayServers { Save-Pacs; @($cfg.servers | Where-Object { Get-Hosts $_ }) }
+
+# ---- the choices. They are kept in $rlPlan until there is a list, and then with the list
+function Add-RelayItem($Box, [string]$Text, [string]$Id) { $c = New-Object Windows.Controls.ComboBoxItem; $c.Content = $Text; $c.Tag = $Id; [void]$Box.Items.Add($c); $c }
+function Show-RelayPlan {
+    $p = $rlPlan; $f = $p.From; $had = $script:busyUi; $script:busyUi = $true; try {
+        $ui.RlFrom.Items.Clear(); $ui.RlTo.Items.Clear(); $at = $null; $to = $null
+        foreach ($s in (Get-RelayServers)) { $h = Get-Hosts $s; $a = Add-RelayItem $ui.RlFrom $s.name $s.id; if ($f.Host -and $h.Split(';')[0] -eq "$($f.Host):$($f.Port)" -and $s.rae -ceq $f.Called) { $at = $a }; $b = Add-RelayItem $ui.RlTo $s.name $s.id; if ($p.To -eq 'pacs' -and $p.Hosts -and $h -eq $p.Hosts -and $s.rae -ceq $p.ToAe) { $to = $b } }
+        $a = Add-RelayItem $ui.RlFrom 'Another PACS' ''; if ($rlFromNew -and -not $relay) { $at = $a }; if (-not $at -and ($f.Host -or -not $ui.RlFrom.Items.Count)) { $at = $a }; $ui.RlFrom.SelectedItem = $at
+        if ($p.To -eq 'pacs' -and $p.Hosts -and -not $to) { $to = Add-RelayItem $ui.RlTo $(if ($p.ToName) { $p.ToName } else { $p.Hosts }) '*' }; $b = Add-RelayItem $ui.RlTo 'Files in a folder' 'folder'; if ($p.Files) { $to = $b }; $ui.RlTo.SelectedItem = $to
+        $ui.RlHost.Text = $f.Host; $ui.RlPort.Text = "$($f.Port)"; $ui.RlAe.Text = $f.Called; $ui.RlListen.Text = "$($f.Listen)"; $ui.RlGet.SelectedIndex = [int]$f.Get; $ui.RlWay.SelectedIndex = [int]($p.Way -eq 'straight'); $ui.RlOrder.SelectedIndex = [int]$p.Oldest; $ui.RlNames.IsChecked = $p.Names; $ui.RlClinics.IsChecked = $p.ByClinic; $ui.RlRules.IsChecked = $p.Rules
+    } finally { $script:busyUi = $had }
+}
+function Read-RelayPlan {
+    if ($script:busyUi) { return }; $p = $rlPlan; $f = $p.From; $x = $ui.RlFrom.SelectedItem
+    if (-not $relay) {
+        $s = if ($x -and $x.Tag) { Get-Pacs $x.Tag }; $script:rlFromNew = [bool]($x -and -not $x.Tag)
+        if ($s) { $n = @($s.nodes | Where-Object { "$($_.host)" })[0]; $f.Host = "$($n.host)".Trim(); $k = 0; [void][int]::TryParse("$($n.port)", [ref]$k); $f.Port = $k; $f.Called = $s.rae; $f.Calling = $s.ae.Trim(); $f.Tls = [bool]$s.tls; $f.Thumb = "$($s.thumb)"; $p.FromName = $s.name; $had = $script:busyUi; $script:busyUi = $true; $ui.RlHost.Text = $f.Host; $ui.RlPort.Text = "$($f.Port)"; $ui.RlAe.Text = $f.Called; $script:busyUi = $had }
+        elseif ($x) { $k = 0; if (-not [int]::TryParse($ui.RlPort.Text, [ref]$k) -or $k -lt 1 -or $k -gt 65535) { $k = 0 }; $f.Host = $ui.RlHost.Text.Trim(); $f.Port = $k; $f.Called = $ui.RlAe.Text.Trim(); $f.Calling = $cfg.ae.Trim(); $f.Tls = $false; $f.Thumb = ''; $p.FromName = '' }
+        $x = $ui.RlTo.SelectedItem; if ($x) { if ($x.Tag -eq 'folder') { $p.To = 'folder' } elseif ($x.Tag -ne '*') { $s = Get-Pacs $x.Tag; $p.To = 'pacs'; $p.ToName = $s.name; $p.Hosts = Get-Hosts $s; $p.ToAe = $s.rae.Trim(); $p.Calling = $s.ae.Trim(); $p.Tls = [bool]$s.tls; $p.Thumb = "$($s.thumb)" } }
+    }
+    $k = 0; if (-not [int]::TryParse($ui.RlListen.Text, [ref]$k) -or $k -lt 1 -or $k -gt 65535) { $k = 0 }; $f.Listen = $k; $f.Get = $ui.RlGet.SelectedIndex -eq 1; $p.Way = @('through', 'straight')[$ui.RlWay.SelectedIndex]; $p.Oldest = $ui.RlOrder.SelectedIndex -eq 1; $p.Names = [bool]$ui.RlNames.IsChecked; $p.ByClinic = [bool]$ui.RlClinics.IsChecked; $p.Rules = [bool]$ui.RlRules.IsChecked
+    if ($relay) { $relay.SavePlan() }; Update-Page
+}
+foreach ($k in 'RlFrom', 'RlTo', 'RlWay', 'RlGet', 'RlOrder') { $ui[$k].Add_SelectionChanged({ if (-not $script:busyUi) { if ($this.Name -ne 'RlOrder') { $script:rlTest = $null }; Read-RelayPlan } }) }; foreach ($k in 'RlHost', 'RlPort', 'RlAe', 'RlListen') { $ui[$k].Add_TextChanged({ if (-not $script:busyUi) { $script:rlTest = $null; Read-RelayPlan } }) }; foreach ($k in 'RlNames', 'RlClinics', 'RlRules') { $ui[$k].Add_Click({ Read-RelayPlan }) }
+$ui.RlToGo.Add_Click({ $p = Select-Folder 'Where should the images be saved?' $rlPlan.Folder; if ($p) { $e = Test-Target $p; if ($e) { Show-Error $e } else { $rlPlan.Folder = $p; $script:rlTest = $null; if ($relay) { $relay.SavePlan() }; Update-Page } } })
+# What the engine needs to know when the work starts: speed and the clinics are set in other places
+function Use-RelayPlan { $p = $rlPlan; $t = [Math]::Max(5, $cfg.timeout); $p.From.Timeout = $t; $p.Timeout = $t; $p.From.Connections = $cfg.conn; $p.ToConnections = $cfg.conn; $p.Levels = (Get-Levels) -join ';'; $p.FileName = Get-SortName }
+function Get-RelayPlaces {
+    Save-Pacs; $x = New-Object Dm.RelayPlaces; foreach ($e in $board.Links.GetEnumerator()) { if ($e.Value) { $x.Clinic[$e.Key] = $e.Value } }
+    # A name that stands for several clinics is split by something in the image. Clinics keeps the split in $splits
+    $s = Get-Variable splits -Scope Script -ValueOnly -ErrorAction SilentlyContinue; if ($s) { foreach ($e in $s.By.GetEnumerator()) { $x.By[$e.Key] = $e.Value }; foreach ($e in $s.Links.GetEnumerator()) { if ($e.Value) { $x.Clinic[$e.Key] = $e.Value } } }; $x.Learn([IO.Path]::Combine($DataDir, 'data'))
+    $me = @($cfg.servers | Where-Object { (Get-Hosts $_) -eq $rlPlan.Hosts -and $_.rae -ceq $rlPlan.ToAe })[0]; if ($me) { foreach ($a in $me.aes) { $i = $a.LastIndexOf("`t"); if ($i -gt 0) { $x.Ae[$a.Substring(0, $i)] = $a.Substring($i + 1) } } }; $x
+}
+# '' or why the list cannot be made yet
+function Get-RelayLack {
+    $p = $rlPlan; if ($rlFail) { return $rlFail }; if ($cfg.mode -eq 'read') { return 'The list of studies is saved on this computer. Choose Edit copies only or Full access at the bottom left first.' }
+    if (-not $ui.RlFrom.SelectedItem) { return 'Choose the old PACS.' }; if (-not $ui.RlTo.SelectedItem) { return 'Choose where the images go.' }; $e = $p.Wrong(); if ($e) { return $e }; if ($p.Files) { $e = [Dm.Space]::Lost($p.Folder); if ($e) { return "The folder cannot be reached: $($p.Folder)" } }; if (-not $p.Straight -and -not $p.From.Get -and -not $p.From.Listen) { return 'Fill in a port to receive on, under More choices.' }; ''
+}
+
+# ---- the page
+function Update-Relay {
+    if (-not $rlOpened) { $script:rlOpened = $true; if ([Dm.Relay]::Exists((Get-RelayHome))) { Start-Look 'rlopen' (New-Object Dm.RelayOpen((Get-RelayHome), $null)) { param($j) if ($j.Problem) { $script:rlFail = "The saved list cannot be opened: $($j.Problem.TrimEnd('.')). Restart the program to try again."; Write-AppLog 'error' "PACS to PACS: $rlFail"; Update-Page; return }; $script:relay = $j.R; $script:rlPlan = $j.R.Plan; Show-RelayPlan; Show-RelayPick; if ($relay.Damaged) { Write-AppLog 'warn' 'PACS to PACS: the saved list was damaged'; Show-Ask 'The list was damaged' @('What could not be read is asked for again. Images that are in the new place already are not sent again.') 'OK' $null }; Update-Studies; Update-Page } } }
+    if (-not $relay -and -not $ui.RlFrom.IsDropDownOpen -and -not $ui.RlTo.IsDropDownOpen) { $k = @(Get-RelayServers | ForEach-Object { "$($_.id)|$($_.name)|$(Get-Hosts $_)|$($_.rae)" }) -join "`n"; if ($k -cne $rlTo -or -not $ui.RlTo.Items.Count) { $script:rlTo = $k; Show-RelayPlan } }
+    $set = -not $relay -or $rlEdit; Set-Vis $ui.RlSet $set; Set-Vis $ui.RlRun (-not $set); if ($set) { Update-RelaySet } else { Update-RelayRun }
+}
+function Update-RelaySet {
+    $p = $rlPlan; $f = $p.From; $on = Test-Relaying; $x = $ui.RlFrom.SelectedItem; foreach ($k in 'RlFrom', 'RlFromF', 'RlTo', 'RlToGo') { $ui[$k].IsEnabled = -not $relay }; foreach ($k in 'RlWay', 'RlMoreF') { $ui[$k].IsEnabled = -not $on }
+    $new = $x -and -not $x.Tag; Set-Vis $ui.RlFromF ([bool]$new); $ui.RlFromD.Text = if (-not $x) { 'The PACS that has the images now.' } elseif ($new) { 'The PACS that has the images now.' } else { "$($f.Host) port $($f.Port), AE title $($f.Called)" }
+    Set-Vis $ui.RlToF $p.Files; Set-Path $ui.RlToP $(if ($p.Folder) { $p.Folder } else { '(not chosen)' }); $lv = (Get-Levels) -join ', '; $ui.RlToD.Text = if (-not $ui.RlTo.SelectedItem) { 'A PACS from Settings, or a folder.' } elseif ($p.Files) { "In folders by $(if ($lv) { $lv } else { 'nothing' }), as chosen under Sort into folders." } else { "$(($p.Hosts -replace ':(\d+)', ' port $1') -replace ';', ', '), AE title $($p.ToAe)" }
+    Set-Vis $ui.RlWayP (-not $p.Files); $ui.RlWayD.Text = if ($p.Way -eq 'straight') { 'The old PACS sends to the new one. The program steers and checks. The images cannot be changed on the way.' } else { 'Each image is passed on at once. Nothing of it is saved on this computer.' }
+    Set-Vis $ui.RlGetP (-not $p.Straight); Set-Vis $ui.RlListenP (-not $f.Get); $ch = -not $p.Files -and -not $p.Straight; Set-Vis $ui.RlChP (-not $p.Files); foreach ($k in 'RlNames', 'RlClinics') { $ui[$k].IsEnabled = $ch }; $rn = Get-RelayRules; $ui.RlRules.IsEnabled = $ch -and ($rn -or $p.Rules); $ui.RlChD.Text = if ($p.Straight) { 'Only possible when the images go through this computer.' } elseif (-not $rn) { 'The old PACS keeps its images as they are. There are no changes under Change tags now.' } else { "The old PACS keeps its images as they are. $(Plural $rn 'change') under Change tags." }
+    $busy = [bool]$looks.rltest; Set-Vis $ui.RlTestP ([bool]$rlTest); if ($rlTest -and $ui.RlTestL.Tag -ne $rlTest) {
+        $ui.RlTestL.Tag = $rlTest; $ui.RlTestL.Children.Clear(); foreach ($l in $rlTest) { $k, $t = $l.Split('|', 2); $d = New-Object Windows.Controls.DockPanel; $d.Margin = '0,3'; $i = New-Object Windows.Controls.TextBlock; $i.FontFamily = 'Segoe Fluent Icons, Segoe MDL2 Assets'; $i.Margin = '0,3,10,0'; $i.Text = [string][char]$(switch ($k) { 'ok' { 0xE73E } 'warn' { 0xE7BA } 'error' { 0xE711 } default { 0xE895 } }); Set-Ink $i $(switch ($k) { 'ok' { 'Good' } 'warn' { 'Warn' } 'error' { 'Err' } default { 'Mut' } }); $b = New-Object Windows.Controls.TextBlock; $b.Text = $t; $b.TextWrapping = 'Wrap'; [void]$d.Children.Add($i); [void]$d.Children.Add($b); [void]$ui.RlTestL.Children.Add($d) }
+    }
+    $lack = Get-RelayLack; Set-Vis $ui.RlBack ([bool]$relay); Set-Vis $ui.RlList (-not $relay); $ui.RlList.IsEnabled = -not $lack -and -not $job -and -not $looks.rlopen -and -not $busy; $ui.RlTest.IsEnabled = -not $lack -and -not $busy -and -not $on; $ui.RlSetMsg.Text = if ($looks.rlopen) { 'Opening the list...' } elseif ($lack) { $lack } elseif ($relay) { '' } elseif ($job) { 'Wait until the other job is done.' } elseif (Get-RelayVeil) { 'Only the list can be read. Nothing is copied while Anonymise is on.' } else { 'Only the list is read. No image is fetched yet.' }
+}
+$ui.RlTest.Add_Click({ Use-RelayPlan; $script:rlTest = @('wait|Testing. This can take a minute...'); Start-Look 'rltest' (New-Object Dm.RelayTry $rlPlan) { param($j) $script:rlTest = @($j.Lines); foreach ($l in $j.Lines) { $k, $t = $l.Split('|', 2); Write-AppLog $(if ($k -eq 'ok') { 'info' } else { $k }) "PACS to PACS, test: $t" }; if ($rlPlan.From.Get -ne $j.Get) { $rlPlan.From.Get = $j.Get; Show-RelayPlan; if ($relay) { $relay.SavePlan() } }; Update-Page }; Update-Page })
+$ui.RlBack.Add_Click({ $script:rlEdit = $false; Update-Studies; Update-Page }); $ui.RlEdit.Add_Click({ $script:rlEdit = $true; Show-RelayPlan; Update-Page })
+function Set-RelayNum([string]$k, [string]$a, [string]$b) { $s = $rlNum[$k]; if ($s.Children[1].Text -cne $a) { $s.Children[1].Text = $a }; if ($s.Children[2].Text -cne $b) { $s.Children[2].Text = $b } }
+
+# ---- which studies. The list is made in the background
+function Update-Studies {
+    if (-not $relay) { return }; if (-not $relay.Listed -or $job -is [Dm.RelayRead]) { $script:rlSums = $null; Set-FileList 'relay' $null 'The studies are shown here when the old PACS has answered.'; return }
+    Start-Look 'rlist' (New-Object Dm.ListStudies($relay, $relay.Plan.Pick, (Get-RelayPlaces))) { param($j) $script:rlSums = $j.Sums; $script:rlTally = $j.Tallies; Set-FileList 'relay' $j.List $(if ($relay.Count) { '' } else { 'The old PACS has no studies.' }); if (-not $j.List.Rows.Count -and $relay.Count) { $l = $fileLists.relay; $l.None.Text = if ($j.List.Matching) { 'Everything here is in the new place.' } else { 'No study matches.' }; Set-Vis $l.G $false }; Update-Page }
+}
+function Get-RelayDate([string]$s) { $s = $s.Trim(); $d = [DateTime]::MinValue; if (-not $s) { return '' }; foreach ($f in 'yyyy-MM-dd', 'yyyyMMdd', 'yyyy-M-d') { if ([DateTime]::TryParseExact($s, $f, $inv, 'None', [ref]$d)) { return $d.ToString('yyyyMMdd', $inv) } }; $null }
+function Format-Some($a) { if (-not $a.Count) { 'All...' } elseif ($a.Count -eq 1) { $t = if ($a[0]) { "$($a[0])" } else { 'No name' }; if ($t.Length -gt 24) { $t = $t.Substring(0, 23) + [char]0x2026 }; "$t..." } else { "$($a.Count) chosen..." } }
+function Get-PickText {
+    $q = $relay.Plan.Pick; $l = @(); $f = { param($s) "$($s.Substring(0, 4))-$($s.Substring(4, 2))-$($s.Substring(6, 2))" }; if ($q.From -and $q.To) { $l += "$(& $f $q.From) to $(& $f $q.To)" } elseif ($q.From) { $l += "from $(& $f $q.From)" } elseif ($q.To) { $l += "until $(& $f $q.To)" }; if ($q.Text) { $l += "`"$($q.Text)`"" }
+    if ($q.Modality.Count) { $l += $q.Modality -join ', ' }; if ($q.Clinic.Count) { $l += if ($q.Clinic.Count -eq 1) { $q.Clinic[0] } else { "$($q.Clinic.Count) clinics" } }; if ($q.Station.Count) { $l += if ($q.Station.Count -eq 1) { $q.Station[0] } else { "$($q.Station.Count) stations" } }; if ($q.Ids.Count) { $l += "$(Plural $q.Ids.Count 'patient or accession number')" }; $l -join ', '
+}
+function Show-RelayPick {
+    $q = $relay.Plan.Pick; $f = { param($s) if ($s.Length -eq 8) { "$($s.Substring(0, 4))-$($s.Substring(4, 2))-$($s.Substring(6, 2))" } else { '' } }; $had = $script:busyUi; $script:busyUi = $true; try { $ui.RlD1.Text = & $f $q.From; $ui.RlD2.Text = & $f $q.To; $ui.RlText.Text = $q.Text } finally { $script:busyUi = $had }; Show-PickNames
+}
+function Show-PickNames { $q = $relay.Plan.Pick; $ui.RlMod.Content = Format-Some $q.Modality; $ui.RlClin.Content = Format-Some $q.Clinic; $ui.RlStat.Content = Format-Some $q.Station; $ui.RlIds.Content = if ($q.Ids.Count) { "$(N $q.Ids.Count) chosen..." } else { 'All...' }; $t = Get-PickText; $ui.RlPick.Header = if ($t) { "Only: $t" } else { 'All studies. Choose by date, clinic and more' }; Set-Vis $ui.RlClear $q.Any }
+function Use-RelayPick { $relay.SavePlan(); Show-PickNames; Update-Studies; Update-Page }
+foreach ($k in 'RlD1', 'RlD2', 'RlText') { $ui[$k].Add_TextChanged({ if ($script:busyUi -or -not $relay) { return }; $q = $relay.Plan.Pick; if ($this.Name -eq 'RlText') { $q.Text = $this.Text.Trim() } else { $d = Get-RelayDate $this.Text; if ($null -eq $d) { return }; if ($this.Name -eq 'RlD1') { $q.From = $d } else { $q.To = $d } }; Use-RelayPick }) }
+foreach ($k in 'RlD1', 'RlD2') { $ui[$k].Add_LostFocus({ if ($relay -and $null -eq (Get-RelayDate $this.Text)) { Show-Error 'Write the date as year-month-day, for example 2020-01-31.'; Show-RelayPick } }) }
+$ui.RlClear.Add_Click({ $relay.Plan.Pick = New-Object Dm.RelayPick; Show-RelayPick; Use-RelayPick })
+# A question with ticks: which modalities, clinics or stations
+function Show-RelayChoice([int]$What, [string]$Field, [string]$Title) {
+    if (-not $rlTally) { return }; $have = @($relay.Plan.Pick.$Field); $p = New-Object Windows.Controls.StackPanel; $all = @($rlTally[$What]); $most = 400
+    foreach ($e in ($all | Select-Object -First $most)) { $c = New-Object Windows.Controls.CheckBox; $c.Margin = '0,4,14,4'; $c.Tag = $e.Key; $t = New-Object Windows.Controls.TextBlock; $t.TextTrimming = 'CharacterEllipsis'; $t.TextWrapping = 'NoWrap'; $t.Text = "$(if ($e.Key) { $e.Key } else { 'No name' })  ($(N $e.Value))"; $c.Content = $t; $c.IsChecked = $have -ccontains $e.Key; [void]$p.Children.Add($c) }
+    $s = New-Object Windows.Controls.ScrollViewer; $s.MaxHeight = 320; $s.VerticalScrollBarVisibility = 'Auto'; $s.Content = $p; $script:rlTicks = $p; $script:rlField = $Field; $l = @($s); if ($What -eq 1 -and $relay.NoClinics) { $l = @('The old PACS did not tell the clinic of every study. Choose "Read the clinic of the studies" under More to learn it.') + $l }; if ($all.Count -gt $most) { $l += "Only the $most most common ones are shown." }
+    Show-Ask $Title $l 'Use these' { $v = @($rlTicks.Children | Where-Object { $_.IsChecked } | ForEach-Object { "$($_.Tag)" }); $relay.Plan.Pick.$rlField = [string[]]$v; Use-RelayPick } $null -Other 'All' -OtherAct { $relay.Plan.Pick.$rlField = [string[]]@(); Use-RelayPick }
+}
+$ui.RlMod.Add_Click({ Show-RelayChoice 0 'Modality' 'Which modalities?' }); $ui.RlClin.Add_Click({ Show-RelayChoice 1 'Clinic' 'Which clinics?' }); $ui.RlStat.Add_Click({ Show-RelayChoice 2 'Station' 'Which stations?' })
+$ui.RlIds.Add_Click({
+        $b = New-Object Windows.Controls.TextBox; $b.AcceptsReturn = $true; $b.Height = 200; $b.VerticalScrollBarVisibility = 'Auto'; $b.VerticalContentAlignment = 'Top'; $b.Text = $relay.Plan.Pick.Ids -join "`r`n"; [Windows.Automation.AutomationProperties]::SetName($b, 'Patient IDs or accession numbers'); $script:rlIdBox = $b
+        $f = New-Object Windows.Controls.Button; $f.Style = $win.Resources['Link']; $f.Content = 'Read them from a file...'; $f.HorizontalAlignment = 'Left'; $f.Margin = '0,6,0,0'; $f.Add_Click({ $d = New-Object Microsoft.Win32.OpenFileDialog; $d.Filter = 'Text or CSV (*.txt;*.csv)|*.txt;*.csv|All files (*.*)|*.*'; if ($d.ShowDialog($win)) { try { $rlIdBox.Text = [Dm.RelayPick]::Read([IO.File]::ReadAllText($d.FileName)) -join "`r`n" } catch { Show-Error $_.Exception.Message } } })
+        Show-Ask 'Which patients?' @('Patient IDs or accession numbers, one on each line. Paste them, or read a file.', $b, $f) 'Use these' { $relay.Plan.Pick.Ids = [Dm.RelayPick]::Read($rlIdBox.Text); Use-RelayPick } $null -Other 'All' -OtherAct { $relay.Plan.Pick.Ids = [string[]]@(); Use-RelayPick }
+    })
+
+# ---- the list and the work
+function Get-RelayHand($s) { "$(Plural $s.Ticked 'study')$(if ($s.TickedImages) { ", $(if ($s.Unknown) { 'more than ' })$(Plural $s.TickedImages 'image')" })" }
+function Update-RelayRun {
+    $r = $relay; $p = $r.Plan; $on = Test-Relaying; $s = $fileLists.relay.list; $n = $rlSums; $place = if ($p.Files) { $p.Folder } else { "$($p.ToName), $($p.Hosts), AE title $($p.ToAe)".TrimStart(',', ' ') }
+    Set-Path $ui.RlA "$(if ($p.FromName) { "$($p.FromName), " })$($p.From.Host):$($p.From.Port), AE title $($p.From.Called)"; Set-Path $ui.RlB "$place$(if ($p.Straight) { ', straight between the servers' })"
+    if ($on -and $job -isnot [Dm.RelayRead] -and $r.Listed) { $n = $script:rlSums = $r.Sums() }
+    if ($n) { $t = { param([int[]]$k) $a = [long]0; $b = [long]0; foreach ($i in $k) { $a += $n[$i]; $b += $n[8 + $i] }; , @($a, $b) }; foreach ($x in @('all', @(0, 1, 2, 3, 4, 5)), @('there', @(2)), @('done', @(3)), @('left', @(0, 1, 4, 5))) { $a = & $t $x[1]; Set-RelayNum $x[0] (N $a[0]) $(if ($x[0] -eq 'there' -and $s -and $s.Alike -and -not $on) { "$(N $s.Alike) not compared yet" } else { "$(Plural $a[1] 'image')" }) } } else { foreach ($k in 'there', 'done', 'left') { Set-RelayNum $k '-' '' }; Set-RelayNum 'all' $(if ($job -is [Dm.RelayRead] -and -not $job.Second) { N $job.Done } else { N $r.Count }) 'studies' }
+    Set-Vis $ui.RlPick ($s -and -not ($on -and $ui.Root.ActualHeight -lt 600)); Set-Vis $fileLists.relay.Bar ([bool]$s); $ui.RlPick.IsEnabled = -not $on; $fileLists.relay.G.IsEnabled = -not ($job -is [Dm.RelayRead]); $ui.RlEdit.IsEnabled = -not $on
+    $msg = ''; $go = ''; $act = ''; $bad = $false; $lack = if ($cfg.mode -eq 'read') { Get-RelayLack } elseif ($on) { '' } else { Get-RelayVeil }; $probs = if ($n) { $n[4] + $n[5] } else { 0 }
+    if ($job -is [Dm.RelayJob]) { $msg = Get-RelaySpeed } elseif ($job -is [Dm.RelayRead]) { $msg = if ($job.Second) { 'The new PACS is asked what it already has.' } else { 'No image is fetched yet. If you stop, it goes on from the same month.' } } elseif ($job -is [Dm.RelayLearn]) { $msg = 'One image of each study is asked for its clinic.' }
+    elseif ($r.Problem) { $msg = $r.Problem; $bad = $true } elseif ($lack) { $msg = $lack } elseif ($job) { $msg = 'Wait until the other job is done.' }
+    if (-not $on -and -not $r.Problem) {
+        if (-not $r.Listed -or -not $r.Compared) { $go = 'Continue the list'; $act = 'list'; if (-not $msg) { $msg = 'The list is not complete yet.' } }
+        elseif ($s) { if ($s.Ticked) { $go = "$(if ($p.Files) { 'Save' } else { 'Copy' }) $(Plural $s.Ticked 'study')..."; $act = 'go'; if (-not $msg) { $msg = "$(Get-RelayHand $s) $(if ($s.Ticked -eq 1) { 'is' } else { 'are' }) ticked.$(if ($s.Alike) { " $(N $s.Alike) $(if ($s.Alike -eq 1) { 'seems' } else { 'seem' }) to be there, and only what is missing is copied." })" } } elseif ($s.CanTickN) { if (-not $msg) { $msg = 'No study is ticked.' } } else { $go = 'Look for new studies'; $act = 'new'; if (-not $msg) { $msg = if ($probs) { '' } elseif ($p.Pick.Any) { 'Everything that you chose is in the new place.' } else { 'Everything is in the new place.' } } } }
+        if ($probs -and -not $lack) { $msg = "$msg $(Plural $probs 'study') could not be completed. The reason is in the list.".Trim() }
+    }
+    $script:rlAct = $act; Set-Vis $ui.RlGo ([bool]$go); if ($go) { $ui.RlGo.Content = $go }; $ui.RlGo.IsEnabled = -not $job -and ($cfg.mode -ne 'read') -and (-not $lack -or $act -ne 'go') -and -not $looks.rlist; Set-Vis $ui.RlTrial ($act -eq 'go' -and $n -and -not $n[3] -and $s.Ticked -gt 5); $ui.RlTrial.IsEnabled = $ui.RlGo.IsEnabled
+    if ($ui.RlMsg.Text -cne $msg) { $ui.RlMsg.Text = $msg }; Set-Ink $ui.RlMsg $(if ($bad) { 'Err' } else { 'Ink' })
+}
+function Get-RelaySpeed {
+    $j = $job; $t = @(); if ($j.InWait) { $t += $j.InWait.TrimEnd('.') } elseif ($j.In.Files -gt 0) { $t += "Fetching $(Format-Rate $j.In)" }; if ($j.OutWait) { $t += $j.OutWait.TrimEnd('.') } elseif ($j.Out.Files -gt 0) { $t += "sending $(Format-Rate $j.Out)" }; $r = ($t -join ', ') -replace 'files/s', 'images/s'; if ($r) { $r = $r.Substring(0, 1).ToUpper() + $r.Substring(1) + '.' }
+    "$(N $j.StudiesDone) of $(Plural $j.Studies 'study') done. $r".Trim()
+}
+# Called by the timer while the work is running
+function Update-RelayJob { $j = $script:job; if ($j -is [Dm.RelayJob]) { if ($j.Paused -or $j.Wait) { $rlWatch.Stop() } elseif (-not $rlWatch.IsRunning) { $rlWatch.Start() }; if ($tickN % 25 -eq 0) { Save-RelayDay $j } }; if ($tickN % 5 -eq 0 -and $page -eq 'Relay') { Update-Page; if ($tickN % 10 -eq 0 -and $fileLists.relay.list -and $j -is [Dm.RelayJob]) { $c = $fileLists.relay; $was = $c.opt.Changed; $c.list.Refresh() } } }
+function Update-RelayTicks { if ($rlTickAt -and $relay -and $tickN - $rlTickAt -ge 10) { $script:rlTickAt = 0; $relay.SaveTicks() } }
+# What was moved counts in the limit per day of the new PACS, which Send and Auto send have too
+function Save-RelayDay($j) {
+    if ($rlPacs) { $n = $j.Pace.DayBytes; $u = $n - $(if ($n -ge $rlDayAt) { $rlDayAt } else { 0 }); $script:rlDayAt = $n; $p = Get-Pacs $rlPacs; $k = @($p.nodes).Count; if ($u -le 0 -or -not $k) { return }; $l = New-Object 'long[]' $k; $e = [long][Math]::Floor($u / $k); foreach ($i in 0..($k - 1)) { $l[$i] = $e }; $l[0] += $u - $e * $k; Add-PacsUsed $rlPacs $l; foreach ($a in $cfg.auto) { if ($a.pacs -ceq $rlPacs -and $lanes[$a.id]) { $lanes[$a.id].Others($l) } }; return }
+    $v = "$(Get-Day)|$($j.Pace.DayBytes)"; if ($cfg.rlDay -ne $v -and $j.Pace.DayBytes) { $cfg.rlDay = $v; Save-Config }
+}
+function Start-RelayList([bool]$Fresh) {
+    if (-not $relay) { Use-RelayPlan; Start-Look 'rlopen' (New-Object Dm.RelayOpen((Get-RelayHome), $rlPlan)) { param($j) if ($j.Problem) { Show-Error $j.Problem; return }; $script:relay = $j.R; $script:rlPlan = $relay.Plan; $relay.SavePlan(); Show-RelayPick; Start-RelayList $true }; Update-Page; return }
+    Use-RelayPlan; $relay.SavePlan(); $script:rlEdit = $false; $j = New-Object Dm.RelayRead($relay, (Get-RelayPlaces)); $j.Fresh = $Fresh; Write-AppLog 'info' "PACS to PACS: the list of $($rlPlan.From.Host)"; $script:rlBefore = $relay.Count
+    Start-Work $j -Root '' -Done { param($j) if (-not $j.Stop) { if ($relay.Cut.Count) { Show-Ask 'The list may not be complete' @(@($relay.Cut | Select-Object -First 5) + 'The old PACS does not tell more. Compare the number of studies with what IT sees in it.') 'OK' $null } elseif ($rlBefore) { $n = $relay.Count - $rlBefore; Show-Ask 'The list is new' @($(if ($n -gt 0) { "$(Plural $n 'new study') $(if ($n -eq 1) { 'was' } else { 'were' }) found." } else { 'No new study was found. A study that has got more images is ticked again.' }), $(if ($j.Lost) { "$(Plural $j.Lost 'study') had fewer images in the new PACS than before, and $(if ($j.Lost -eq 1) { 'is' } else { 'are' }) ticked again." })) 'OK' $null } }; Update-Studies }
+    Update-Studies; Update-Page
+}
+$ui.RlList.Add_Click({ $e = if ($rlPlan.Files) { Test-Target $rlPlan.Folder }; if ($e) { Show-Error $e; return }; Start-RelayList $true })
+function Start-Relay([int]$Trial) {
+    $p = $relay.Plan; $s = $fileLists.relay.list; if (-not $s -or -not $s.Ticked) { return }; if ($send -and -not $p.Files) { Show-Error 'Images are being sent. Wait until that is done, or stop it first.'; return }
+    if (-not $p.Files) { $q = Test-SqlSend; if ($q) { Show-Error $q; return }; if ($helper) { Show-Error "This computer helps $($helper.MainName) now. Choose Leave under Several computers first."; return } }; Use-RelayPlan; $relay.SavePlan(); $relay.SaveTicks()
+    $e = Start-RelayJob $s.Chosen() $Trial ([bool]($rlJoin -and $rlJoin.IsChecked)); if ($e) { Show-Error $e }
+}
+# '' or why it did not start. Print: what was changed on the way when it was started, it must still be the same
+function Start-RelayJob([int[]]$Ids, [int]$Trial, [bool]$Join, [string]$Print = '') {
+    $p = $relay.Plan; $j = New-Object Dm.RelayJob($relay, (Get-RelayPlaces), $Ids); $j.Trial = $Trial; $j.Shared = $state; $j.Home = if ($cfg.dicom) { Get-Home } else { '' }; $j.Homes = [IO.Path]::Combine($DataDir, 'data'); $j.Sql = $sql; $j.MayJoin = $Join; if ($p.Rules -and $p.Changes) { try { $j.Rules = Get-Rules } catch { return "Change tags: $($_.Exception.Message)" } }
+    if ($Print -and $j.Print() -cne $Print) { return 'what is changed on the way, or the names of the files, is not the same as when it started. Look at Clinics, Change tags and Sort into folders, and start it on the page' }
+    # The speed and the hours are set in one place, under Settings
+    $me = if (-not $p.Files) { @($cfg.servers | Where-Object { (Get-Hosts $_) -eq $p.Hosts -and "$($_.rae)".Trim() -ceq $p.ToAe })[0] }; $script:rlPacs = if ($me) { $me.id } else { '' }; $script:rlDayAt = [long]0
+    if ($me) { $ps = 0.0; $gb = 0.0; $o1 = $false; $o2 = $false; foreach ($n in @($me.nodes | Where-Object { "$($_.host)".Trim() })) { $x = [Dm.NodeRow]::Num($n.ps); if ($x -gt 0) { $ps += $x } else { $o1 = $true }; $x = [Dm.NodeRow]::Num($n.gb); if ($x -gt 0) { $gb += $x } else { $o2 = $true }; $x = [long]0; if ("$($n.day)" -eq (Get-Day) -and [long]::TryParse("$($n.used)", [ref]$x)) { $script:rlDayAt += $x } }; $j.Pace.PerSecond = $(if ($o1) { 0 } else { $ps }); $j.Pace.GbDay = $(if ($o2) { 0 } else { $gb }); $j.Pace.DayBytes = $rlDayAt }
+    else { $n = $nodeRows[0]; $j.Pace.PerSecond = [Dm.NodeRow]::Num($n.PerSecond); $j.Pace.GbDay = [Dm.NodeRow]::Num($n.GbDay); $d = "$($cfg.rlDay)".Split('|'); if ($d.Count -eq 2 -and $d[0] -eq (Get-Day)) { $j.Pace.DayBytes = [long]$d[1] } }
+    $h = Get-Hours; if ($h) { $j.Pace.Open = [Delegate]::CreateDelegate([Func[DateTime, bool]], $h, 'Open') }
+    $rlWatch.Reset(); $rlWatch.Start(); Write-AppLog 'info' "PACS to PACS: $(if ($Trial) { 'a trial of ' })$(Plural $(if ($Trial) { [Math]::Min($Trial, $Ids.Count) } else { $Ids.Count }) 'study') from $($p.From.Host) to $(if ($p.Files) { $p.Folder } else { $p.Hosts })"
+    Start-Work $j -Root '' -Done { param($j) $rlWatch.Stop(); Save-RelayDay $j; Complete-Relay $j }; ''
+}
+# After a crash. '' when it goes on, $null when it is not known yet, or why it does not. Only what was chosen then, and never when the user must say yes to something
+function Resume-Relay($x) {
+    if ($looks.rlopen -or $looks.rlist) { return $null }; if ($rlFail) { return $rlFail }; if (-not $relay) { return 'its list could not be opened' }; $w = Get-RelayLack; if ($w) { return $w }; $p = $relay.Plan; $f = $p.From
+    if ($p.FromName -and -not @($cfg.servers | Where-Object { $_.name -ceq $p.FromName -and (Get-Hosts $_).Split(';') -contains "$($f.Host):$($f.Port)" -and $_.rae -ceq $f.Called }).Count) { return "the address or AE title of $($p.FromName) is not the same as before" }
+    if (-not $p.Files -and -not @($cfg.servers | Where-Object { (Get-Hosts $_) -eq $p.Hosts -and "$($_.rae)".Trim() -ceq $p.ToAe }).Count) { return "the address or AE title of $(if ($p.ToName) { $p.ToName } else { 'the new PACS' }) is not the same as before" }
+    if (Get-Field $x 'list') { if (-not $relay.Listed -or -not $relay.Compared) { Start-RelayList $false }; return '' }
+    if (-not $relay.Listed -or -not $relay.Compared) { return 'the list of studies is not complete' }; if (Get-RelayVeil) { return 'Anonymise is on' }
+    if (-not $p.Files) { if ($send) { return 'images are being sent' }; if ($helper) { return "this computer helps $($helper.MainName)" }; $q = Test-SqlSend; if ($q -match 'in a moment') { return $null }; if ($q) { return $q } }
+    $r = $relay.LoadRun(); if (-not $r) { return 'it is not known for certain which studies were chosen. Nothing was started' }; if ($r.Join) { return 'two patients may get the same patient ID, and that needs a yes from you' }; if (-not $r.Left.Count) { return 'everything that was chosen had been tried' }
+    Use-RelayPlan; Start-RelayJob $r.Left $r.Trial $false $r.Print
+}
+function Complete-Relay($j) {
+    Update-Studies; $bad = $j.StudiesBad; $held = $j.StudiesHeld; Write-AppLog $(if ($bad + $held) { 'warn' } else { 'info' }) "PACS to PACS: $(N $j.StudiesDone) of $(Plural $j.Studies 'study') done, $(N $bad) not complete, $(N $held) to look at"; if ($j.Stop) { return }; $f = $relay.Plan.Files
+    $l = @("$(Plural $j.StudiesDone 'study') $(if ($j.StudiesDone -eq 1) { 'is' } else { 'are' }) $(if ($f) { 'saved. The files were read back.' } else { 'complete. The new PACS was asked for every image.' })", $(if ($j.StudiesThere) { "$(N $j.StudiesThere) of them $(if ($j.StudiesThere -eq 1) { 'was' } else { 'were' }) there already." }), $(if ($j.Fatal) { $j.Fatal }), $(if ($bad) { "$(Plural $bad 'study') $(if ($bad -eq 1) { 'is' } else { 'are' }) not complete. Try again with the same button. The reason is in the list." }), $(if ($held) { "$(Plural $held 'study') $(if ($held -eq 1) { 'needs' } else { 'need' }) a decision from you. Right-click $(if ($held -eq 1) { 'it' } else { 'them' }) in the list." }))
+    if ($j.Trial -and -not $bad -and -not $held -and -not $j.Fatal) { $l += "Look at $(if ($j.Studies -eq 1) { 'it' } else { 'them' }) $(if ($f) { "in $($relay.Plan.Folder)" } else { 'in the new PACS' }) before you go on with the rest." }; Show-Ask $(if ($j.Fatal) { 'The work stopped' } elseif ($j.Trial) { 'The trial is done' } elseif ($bad + $held) { 'Not everything is copied' } else { 'Done' }) $l 'OK' $null
+}
+function Request-Relay([int]$Trial) {
+    $script:rlJoin = $null; $rn = Get-RelayRules; if ($relay.Plan.Changes -and $relay.Plan.Rules) { if (@($listSets.Values | Where-Object { $_.Rows.Count -and $_.Bad }).Count) { Show-Error 'Some rows in the list under Change tags must be solved first.'; return }; try { $r = Get-Rules } catch { Show-Error "Change tags: $($_.Exception.Message)"; return }; if (@($r | Where-Object { $_.Tag -eq 0x00100020 }).Count) { $script:rlJoin = New-Object Windows.Controls.CheckBox; $rlJoin.Content = 'Two patients may get the same patient ID'; $rlJoin.Margin = '0,2,0,12' } }
+    $p = $relay.Plan; $s = $fileLists.relay.list; $ch = @(); if ($p.Changes) { if ($p.Names) { $ch += 'the clinic names from Clinics' }; if ($p.Rules) { $ch += "$(Plural $rn 'change') from Change tags" }; if ($p.ByClinic) { $ch += 'an AE title for each clinic' } }
+    if ($p.Changes -and $p.Rules -and -not $rn) { Show-Error 'There are no changes under Change tags. Add them there, or take away the tick in Settings on this page.'; return }; $script:rlTrial = $Trial; $what = if ($Trial) { "$Trial studies of different kinds" } else { Get-RelayHand $s }
+    Show-Ask $(if ($Trial) { "Try $Trial studies?" } elseif ($p.Files) { "Save $(Plural $s.Ticked 'study') as files?" } else { "Copy $(Plural $s.Ticked 'study')?" }) @("$what $(if ($s.Ticked -eq 1) { 'is' } else { 'are' }) copied to:", $(if ($p.Files) { $p.Folder } else { "$($p.ToName) ($($p.Hosts -replace ';', ', '), AE title $($p.ToAe))" }), $(if ($ch.Count) { "On the way: $($ch -join ', ')." }), $(if ($rlJoin) { 'A change writes the patient ID. If two patients would get the same one, the images of the second are not copied, and the list says why.' }), $rlJoin, $(if ($p.Files) { 'Every file is read back before it counts as saved. Nothing is overwritten.' } else { 'A study is done when the new PACS says that it has every image.' }), $(if ($s.Alike -and -not $Trial) { "$(Plural $s.Alike 'study') $(if ($s.Alike -eq 1) { 'seems' } else { 'seem' }) to be there. $(if ($s.Alike -eq 1) { 'It is' } else { 'They are' }) compared first, and only what is missing is copied." }), 'The old PACS is not changed. You can stop at any time and go on later.') $(if ($Trial) { 'Try' } elseif ($p.Files) { 'Save' } else { 'Copy' }) { Start-Relay $rlTrial }
+}
+# In a narrow window the two buttons get their own row, because the search field of the program is beside the heading
+$ui.RlRun.Add_SizeChanged({ $n = $ui.RlRun.ActualWidth -lt 730; $d = if ($n) { 'Bottom' } else { 'Right' }; if ("$([Windows.Controls.DockPanel]::GetDock($ui.RlHeadGo))" -ne $d) { [Windows.Controls.DockPanel]::SetDock($ui.RlHeadGo, $d); $ui.RlHeadGo.Margin = if ($n) { '0,4,0,8' } else { '14,0,334,0' } }
+    [void]$win.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [Action] { $c = $fileLists.relay.G.Columns; $v = if ($ui.RlRun.ActualWidth -lt 730) { 'Collapsed' } else { 'Visible' }; if ("$($c[5].Visibility)" -ne $v) { $c[4].Visibility = $c[5].Visibility = $v; foreach ($x in $c) { if ($x.Width.IsStar) { $w = $x.Width.Value; $x.Width = 20; $x.Width = New-Object Windows.Controls.DataGridLength $w, 'Star' } } } }) })   # a narrow window has no room for the type and the description. Not during the layout: WPF would lose the other columns
+$ui.RlGo.Add_Click({ switch ($rlAct) { 'go' { Request-Relay 0 } 'list' { Start-RelayList $false } 'new' { Start-RelayList $true } } }); $ui.RlTrial.Add_Click({ Request-Relay 5 })
+
+# ---- one study, and the menus
+function Show-RelayStudy([int]$Id) {
+    $r = $relay; $l = @("$($r.DateOf($Id))  $([Dm.StudyList]::Person($r.Patient($Id)))  $($r.PatientId($Id))".Trim(), $r.Text($Id), "$($r.Said($Id))$(if ($r.Why($Id)) { ": $($r.Why($Id))" })"); $t = @($r.Troubles($Id)); $g = @($t | Group-Object Why | Sort-Object Count -Descending); if ($g.Count -gt 1 -or ($g.Count -and $g[0].Name -cne $r.Why($Id))) { foreach ($x in ($g | Select-Object -First 8)) { $l += "$(Plural $x.Count 'image'): $($x.Name)" } }; if ($g.Count -gt 8) { $l += "$($g.Count - 8) more reasons. Save the list under More to see all." }
+    if ("$($r.State($Id))" -eq 'Held') { $script:rlOne = $Id; Show-Ask 'This study needs a decision' ($l + 'Leave out: the new PACS keeps what it has, and the study counts as done. Try again: the images are fetched and compared once more.') 'Leave out' { $relay.Accept($rlOne); Update-Studies } $null -Other 'Try again' -OtherAct { $relay.Again($rlOne); Update-Studies } } else { Show-Ask 'Study' $l 'OK' $null }
+}
+function Set-RelayMenu($m, $Row) {
+    $m.Items.Clear(); $id = $Row.Id; $st = "$($relay.State($id))"; Add-FileMenu $m 'Details' { param($i) Show-RelayStudy $i } $id; Add-FileMenu $m 'Copy patient ID' { param($i) try { [Windows.Clipboard]::SetText($relay.PatientId($i)) } catch { Show-Error 'Another program is using the clipboard. Try again.' } } $id ([bool]$relay.PatientId($id)); Add-FileMenu $m 'Copy study ID' { param($i) try { [Windows.Clipboard]::SetText($relay.Uid($i)) } catch { Show-Error 'Another program is using the clipboard. Try again.' } } $id
+    [void]$m.Items.Add((New-Object Windows.Controls.Separator)); Add-FileMenu $m 'Copy it again' { param($i) $relay.Again($i); Update-Studies } $id (-not $job -and $st -in 'There', 'Done', 'Failed', 'Held'); if ($st -eq 'Held') { Add-FileMenu $m 'Leave out the images with a problem' { param($i) $relay.Accept($i); Update-Studies } $id (-not $job) }
+}
+$ui.RlMore.Add_Click({
+        $m = New-Object Windows.Controls.ContextMenu; $free = -not $job -and $cfg.mode -ne 'read'; Add-FileMenu $m 'Look for new studies' { Start-RelayList $true } $null ($free -and $relay.Listed); Add-FileMenu $m 'Read the clinic of the studies' { Request-RelayClinics } $null ($free -and $relay.Listed -and $relay.NoClinics); Add-FileMenu $m 'Try those that need a decision again' { [void]$relay.AgainHeld(); Update-Studies } $null ($free -and $rlSums -and $rlSums[5]); Add-FileMenu $m 'Save the list of what is not copied...' { Save-RelayList } $null ([bool]$rlSums -and -not $job); [void]$m.Items.Add((New-Object Windows.Controls.Separator)); Add-FileMenu $m 'Start with other places...' { Request-RelayNew } $null (-not $job)
+        $script:rlMenu = $m; $m.PlacementTarget = $this; $m.Placement = 'Bottom'; $m.IsOpen = $true
+    })
+function Request-RelayClinics { Show-Ask 'Read the clinic of the studies?' @('The old PACS did not tell the clinic in its list. One image of each study is fetched to read it. The image is not saved.', 'This can take a long time. You can stop and go on later.') 'Read' { Use-RelayPlan; Start-Work (New-Object Dm.RelayLearn $relay) -Root '' -Done { Update-Studies } } }
+function Save-RelayList { $f = Select-Save 'Not copied' 'csv'; if ($f) { $script:rlFile = $f; Start-Look 'rlsave' (New-Object Dm.RelaySave($relay, $f)) { param($j) if ($j.Problem) { Show-Error $j.Problem } else { Show-Ask 'Saved' @($rlFile, $(if (Get-RelayVeil) { 'Anonymise is on, but this list is not anonymised. It has names and patient IDs.' })) 'OK' $null } } } }
+# The old list is kept beside the new one, because it is the proof of what was moved
+function Request-RelayNew { Show-Ask 'Start with other places?' @("The list of $($relay.Plan.From.Host) is put aside in the settings folder. What has been copied stays in the new place.", 'You choose the old and the new place again.') 'Start again' { $relay.Dispose(); $script:relay = $null; $script:rlSums = $null; $script:rlTally = $null; $script:rlEdit = $false; $script:rlTickAt = 0; [IO.Directory]::Move((Get-RelayHome), "$(Get-RelayHome) $([DateTime]::Now.ToString('yyyy-MM-dd HHmmss'))"); $script:rlPlan = New-Object Dm.RelayPlan; $rlPlan.From.Get = $true; $script:rlTest = $null; $script:rlFromNew = $false; Set-FileList 'relay' $null; Show-RelayPlan; Update-Page } }
 # ---------------------------------------------------------------- repair files: what can be repaired, what cannot, what has been repaired, and images that are not complete
 $rp = @{ tab = 0; shown = ''; lists = $null; busy = $false; other = $null; dir = ''; pick = $null; kind = ''; nr = 0; btn = @() }; $ui.RpHow.SelectedIndex = 0
 $rpText = @(
@@ -15884,7 +18362,7 @@ function Update-Sort {
     $room = if ($cat -and $to -and -not $mv) { Test-Room $to $cat.Size } else { '' }; $full = $room.StartsWith('!'); $ui.SortRoom.Text = $room.TrimStart('!'); Set-Vis $ui.SortRoom ([bool]$room); Set-Ink $ui.SortRoom $(if ($full) { 'Err' } else { 'Mut' })
     $ui.SortGo.Content = if ($cat) { "$(if ($mv) { 'Move' } else { 'Copy' }) $(Plural $n 'file')" } else { if ($mv) { 'Move' } else { 'Copy' } }; $can = [bool]$cat -and $n -gt 0 -and $l.Count -gt 0 -and [bool]$to -and -not $job -and -not $send
     $ui.SortTest.IsEnabled = $can; $ui.SortGo.IsEnabled = $can -and -not $full -and $cfg.mode -ne 'read' -and (-not $mv -or $open)
-    $ui.SortMsg.Text = if (-not $cat) { Get-Need } elseif ($busy) { '' } elseif (-not $to) { 'Choose where the sorted files are saved.' } elseif ($cfg.mode -eq 'read') { 'Read-only does not save files. Choose Hybrid in the lower left corner.' } elseif ($mv -and -not $open) { 'Moving files needs Full access.' } elseif ($full) { 'Not enough space. Choose another folder.' } elseif ($send) { 'Wait until the sending is done.' } elseif ($k -and $k.Held -and -not $mv) { "$(Plural $k.Held 'file') $(if ($k.Held -eq 1) { 'waits' } else { 'wait' }) for a correction and $(if ($k.Held -eq 1) { 'is' } else { 'are' }) skipped." } else { 'A test run shows the result. No files are changed.' }
+    $ui.SortMsg.Text = if (-not $cat) { Get-Need } elseif ($busy) { '' } elseif (-not $to) { 'Choose where the sorted files are saved.' } elseif ($cfg.mode -eq 'read') { 'Read-only does not save files. Choose Edit copies only in the lower left corner.' } elseif ($mv -and -not $open) { 'Moving files needs Full access.' } elseif ($full) { 'Not enough space. Choose another folder.' } elseif ($send) { 'Wait until the sending is done.' } elseif ($k -and $k.Held -and -not $mv) { "$(Plural $k.Held 'file') $(if ($k.Held -eq 1) { 'waits' } else { 'wait' }) for a correction and $(if ($k.Held -eq 1) { 'is' } else { 'are' }) skipped." } else { 'A test run shows the result. No files are changed.' }
 }
 # The engine waits for an answer about files that are the same
 function Update-SortAsk {
@@ -15906,7 +18384,7 @@ function Complete-Sort($j) {
 }
 $ui.SortTest.Add_Click({ Start-Sort $true }); $ui.SortGo.Add_Click({ if ($ui.SortHow.SelectedIndex -eq 1 -and $cfg.mode -ne 'open') { Reset-How; Show-Error 'Moving files needs Full access. Nothing was moved.'; return }; Start-Sort $false })
 foreach ($k in @(@('SortHow', 'Copy or move the files'), @('SortDate', 'Files without a study date'), @('SortSame', 'Files that are exactly the same'), @('SortName', 'File name'), @('SortTree', 'Example of the folders'), @('SortDir', 'Change the folder for sorted files'))) { Set-Say $ui[$k[0]] $k[1] }
-# ---------------------------------------------------------------- Settings, Storage: no database, the built-in one (a file) or SQL Server. It gets the list of files, what has been sent, tags and settings
+# ---------------------------------------------------------------- Settings, Index database: no database, the built-in one (a file) or SQL Server. It gets the list of files, what has been sent, tags and settings
 # The files on this computer are always what the program works with. $sql (Dm.SqlFollow) copies them in the background, so nothing waits for the database
 $sqlDirty = $true; $sqlFix = $null; $sqlSeen = 0; $sqlLost = $false; $sqlStops = 0; $sqlShow = if ($cfg.sqlon) { [int]$cfg.sqlkind } else { 0 }; $sqlFrom = $null; $sqlOffer = ''; $sqlOfferOf = ''; $sqlSize = 0L; $sqlSizeAt = [DateTime]::MinValue;   # sqlShow: 0 none, 1 built-in, 2 SQL Server $sqlTest = $null; $sqlOk = ''; $sqlPw = 0; $sqlArch = $null; $sqlKeyBad = $false; $sqlDead = $false
 $SqlKey = [IO.Path]::Combine($DataDir, 'sql.key')
@@ -15926,7 +18404,7 @@ function Get-TagAsk { if ($cfg.sqlon -and $cfg.sqltags -and $cfg.dicom -and -not
 function New-SqlFetch([string]$Id, [string]$Path) { New-Object Dm.SqlFetch((New-SqlAt), $Id, (Get-Home $Path), $Path) }
 function Start-Sql {
     if (-not $cfg.sqlon -or $sql -or -not $state) { return }; $a = New-SqlAt; $script:sqlKeyBad = $cfg.sqlkind -eq 2 -and $cfg.sqlauth -eq 1 -and -not $a.Password
-    if ($sqlKeyBad) { Write-AppLog 'warn' 'Database: the password cannot be read here. Write it again under Settings, Storage'; return }
+    if ($sqlKeyBad) { Write-AppLog 'warn' 'Database: the password cannot be read here. Write it again under Settings, Index database'; return }
     $l = New-Object 'Collections.Generic.List[Dm.SqlPacs]'; foreach ($p in @($cfg.servers) + @($cfg.known)) { $x = New-Object Dm.SqlPacs; $x.Id = "$(Get-Field $p 'id')"; $x.Name = "$(Get-Field $p 'name')"; $x.At = "$(Get-Field $p 'at')"; if ($x.Id -and -not $l.Exists({ param($y) $y.Id -ceq $x.Id })) { $l.Add($x) } }
     try { $script:sql = New-SqlFollow $a $l } catch { $script:sqlDead = $true; Write-AppLog 'error' "Database: $($_.Exception.GetBaseException().Message)"; return }
     $sql.AllTags = [bool]$cfg.sqltags; $sql.From = $sqlFrom; $script:sqlFrom = $null; $script:sqlDirty = $true; $script:sqlSeen = 0; $script:sqlLost = $false; $script:sqlStops = 0
@@ -15954,7 +18432,7 @@ function Update-Sql {
     if (-not $sql) { if (Use-SqlHolds) { return }; if ($page -eq 'Settings' -and $sqlTest -and $ui.StStorage.IsChecked) { Update-Storage }; return }
     $x = ''; while ($sql -and $sql.Log.TryDequeue([ref]$x)) { $i = $x.IndexOf('|'); Write-AppLog $x.Substring(0, $i) $x.Substring($i + 1) }
     if ($cat -and -not [object]::ReferenceEquals($sql.Cat, $cat)) { $sql.Cat = $cat }; $sql.Busy = [bool]($job -or $send); $sql.AllTags = [bool]$cfg.sqltags
-    if ($sql.LostIt -and -not $sqlLost) { $script:sqlLost = $true; $s = Get-Sending; if ($s) { $s.Stop = $true; $s.Paused = $false }; if ($s) { Show-Ask 'Another computer has taken over this archive' @('Sending has stopped here, so no image is sent twice. Images that were on their way are finished and noted.', 'See Settings, Storage.') 'OK' $null } } elseif (-not $sql.LostIt) { $script:sqlLost = $false }
+    if ($sql.LostIt -and -not $sqlLost) { $script:sqlLost = $true; $s = Get-Sending; if ($s) { $s.Stop = $true; $s.Paused = $false }; if ($s) { Show-Ask 'Another computer has taken over this archive' @('Sending has stopped here, so no image is sent twice. Images that were on their way are finished and noted.', 'See Settings, Index database.') 'OK' $null } } elseif (-not $sql.LostIt) { $script:sqlLost = $false }
     # News that came while images are sent: some of them may be held now, sent already or get another clinic
     if ($sql.Stops -ne $sqlStops) { $script:sqlStops = $sql.Stops; $s = Get-Sending; if ($s -and -not $s.Stop) { $s.Stop = $true; $s.Paused = $false; Write-AppLog 'warn' 'Database: sending has stopped, because of news from another computer'; Show-Ask 'Sending has stopped' @($(if ($sql.Phase -eq 'wait') { "$($sql.Holder) works with this archive now." } elseif ($sql.Harm) { "$($sql.Harm)." } else { 'Another computer has sent, held or changed something in this archive. It is used here now.' }), 'Images that were on their way are finished and noted. Look at the page Send before you start again.') 'OK' $null } }
     if (-not $job -and -not $send) {
@@ -15975,10 +18453,10 @@ $sqlRulesBad = $false
 
 # ---- before anything is sent. '' when it may start
 # What sends images to a PACS now, or nothing
-function Get-Sending { if ($send) { $send } elseif ($job -is [Dm.Trial] -or ($job -is [Dm.CloneJob] -and $job.Sends)) { $job } }
+function Get-Sending { if ($send) { $send } elseif ($job -is [Dm.Trial] -or ($job -is [Dm.CloneJob] -and $job.Sends) -or ($job -is [Dm.RelayJob] -and -not $relay.Plan.Files)) { $job } }
 function Test-SqlSend {
     if ($sql -and $sql.Harm) { return "$($sql.Harm). Nothing is sent before you have chosen what to do." }; $n = if ($sql) { $sql.Stops }
-    if (Test-SqlFresh) { return 'What other computers have sent or hold in this archive has not been read from the database. Nothing is sent before that. See Settings, Storage.' }
+    if (Test-SqlFresh) { return 'What other computers have sent or hold in this archive has not been read from the database. Nothing is sent before that. See Settings, Index database.' }
     if ($cfg.dicom -and [Dm.SqlFollow]::Waits((Get-Home))) { return 'What another computer holds is taken over now. Try again in a moment.' }
     if (-not $sql) { return '' }; if ($sqlRulesBad) { return 'The corrections or split clinic names from another computer could not be read, so images could be sent wrong. See the log.' }; $h = $false; $who = $sql.MaySend([ref]$h)
     if ($h) { "$who works with this archive now, so nothing is sent from here." } elseif ($who) { 'The program is reading from the database what other computers have sent. Try again in a moment.' } else { if (-not (Get-Sending)) { $script:sqlStops = $n }; '' }
@@ -16056,7 +18534,7 @@ function Test-SqlFile { Wait-For (New-Object Dm.SqlTry (New-SqlAt 1)) 35 }
 $ui.SqStart.Add_Click({ if ($job -or $send) { return }; $e = (New-SqlAt 1).Bad(); if (-not $e) { $e = Test-SqlFile }; if ($e) { Show-Fail 'The database cannot be used' $e; return }; Set-Sql 1 })
 $ui.SqPlace.Add_Click({
         if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; $old = Get-SqlFile; $p = Select-Folder 'Where should the database file be?' ([IO.Path]::GetDirectoryName($old)); if (-not $p) { return }; $f = [IO.Path]::Combine($p, 'DICOM-Migrator.db'); if ($f -eq $old) { return }
-        if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { Show-Error 'The database cannot be in the DICOM folder. Choose another one.'; return }; $e = [Dm.SqlLite]::Place($f); if ($e) { Show-Error $e; return }
+        if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { Show-Error 'The database cannot be in the DICOM folder. Choose another one.'; return }; $e = Test-AutoClash $p; if (-not $e) { $e = [Dm.SqlLite]::Place($f) }; if ($e) { Show-Error $e; return }
         $was = $cfg.sqlfile; $from = New-SqlAt 1; $cfg.sqlfile = $f; $e = Test-SqlFile; if ($e) { $cfg.sqlfile = $was; Show-Fail 'The database cannot be used' $e; return }
         if ($cfg.sqlon -and $cfg.sqlkind -eq 1) { Save-SqlStop; Stop-Sql; $script:sqlRulesBad = $false; $script:sqlFrom = $from; $script:sqlDead = $false; Start-Sql; Write-AppLog 'info' "Database: moved to $f"; Show-Ask 'The database is in the new place' @("Everything is saved in $f from now on, and what was saved before is copied in the background.", "The old file is still in $old. Delete it when the copy is done, because it holds patient data.") 'OK' $null }; $script:sqlSizeAt = [DateTime]::MinValue; Save-Config -Now; Update-Page
     })
@@ -16073,8 +18551,8 @@ $ui.SqCopy.Add_Click({ try { [Windows.Clipboard]::SetText($ui.SqScript.Text); $u
 # Settings from a file: a database is never turned on by them, and another server has to be tested first
 function Import-Sql($Before) {
     $k = [int]$cfg.sqlkind; if ($k -lt 1 -or $k -gt 2) { $k = $cfg.sqlkind = [int]$Before.sqlkind }; $srv = [bool]@($Before.Keys | Where-Object { $_ -ne 'sqlkind' -and $_ -ne 'sqltags' -and "$($Before[$_])" -cne "$($cfg[$_])" }).Count
-    if ($cfg.sqlon) { $cfg.sqlkind = [int]$Before.sqlkind; if ($cfg.sqlkind -eq 2 -and $srv) { $script:sqlTest = $null; Set-Sql 0; $script:sqlShow = 2; Show-SqlForm; return 'The database is turned off, because the file has another server. Test it under Storage, then start using it.' }; Show-SqlForm; if ($k -ne $cfg.sqlkind) { return "The file has another choice under Storage. $(Get-SqlName) is still used here." }; return }
-    $script:sqlTest = $null; $script:sqlShow = $k; Show-SqlForm; if ($k -eq 2) { 'SQL Server is not turned on by an import. Test it under Storage first. A password is never in the file.' } elseif ($k -ne [int]$Before.sqlkind) { 'The built-in database is not turned on by an import. Start using it under Storage.' }
+    if ($cfg.sqlon) { $cfg.sqlkind = [int]$Before.sqlkind; if ($cfg.sqlkind -eq 2 -and $srv) { $script:sqlTest = $null; Set-Sql 0; $script:sqlShow = 2; Show-SqlForm; return 'The database is turned off, because the file has another server. Test it under Index database, then start using it.' }; Show-SqlForm; if ($k -ne $cfg.sqlkind) { return "The file has another choice under Index database. $(Get-SqlName) is still used here." }; return }
+    $script:sqlTest = $null; $script:sqlShow = $k; Show-SqlForm; if ($k -eq 2) { 'SQL Server is not turned on by an import. Test it under Index database first. A password is never in the file.' } elseif ($k -ne [int]$Before.sqlkind) { 'The built-in database is not turned on by an import. Start using it under Index database.' }
 }
 # ---- an archive that another computer has read
 function Show-SqlArchives { $ui.SqArchD.Text = 'Reading...'; $ui.SqArch.ItemsSource = $null; Start-Look 'sqlarch' (New-Object Dm.SqlList (New-SqlAt)) { param($j) $script:sqlArch = $j.Rows; $ui.SqArch.ItemsSource = @(foreach ($a in $j.Rows) { [pscustomobject]@{ Root = $a.Root; Id = $a.Id; Can = $a.Scanned -gt 0; About = "$(Plural $a.Images 'image') in $(Plural $a.Files 'file'), $(Size $a.Bytes)$(if ($a.Holder) { ". Used by $($a.Holder)" })$(if (-not $a.Scanned) { '. Not completely copied yet' })" } }); $ui.SqArchD.Text = if ($j.Rows.Count) { 'Open an archive here without scanning it again. This computer must be able to read the same DICOM files.' } else { 'There are no archives in the database yet.' } } }
@@ -16085,7 +18563,7 @@ function Select-SqlArchive($Row) { if ($job -or $send) { Show-Error 'Wait until 
 }
 function Select-SqlFolder { $p = Select-Folder 'Where are the DICOM files of this archive?' $sqlRow.Root; if ($p) { Open-SqlArchive $sqlRow.Id $p } }
 function Open-SqlArchive([string]$Id, [string]$Path, [switch]$Blind) {
-    if ($cfg.work -and @(Get-Clash $Path @($cfg.work)).Count) { Show-Error "The folder and the work folder $($cfg.work) are inside each other. Choose another one, or change the work folder under Settings."; return }; $e = if ($Blind) { '' } else { Test-Folder $Path ($cfg.mode -eq 'open') }; if ($e) { Show-Fail 'The folder cannot be used' "$($e.TrimEnd('.')): $Path"; return }
+    $e = Test-AutoClash $Path; if ($e) { Show-Error $e; return }; if ($cfg.work -and @(Get-Clash $Path @($cfg.work)).Count) { Show-Error "The folder and the work folder $($cfg.work) are inside each other. Choose another one, or change the work folder under Settings."; return }; $e = if ($Blind) { '' } else { Test-Folder $Path ($cfg.mode -eq 'open') }; if ($e) { Show-Fail 'The folder cannot be used' "$($e.TrimEnd('.')): $Path"; return }
     $script:sqlPath = $Path; if ($Path -eq $cfg.dicom) { Stop-Sql }
     $f = New-SqlFetch $Id $Path; $f.Blind = [bool]$Blind; Start-Work $f -Root $Path -Done { param($j) if ($j.Stop) { if (-not $sql) { Start-Sql }; return }; Write-AppLog $(if ($j.Wrong) { 'warn' } else { 'info' }) "Database: the archive $($j.Found.Root) is opened from $sqlPath. $(if ($j.Kept) { 'The list of files here was as new and is kept' } else { "$(Plural $j.Found.Files 'file'). Compared $(N $j.Checked) of them with the folder, $(N $j.Wrong) differ" })"; if ($j.Settings -and $j.SettingsOf -ne $env:COMPUTERNAME) { $script:sqlOffer = $j.Settings; $script:sqlOfferOf = $j.SettingsOf }; if ($sqlPath -eq $cfg.dicom) { Open-Data } else { Set-Dicom $sqlPath } }
 }
@@ -16146,8 +18624,9 @@ function Get-AnonKinds { if ($ui.ChAnon.IsChecked) { , [string[]]@($cfg.anon | W
 
 # From the tick until the copies are saved nothing is sent, not by Send, the trial round, other computers or Clone. That is kept with the list of the archive (State.Hide), so it is the same after a restart and for new files.
 # Copies that are saved with the same choices are enough. Without the tick it is only off when no anonymised copies are used any more
+$anonOld = 'The anonymised copies were made by an older version, which could leave a name in unusual files. Save them again. No image is sent before that.'
 function Set-Hide {
-    if (-not $state) { return }; $k = Get-AnonKinds; $m = if ($fixes) { $fixes.Mark } else { '' }; $same = $m -and (@($k | Sort-Object) -join ',') -eq (@($fixes.Kinds | Sort-Object) -join ','); $to = if ($same -or (-not $ui.ChAnon.IsChecked -and $m)) { 2 } elseif ($ui.ChAnon.IsChecked) { 1 } else { 0 }
+    if (-not $state) { return }; $k = Get-AnonKinds; $m = if ($fixes) { $fixes.Mark } else { '' }; $same = $m -and (@($k | Sort-Object) -join ',') -eq (@($fixes.Kinds | Sort-Object) -join ','); $to = if ($same -or (-not $ui.ChAnon.IsChecked -and $m)) { 2 } elseif ($fixes -and $fixes.Old) { 1 } elseif ($ui.ChAnon.IsChecked) { 1 } else { 0 }
     if ($state.Hiding -eq $to) { return }; try { $state.Hide($to, $m) } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; Write-AppLog 'error' "Anonymise: $($e.Message)"; Show-Error "This could not be saved: $($e.Message)" }; if ($state.Hiding -ne 1 -and -not $to) { $ui.ChAnon.IsChecked = $state.Hiding -gt 0 }
     Write-AppLog 'info' "Anonymise is $(@('off', 'on. Nothing is sent before the copies are saved', 'on. Only anonymised copies are sent')[$state.Hiding])"; Start-Look 'hide' (New-Object Dm.HideJob($cat, $state)) { Update-Page }
 }
@@ -16186,17 +18665,17 @@ function Update-Change {
     elseif ($any) { $msg = "Make a test run first. It changes nothing. $msg" }
     $ui.ChMsg.Text = $msg; Set-Ink $ui.ChMsg $ink; $ui.ChGo.IsEnabled = $ok -and -not $job -and -not $send; $ui.ChGo.Content = if ($over) { $(if ($ok) { "Overwrite $(Plural $edit.Changed 'file')..." } else { 'Overwrite files...' }) } elseif ($ok -and -not $edit.Changed) { 'Use the originals...' } elseif ($ok) { "Save $(if ($edit.Changed -eq 1) { '1 copy' } else { "$(N $edit.Changed) copies" })..." } else { 'Save copies...' }
     $first = if ($edit) { $ui.ChGo } else { $ui.ChTest }; $second = if ($edit) { $ui.ChTest } else { $ui.ChGo }; if ($first.Style -ne $win.Resources['Pri']) { $first.Style = $win.Resources['Pri']; $second.Style = $win.Resources[[Windows.Controls.Button]] }
-    $k = $fixes -and $fixes.Any; Set-Vis $ui.ChKept $k; if ($k) { $w = @($(if ($fixes.Rules.Count - $fixes.Last.Count) { Plural ($fixes.Rules.Count - $fixes.Last.Count) 'tag correction' }), $(if ($fixes.Clinic.Count) { Plural $fixes.Clinic.Count 'clinic name' }), $(if ($fixes.Kinds.Count) { 'anonymising' }) | Where-Object { $_ }) -join ' and '; $ui.ChKeptT.Text = "Saved for this DICOM folder: $w. New files that need them are not sent before they have them."; $ui.ChForget.IsEnabled = -not $job -and -not $send }
+    $k = $fixes -and $fixes.Any; Set-Vis $ui.ChKept $k; if ($k) { $w = @(); if ($fixes.Rules.Count - $fixes.Last.Count) { $w += Plural ($fixes.Rules.Count - $fixes.Last.Count) 'tag correction' }; if ($fixes.Clinic.Count) { $w += Plural $fixes.Clinic.Count 'clinic name' }; if ($fixes.Kinds.Count) { $w += 'anonymising' }; $ui.ChKeptT.Text = "Saved for this DICOM folder: $($w -join ' and '). New files that need them are not sent before they have them."; $ui.ChForget.IsEnabled = -not $job -and -not $send }
     $o = Sub 'Originals'; Set-Vis $ui.ChUndo ($cfg.mode -eq 'open' -and [Dm.Space]::There($o) -and -not $job); $c = if ($state) { $state.EditedCount } else { 0 }; Set-Vis $ui.ChUncopy ($c -gt 0 -and -not $read); $ui.ChUncopy.IsEnabled = -not $job -and -not $send; $ui.ChUncopy.Content = if ($c -eq 1) { 'Remove the copy...' } else { "Remove the $(N $c) copies..." }; Set-Vis $ui.ChFoot (-not $c -or $wait)
-    $ui.ChFoot.Text = if ($wait) { 'Anonymise is on. No image is sent before the anonymised copies are saved.' } else { 'You can send the files as they are. Then skip this step.' }; Set-Ink $ui.ChFoot $(if ($wait) { 'Warn' } else { 'Mut' }); $ui.ChNext.IsEnabled = -not $wait
+    $ui.ChFoot.Text = if ($wait -and $fixes -and $fixes.Old) { $anonOld } elseif ($wait) { 'Anonymise is on. No image is sent before the anonymised copies are saved.' } else { 'You can send the files as they are. Then skip this step.' }; Set-Ink $ui.ChFoot $(if ($wait) { 'Warn' } else { 'Mut' }); $ui.ChNext.IsEnabled = -not $wait
 }
 $ui.ChDir.Add_Click({ Show-Settings 'Folders' 'Change' })
 function Request-Overwrite($combo, [string]$Root = $cfg.dicom) {   # hybrid never changes originals, so it has to be allowed first
     $combo.SelectedIndex = 0; $script:ovCombo = $combo; $script:ovRoot = $Root
-    Show-Ask $(if ($Root -eq $cfg.dicom) { "Overwrite files in the DICOM folder?" } else { "Overwrite the originals?" }) @('Hybrid only changes copies. This changes the access to Full access.', "Each original is first saved in $(Sub 'Originals').", 'Do not do this if a PACS server is using the folder.') 'Allow overwriting' { $e = Test-Folder $script:ovRoot $true; if ($e) { return "!$($e.TrimEnd('.')): $script:ovRoot. $(Get-Advice $e)" }; $cfg.mode = 'open'; Save-Config; Write-AppLog 'warn' 'Access changed to Full access'; $script:ovCombo.SelectedIndex = 1; Update-Page }
+    Show-Ask $(if ($Root -eq $cfg.dicom) { "Overwrite files in the DICOM folder?" } else { "Overwrite the originals?" }) @('Edit copies only leaves the originals as they are. This changes the access to Full access.', "Each original is first saved in $(Sub 'Originals').", 'Do not do this if a PACS server is using the folder.') 'Allow overwriting' { $e = Test-Folder $script:ovRoot $true; if ($e) { return "!$($e.TrimEnd('.')): $script:ovRoot. $(Get-Advice $e)" }; $cfg.mode = 'open'; Save-Config; Write-AppLog 'warn' 'Access changed to Full access'; $script:ovCombo.SelectedIndex = 1; Update-Page }
 }
 $ui.ChHow.Add_SelectionChanged({ if ($ui.ChHow.SelectedIndex -eq 1 -and $cfg.mode -eq 'hybrid') { Request-Overwrite $ui.ChHow } else { Update-Page } })
-$ui.ChForget.Add_Click({ Show-Ask 'Forget the saved corrections?' @('Files that are found later are sent as they are.', $(if ($fixes.Kinds.Count) { 'They are not anonymised either, and the same patient cannot get the same code again.' }), 'Copies that have been made are used until the next correction. That one starts from the originals, without these.') 'Forget' { $e = Wait-For ([Dm.Away]::Keep($null, (Get-FixFile))); if ($e) { return "!$e" }; $k = $fixes.Kinds.Count; $script:fixes = $null; if ($k) { Clear-Anon }; Write-AppLog 'warn' 'The saved corrections are forgotten'; Reset-Test } })
+$ui.ChForget.Add_Click({ Show-Ask 'Forget the saved corrections?' @('Files that are found later are sent as they are.', $(if ($fixes.Kinds.Count) { 'They are not anonymised either, and the same patient cannot get the same code again.' }), $(if ($fixes.Old) { 'The anonymised copies were made by an older version and are still not sent. Save them again with Anonymise on, or choose Remove the copies.' } else { 'Copies that have been made are used until the next correction. That one starts from the originals, without these.' })) 'Forget' { $e = Wait-For ([Dm.Away]::Keep($null, (Get-FixFile))); if ($e) { return "!$e" }; $k = $fixes.Kinds.Count; $script:fixes = $null; if ($k) { Clear-Anon }; Write-AppLog 'warn' 'The saved corrections are forgotten'; Reset-Test } })
 
 # ---- the result of the test run: four numbers, and examples from every rule
 $ui.ChShow.Add_SelectionChanged({ if (-not $busyUi) { Show-Examples } }); $ui.ChQ.Add_TextChanged({ Show-Examples })
@@ -16248,7 +18727,7 @@ $ui.ChGo.Add_Click({
 
 # ---- back to the originals
 $ui.ChUncopy.Add_Click({ Start-Work (New-Object Dm.CopyCount($cat, $state)) { param($j) if ($j.Stop) { return }; $k = $j.Copies; $p = $fixes -and $fixes.Kinds.Count
-            Show-Ask $(if ($k -eq 1) { 'Remove the copy?' } else { "Remove the $(N $k) copies?" }) @('Send uses the originals again. They have not been touched.', $(if ($p) { 'The originals are not anonymised. Names and IDs are sent again.' }), $(if ($j.Sent) { "$(Plural $j.Sent 'corrected image') $(if ($j.Sent -eq 1) { 'has' } else { 'have' }) been sent already, so the PACS has the corrected values. They stay there. The originals count as not sent. If you send them, most PACS keep the corrected version." }), $(if ($j.Typed) { "What was typed in the tag editor for $(Plural $j.Typed 'image') is lost." }), $(if ($fixes -and $fixes.Any) { 'The saved corrections are forgotten, so new files are not corrected either.' }), "The files are deleted from $(Get-Copies). That cannot be undone, but the copies can be made again.") 'Remove the copies' {
+            Show-Ask $(if ($k -eq 1) { 'Remove the copy?' } else { "Remove the $(N $k) copies?" }) @("Send uses the originals again$(if (-not $p) { ', with the names and IDs they have' }). They have not been touched.", $(if ($p) { 'The originals are not anonymised. Names and IDs are sent again.' }), $(if ($j.Sent) { "$(Plural $j.Sent 'corrected image') $(if ($j.Sent -eq 1) { 'has' } else { 'have' }) been sent already, so the PACS has the corrected values. They stay there. The originals count as not sent. If you send them, most PACS keep the corrected version." }), $(if ($j.Typed) { "What was typed in the tag editor for $(Plural $j.Typed 'image') is lost." }), $(if ($fixes -and $fixes.Any) { 'The saved corrections are forgotten, so new files are not corrected either.' }), "The files are deleted from $(Get-Copies). That cannot be undone, but the copies can be made again.") 'Remove the copies' {
                 if ($cfg.mode -eq 'read') { return '!Read-only does not delete files.' }; if ($send) { return '!Stop the sending first.' }; Start-Work (New-Object Dm.UncopyJob($cat, $state, (Get-FixFile))) { param($j) $k = $fixes -and $fixes.Kinds.Count; $script:fixes = $null; if ($k) { Clear-Anon }; Write-AppLog 'warn' "Copies removed: $(N ($j.Done - $j.Left))$(if ($j.Left) { ", $(N $j.Left) left" })"; if ($j.Left -or $j.Stop) { Show-Ask $(if ($j.Stop) { 'Stopped' } else { 'Some copies are left' }) @($(if ($j.Left) { "$(Plural $j.Left 'file') in $(Get-Copies) could not be deleted. Send does not use them. See the log." }), 'Send uses the originals for all images.') 'OK' $null }; Reset-Test; Start-Work (New-Object Dm.TidyJob((Get-Copies))) { param($j) [Dm.Space]::Forget() } } } } })
 $ui.ChUndo.Add_Click({ Show-Ask 'Put the originals back?' @("Files saved in $(Sub 'Originals') are moved back to $($cfg.dicom). Changes made to them are lost.", $(if ($fixes -and $fixes.Saved) { 'The saved corrections are forgotten too.' })) 'Put back' { if ($cfg.mode -ne 'open') { return '!Needs Full access.' }; $rj = New-Object Dm.RestoreJob((Sub 'Originals'), $cfg.dicom); $rj.MayOverwrite = $cfg.mode -eq 'open'; Start-Work $rj { param($j) Write-AppLog 'info' "Originals put back: $(N $j.Done)"; if ($j.Failed) { Show-Ask 'Some originals were not put back' @("$(Plural $j.Failed 'file') could not be moved. They are still in $(Sub 'Originals'). See the log.") 'OK' $null }; if ($fixes -and $fixes.Saved -and -not (Wait-For ([Dm.Away]::Keep($null, (Get-FixFile))))) { $script:fixes = $null }; Start-Work (New-Object Dm.TidyJob((Sub 'Originals'))) { param($j) [Dm.Space]::Forget(); Start-Scan } } } })
 $ui.ChNext.Add_Click({ Show-Page 'Send' })
@@ -16441,7 +18920,7 @@ function Show-Live {
 function Use-Pacs { $p = Get-Pacs; foreach ($k in $pacsKeys) { $cfg[$k] = $p[$k] }; $cfg.pacs = $p.at; $cfg.nodes = @($p.nodes); Set-PacsAes $p; Show-Live }
 function Switch-Pacs([string]$Id) {
     if ($Id -ceq $cfg.target -or -not (Get-Pacs $Id)) { return }; if ($send -or $job) { Show-Error 'Wait until the job is done, or stop it first.'; Update-Page; return }
-    Save-Aes; Save-Pacs; $cfg.target = $Id; Use-Pacs; Save-Config; Write-AppLog 'info' "PACS: $((Get-Pacs).name)"; if ($cfg.dicom) { Open-Data }; Update-Page
+    $script:lifeTodo = $null; Save-Aes; Save-Pacs; $cfg.target = $Id; Use-Pacs; Save-Config; Write-AppLog 'info' "PACS: $((Get-Pacs).name)"; if ($cfg.dicom) { Open-Data }; Update-Page
 }
 function Test-PacsName([string]$Name) { if (-not $Name.Trim()) { 'Write a name.' } elseif ($Name.Trim().Length -gt 40) { 'Use at most 40 characters.' } elseif (@($cfg.servers | Where-Object { $_.name -eq $Name.Trim() -and $_ -ne $script:pcEdit }).Count) { 'There is a PACS with that name already.' } else { '' } }
 function Add-Pacs([string]$Name) { Save-Pacs; $p = ConvertTo-Pacs @{ id = (New-PacsId); name = $Name.Trim(); ae = $cfg.ae }; $cfg.servers = @($cfg.servers) + $p; Write-AppLog 'info' "PACS added: $($p.name)"; Switch-Pacs $p.id }
@@ -16458,6 +18937,7 @@ function Test-PacsMoved { $a = Get-PacsAt; [bool]($a -and $a -cne $cfg.pacs -and
 function Format-Pacs([string]$At) { $x = $At.Split('|'); "$($x[0]) port $($x[1])$(if ($x[2]) { ", AE title $($x[2])" })" }
 # The PACS that was used before gets its address back, and the new address gets a PACS of its own
 function Split-Pacs {
+    if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }
     $a = Get-PacsAt; $k = Find-Known $a; Save-Pacs; $old = Get-Pacs; $new = ConvertTo-Pacs $old; $id = if ($k) { "$(Get-Field $k 'id')" } else { New-PacsId }
     if ($old.sure) { $old.nodes = @($old.sure.nodes); $old.rae = $old.sure.rae } else { $x = $old.at.Split('|'); if ($x.Count -eq 3 -and @($old.nodes).Count) { $old.nodes[0].host = $x[0]; $old.nodes[0].port = $x[1]; $old.rae = $x[2] } }
     if (-not (Get-Pacs $id)) { $new.id = $id; $new.name = Get-FreeName $a.Split('|')[0] $cfg.servers; $new.thumb = ''; $new.Remove('sure'); $cfg.servers = @($cfg.servers) + $new }; $cfg.target = $id; $cfg.pacs = $a; Use-Pacs; Set-Pacs $id (Get-PacsAt); Write-AppLog 'info' "Another PACS: $((Get-Pacs).name), $(Format-Pacs $a)"; Open-Data
@@ -16465,10 +18945,10 @@ function Split-Pacs {
 # True when the address is known. Otherwise it asks, and goes on with Next when it is the same PACS
 function Confirm-Pacs([scriptblock]$Next) {
     if (-not (Test-SharedReady)) { return $false }
-    $a = Get-PacsAt; if (-not (Test-PacsMoved)) { if ($a) { Set-Pacs $cfg.target $a }; return $true }; $script:pacsNext = $Next; $k = Find-Known $a
+    $a = Get-PacsAt; if (-not (Test-PacsMoved)) { if ($a) { Set-Pacs $cfg.target $a }; return $true }; if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return $false }; $script:pacsNext = $Next; $k = Find-Known $a
     if (-not $cfg.pacs) {   # a new PACS in the list, with an address from before. Its list may belong to another PACS in the list or to one that was removed
         $p = Get-Pacs (Get-Field $k 'id'); Show-Ask 'This address has been used before' @("$(Format-Pacs $a)$(if ($p) { " is also $($p.name)" }).", 'Use the earlier list: images that were sent there are not sent again.', 'Start from zero: nothing counts as sent, so all images are sent.') 'Use the earlier list' {
-            $k = Find-Known (Get-PacsAt); $id = "$(Get-Field $k 'id')"; $me = Get-Pacs; if (Get-Pacs $id) { Switch-Pacs $id } else { Save-Pacs; $me.id = $id; Set-Pacs $id (Get-PacsAt); Open-Data }
+            if ($job -or $send) { return '!Wait until the job is done, or stop it first.' }; $k = Find-Known (Get-PacsAt); $id = "$(Get-Field $k 'id')"; $me = Get-Pacs; if (Get-Pacs $id) { Switch-Pacs $id } else { Save-Pacs; $me.id = $id; Set-Pacs $id (Get-PacsAt); Open-Data }
         } -Other 'Start from zero' -OtherAct { Set-Pacs $cfg.target (Get-PacsAt); Update-Page; if ($script:pacsNext) { & $script:pacsNext } }; return $false
     }
     Show-Ask 'Is this the same PACS?' @("Before: $(Format-Pacs $cfg.pacs)", "Now: $(Format-Pacs $a)", 'Same PACS: images that have been sent are not sent again.', $(if ($k) { 'Another PACS: this address has been used before. Its own list of sent images is used again.' } else { 'Another PACS: nothing counts as sent there, so all images are sent. Both are then in the list of PACS.' })) 'Same PACS' {
@@ -16482,7 +18962,7 @@ $titleRows = New-Object 'Collections.ObjectModel.ObservableCollection[Dm.TitleRo
 $titleView.Filter = [Predicate[object]] { param($r) $q = $ui.TiQ.Text.Trim(); -not $q -or $r.Title.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $r.Text.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
 function Get-Uses {
     Save-Pacs; $u = @{}; $many = @($cfg.servers).Count -gt 1; $add = { param($t, $what) $t = [Dm.TitleRow]::Clean($t); if ($t) { if (-not $u.ContainsKey($t)) { $u[$t] = [Collections.ArrayList]@() }; [void]$u[$t].Add($what) } }
-    foreach ($p in $cfg.servers) { $in = if ($many) { " ($($p.name))" } else { '' }; & $add $p.ae "This program$in"; & $add $p.rae "Default$in"; $c = @{}; foreach ($x in $p.aes) { $i = $x.LastIndexOf("`t"); $t = $x.Substring($i + 1); if (-not $c[$t]) { $c[$t] = @() }; $c[$t] += $x.Substring(0, $i) }; foreach ($t in $c.Keys) { $n = $c[$t]; $k = [Dm.TitleRow]::Clean($t); if ($k) { $h = $u[$k]; if (-not $h) { $h = $u[$k] = [Collections.ArrayList]@() }; [void]$h.Add($(if ($n.Count -eq 1) { $n[0] + $in } else { "$($n.Count) clinics$in" })) } } }; $u
+    foreach ($p in $cfg.servers) { $in = if ($many) { " ($($p.name))" } else { '' }; & $add $p.ae "This program$in"; & $add $p.rae "Default$in"; $c = @{}; foreach ($x in $p.aes) { $i = $x.LastIndexOf("`t"); $t = $x.Substring($i + 1); if (-not $c[$t]) { $c[$t] = @() }; $c[$t] += $x.Substring(0, $i) }; foreach ($t in $c.Keys) { $n = $c[$t]; $k = [Dm.TitleRow]::Clean($t); if ($k) { $h = $u[$k]; if (-not $h) { $h = $u[$k] = [Collections.ArrayList]@() }; [void]$h.Add($(if ($n.Count -eq 1) { $n[0] + $in } else { "$($n.Count) clinics$in" })) } } }; foreach ($a in $cfg.auto) { if ($a) { & $add "$(Get-Field $a 'ae')" 'Auto send'; & $add "$(Get-Field $a 'rae')" 'Auto send' } }; $u
 }
 function Get-TitleOf($x) { [Dm.TitleRow]::Clean("$(Get-Field $x 'a')") }
 # A title that is written somewhere else joins the list by itself
@@ -16497,7 +18977,7 @@ function Show-Titles {
 }
 # Changes it everywhere: in every PACS, for every clinic, and in the list
 function Rename-Title([string]$Old, [string]$New) {
-    Save-Pacs; foreach ($p in $cfg.servers) { foreach ($k in 'ae', 'rae') { if ([Dm.TitleRow]::Clean($p[$k]) -ceq $Old) { $p[$k] = $New } }; $p.aes = @(foreach ($x in $p.aes) { if ($x.EndsWith("`t$Old", [StringComparison]::Ordinal)) { $x.Substring(0, $x.Length - $Old.Length) + $New } else { $x } }) }
+    Save-Pacs; foreach ($p in $cfg.servers) { foreach ($k in 'ae', 'rae') { if ([Dm.TitleRow]::Clean($p[$k]) -ceq $Old) { $p[$k] = $New } }; $p.aes = @(foreach ($x in $p.aes) { if ($x.EndsWith("`t$Old", [StringComparison]::Ordinal)) { $x.Substring(0, $x.Length - $Old.Length) + $New } else { $x } }) }; foreach ($a in $cfg.auto) { if ($a -is [hashtable]) { foreach ($k in 'ae', 'rae') { if ([Dm.TitleRow]::Clean($a[$k]) -ceq $Old) { $a[$k] = $New } } } }
     $text = @{}; foreach ($x in $cfg.aelist) { $text[(Get-TitleOf $x)] = "$(Get-Field $x 'd')" }; $done = $false; $cfg.aelist = @(foreach ($x in $cfg.aelist) { $t = Get-TitleOf $x; if ($t -ceq $Old -or $t -ceq $New) { if (-not $done) { $done = $true; @{ a = $New; d = $(if ($text[$New]) { $text[$New] } else { $text[$Old] }) } } } else { $x } })
     Use-Pacs; Save-Config; Write-AppLog 'info' "AE title $Old is now $New"; Update-Page
 }
@@ -16527,7 +19007,7 @@ $parts = [ordered]@{
     tags    = @{ n = 'Changes of tags'; k = @() }
     sort    = @{ n = 'Sorting'; k = @('levels', 'sortname', 'sorts', 'sortdate', 'sortsame') }
     speed   = @{ n = 'Speed and sending'; k = @('files', 'conn', 'low', 'timeout', 'retries', 'hours', 'hourFrom', 'hourTo', 'hourWeek', 'full') }
-    storage = @{ n = 'Storage'; k = @('sqlkind', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust') }
+    storage = @{ n = 'Index database'; k = @('sqlkind', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust') }
     log     = @{ n = 'How long the log is kept'; k = @('logkeep') }
     update  = @{ n = 'Where updates come from'; k = @('upd', 'updauto') }
 }
@@ -16607,9 +19087,10 @@ function Merge-Import($f, [string[]]$Keys, [bool]$Replace) {
         if ($k -eq 'sort' -and -not $Replace) { $names = @($cfg.sorts | ForEach-Object { "$_".Split("`t")[0] }); $cfg.sorts = @($cfg.sorts) + @($before.sorts | Where-Object { $names -notcontains "$_".Split("`t")[0] }) }
         if ($k -eq 'storage') { $say += @(Import-Sql $before) }
         if ($k -eq 'access') {
-            if ($cfg.mode -eq 'open' -and $before.mode -ne 'open') { $cfg.mode = 'hybrid'; $say += 'Full access is not imported. The access is Hybrid until you choose something else here.' }
+            if ($cfg.mode -eq 'open' -and $before.mode -ne 'open') { $cfg.mode = 'hybrid'; $say += 'Full access is not imported. The access is Edit copies only until you choose something else here.' }
             if ($cfg.work -and $cfg.dicom -and @(Get-Clash $cfg.work @($cfg.dicom)).Count) { foreach ($n in $before.Keys) { $cfg[$n] = $before[$n] }; $say += 'Access and folders were not changed: the work folder and the DICOM folder in the file are inside each other.' }
-            foreach ($n in 'copies', 'originals', 'sorted', 'unpacked', 'moved', 'repaired', 'pictures', 'export', 'logdir') { if ($cfg[$n] -and $cfg.dicom -and $cfg[$n] -ne $before[$n] -and @(Get-Clash $cfg[$n] @($cfg.dicom)).Count) { $cfg[$n] = ''; $say += 'A folder of its own was left out, because it is inside the DICOM folder.' } }
+            foreach ($n in 'work', 'dicom') { $e = if ($cfg[$n] -and $cfg[$n] -ne $before[$n]) { Test-AutoClash $cfg[$n] }; if ($e) { foreach ($q in $before.Keys) { $cfg[$q] = $before[$q] }; $say += "Access and folders were not changed. $e"; break } }
+            foreach ($n in 'copies', 'originals', 'sorted', 'unpacked', 'moved', 'repaired', 'pictures', 'export', 'logdir') { if ($cfg[$n] -and $cfg[$n] -ne $before[$n] -and (Test-AutoClash $cfg[$n])) { $cfg[$n] = ''; $say += 'A folder of its own was left out, because Auto send uses it.' }; if ($cfg[$n] -and $cfg.dicom -and $cfg[$n] -ne $before[$n] -and @(Get-Clash $cfg[$n] @($cfg.dicom)).Count) { $cfg[$n] = ''; $say += 'A folder of its own was left out, because it is inside the DICOM folder.' } }
             if ($cfg.logdir -ne $before.logdir) { Set-LogPlace $cfg.logdir }
         }
     }
@@ -16651,7 +19132,7 @@ function Import-Parts($f, [string[]]$Keys, [bool]$Replace, [string]$From) {
 # Everything becomes as it was. What has been sent, and where, is never taken back
 function Restore-Past([string]$File) {
     $o = [IO.File]::ReadAllText($File) | ConvertFrom-Json; if ($o -isnot [Management.Automation.PSCustomObject]) { throw 'The file has no settings.' }; Save-Step 'Restored earlier settings'; $day = @{}; foreach ($p in $cfg.servers) { foreach ($n in $p.nodes) { $day["$($p.id) $($n.host) $($n.port)"] = $n } }; $log = $cfg.logdir
-    foreach ($k in @($cfg.Keys)) { if ('win', 'max', 'known', 'ps7', 'menu', 'team', 'teamdir', 'teamat', 'teamjob', 'clDay', 'shared', 'sqlon', 'sqlkind', 'sqlfile', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust' -contains $k) { continue }; $cfg[$k] = $cfgNew[$k]; $v = Get-Field $o $k; if ($null -ne $v) { Set-Value $k $v } }; $ids = @($cfg.known | ForEach-Object { "$(Get-Field $_ 'id')" }); $cfg.known = @($cfg.known) + @((Get-Field $o 'known') | Where-Object { $_ -and $ids -notcontains "$(Get-Field $_ 'id')" }); Limit-Config; Read-Lists; Read-Servers
+    foreach ($k in @($cfg.Keys)) { if ('win', 'max', 'known', 'ps7', 'menu', 'team', 'teamdir', 'teamat', 'teamjob', 'clDay', 'rlDay', 'auto', 'crash', 'shared', 'sqlon', 'sqlkind', 'sqlfile', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust' -contains $k) { continue }; $cfg[$k] = $cfgNew[$k]; $v = Get-Field $o $k; if ($null -ne $v) { Set-Value $k $v } }; $ids = @($cfg.known | ForEach-Object { "$(Get-Field $_ 'id')" }); $cfg.known = @($cfg.known) + @((Get-Field $o 'known') | Where-Object { $_ -and $ids -notcontains "$(Get-Field $_ 'id')" }); Limit-Config; Read-Lists; Read-Servers
     foreach ($p in $cfg.servers) { foreach ($n in $p.nodes) { $x = $day["$($p.id) $($n.host) $($n.port)"]; if ($x) { $n.day = $x.day; $n.used = $x.used } } }; $cfg.nodes = @((Get-Pacs).nodes); if ($cfg.logdir -ne $log) { Set-LogPlace $cfg.logdir }; $script:marks = Get-Marks; Use-Config $true; Save-Config -Now; Write-AppLog 'info' "Earlier settings restored: $([IO.Path]::GetFileNameWithoutExtension($File))"
 }
 # Letters outside ASCII are written as numbers, because the program file has only ASCII
@@ -16672,20 +19153,20 @@ function Update-SetPage {
 }
 
 # ---- Folders
-$heavy = 'copies', 'originals', 'sorted', 'unpacked', 'repaired'; $placeRows = [Dm.PlaceRow[]]@(foreach ($x in @('copies', 'Copies', 'Corrected copies. Send uses them'), @('originals', 'Originals', 'Saved before a file is overwritten'), @('sorted', 'Sorted', 'Sorted files'), @('unpacked', 'Unpacked', 'Files from archives'), @('repaired', 'Repaired', 'Files from Repair files. Send uses them'), @('pictures', 'Pictures', 'Images and films from Convert to images'), @('export', 'Export', 'Lists and reports'), @('logdir', 'Log', 'What the program has done')) { $r = New-Object Dm.PlaceRow; $r.Key = $x[0]; $r.Name = $x[1]; $r.About = $x[2]; $r }); $ui.PlaceList.ItemsSource = $placeRows
+$heavy = 'copies', 'originals', 'sorted', 'unpacked', 'repaired'; $placeRows = [Dm.PlaceRow[]]@(foreach ($x in @('copies', 'Copies', 'Corrected copies. Send uses them'), @('originals', 'Originals', 'Saved before a file is overwritten'), @('sorted', 'Sorted', 'Sorted files'), @('unpacked', 'Unpacked', 'Files from archives'), @('repaired', 'Repaired', 'Files from Repair files. Send uses them'), @('pictures', 'Pictures', 'Images and films from DICOM to image/video'), @('export', 'Export', 'Lists and reports'), @('logdir', 'Log', 'What the program has done')) { $r = New-Object Dm.PlaceRow; $r.Key = $x[0]; $r.Name = $x[1]; $r.About = $x[2]; $r }); $ui.PlaceList.ItemsSource = $placeRows
 function Get-Place([string]$k) { if ($cfg[$k]) { $cfg[$k] } else { switch ($k) { 'logdir' { [IO.Path]::Combine($DataDir, 'log') } 'copies' { Sub 'Copies' } 'originals' { Sub 'Originals' } 'sorted' { Sub 'Sorted' } 'unpacked' { Sub 'Unpacked' } 'repaired' { Sub 'Repaired' } 'pictures' { Sub 'Pictures' } 'export' { Sub 'Export' } } } }
 # Where a list is saved from the start
 function Get-ExportDir { $p = Get-Place 'export'; if ($p -and ($cfg.export -or [Dm.Space]::There($cfg.work))) { try { [void][IO.Directory]::CreateDirectory($p); return $p } catch { } }; if ($cfg.work -and [Dm.Space]::There($cfg.work)) { $cfg.work } else { '' } }
 function Get-PathRoom([double]$Taken) { if (-not $script:pathWide) { $t = New-Object Windows.Controls.TextBlock; $t.Style = $win.Resources['Path']; $t.Text = 'm' * 100; $t.Measure((New-Object Windows.Size([double]::PositiveInfinity, 100))); $script:pathWide = $t.DesiredSize.Width / 100 }; [int][Math]::Max(20, [Math]::Floor(($ui.PSettings.ActualWidth - $Taken) / $script:pathWide)) }
 function Update-Places {
-    $ui.SetMode.Text = @{ read = 'Read-only'; hybrid = 'Hybrid'; open = 'Full access'; '' = 'Not chosen yet' }[$cfg.mode]; $n = Get-PathRoom 380; $ui.SetDirs.Text = "DICOM folder: $([Dm.Many]::Short("$($cfg.dicom)", $n))$(if ($cfg.work) { "`nRoot folder for what is saved: $([Dm.Many]::Short($cfg.work, $n))" })"; $ui.SetDirs.ToolTip = "$($cfg.dicom)`n$($cfg.work)"
+    $ui.SetMode.Text = @{ read = 'Read-only'; hybrid = 'Edit copies only'; open = 'Full access'; '' = 'Not chosen yet' }[$cfg.mode]; $n = Get-PathRoom 380; $ui.SetDirs.Text = "DICOM folder: $([Dm.Many]::Short("$($cfg.dicom)", $n))$(if ($cfg.work) { "`nRoot folder for what is saved: $([Dm.Many]::Short($cfg.work, $n))" })"; $ui.SetDirs.ToolTip = "$($cfg.dicom)`n$($cfg.work)"
     foreach ($r in $placeRows) { $p = Get-Place $r.Key; $r.Own = [bool]$cfg[$r.Key]; $r.Full = $p; $r.Tip = $(if ($p) { $p } else { $null }); $r.Path = if ($p) { [Dm.Many]::Short($p, (Get-PathRoom $(if ($r.Own) { 330 } else { 165 }))) } elseif ($r.Key -eq 'export') { 'You choose a folder when you save a list' } else { 'Not used in Read-only' }; $r.Can = -not $send -and -not $job -and ([bool]$cfg.work -or 'export', 'logdir' -contains $r.Key) }
     $ui.SetKeep.SelectedIndex = @{ 0 = 0; 12 = 1; 3 = 2; 1 = 3 }[[int]$cfg.logkeep]; $ui.SetKeepD.Text = if ($cfg.logkeep) { 'There is one file for each month. Whole months that are older are deleted when the program starts.' } else { 'One small file for each month. Nothing is deleted.' }
 }
 # '' when the folder may be used. The disk is asked, so a link, a share or another drive letter to the DICOM folder is found too
 function Test-Place([string]$k, [string]$p) {
     if ($p -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { return 'Choose a whole path, for example D:\Copies.' }
-    if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { return 'The folder and the DICOM folder are inside each other. Choose another one.' }
+    if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { return 'The folder and the DICOM folder are inside each other. Choose another one.' }; $e = Test-AutoClash $p; if ($e) { return $e }
     if ($heavy -contains $k) { $o = @($heavy | Where-Object { $_ -ne $k -and (Get-Place $_) }); $l = @($o | ForEach-Object { Get-Place $_ }); if ($l.Count) { $hit = @(Get-Clash $p $l); if ($hit.Count) { $x = $o[$hit[0]]; return "The folder is also used for $(@($placeRows | Where-Object { $_.Key -eq $x })[0].Name). Files with the same name would meet there. Choose another one." } } }
     $e = Wait-For ([Dm.Away]::Write($p, "$($cfg.dicom)", $false)); if ($e.StartsWith('?')) { $e.Substring(1) } elseif ($e) { "The program cannot write in $p. $($e.TrimEnd('.')). $(Get-Advice $e)" } else { '' }
 }
@@ -16786,7 +19267,7 @@ function Set-Link([string]$File, [string]$To, [bool]$On) {
 function Install-Program([string]$Dir, [bool]$Desk, [bool]$Menu) {
     $i = Get-Install; $to = [IO.Path]::Combine($Dir, 'DICOM-Migrator.ps1'); $links = @{ desk = [IO.Path]::Combine($setup.desk, 'DICOM Migrator.lnk'); menu = [IO.Path]::Combine($setup.menu, 'DICOM Migrator.lnk') }; $from = if ($i -and -not (Test-Newer $AppVersion $i.version)) { $i.to } else { $ScriptPath }
     [Dm.Setup]::Put($from, [Dm.Setup]::ShaOf($from), $to); [Dm.Saver]::Write($setup.file, (@{ program = $to } | ConvertTo-Json)); if ($i -and $i.to -ne $to) { foreach ($f in $i.to, [Dm.Setup]::PreviousOf($i.to)) { if ($f -ne $ScriptPath) { [void][Dm.Win]::Delete($f) } }; foreach ($k in 'desk', 'menu') { Set-Link $links[$k] $i.to $false }; if ($i.dir -ne $DataDir) { try { [IO.Directory]::Delete($i.dir) } catch { } } }
-    Set-Link $links.desk $to $Desk; Set-Link $links.menu $to $Menu; Write-AppLog 'info' "Installed in $Dir"
+    Set-Link $links.desk $to $Desk; Set-Link $links.menu $to $Menu; if ((Test-StartMine -Data) -and $cfg.mode -ne 'read') { Set-StartWin $true }; Write-AppLog 'info' "Installed in $Dir"
 }
 function Test-Newer([string]$a, [string]$b) { $x = [Dm.Setup]::Parse($a); $y = [Dm.Setup]::Parse($b); $x -and (-not $y -or $x.CompareTo($y) -gt 0) }
 $inst = $null; $instSeen = $false
@@ -16797,7 +19278,7 @@ function Update-Install([switch]$Again) {
     $ui.InGo.Content = if (-not $i) { 'Install...' } elseif ($new) { "Update to $AppVersion..." } elseif ($ch) { 'Save changes...' } else { 'Installed, no changes' }; $ui.InGo.IsEnabled = ($ch -or $new) -and -not $job -and -not $send
 }
 $ui.InDesk.Add_Click({ Update-Install }); $ui.InMenu.Add_Click({ Update-Install })
-$ui.InDir.Add_Click({ $p = Select-Folder 'Where should the program be?' $setup.dir; if (-not $p) { return }; if ([IO.Path]::GetFileName($p) -ne 'DICOM Migrator') { $p = [Dm.Win]::Join($p, 'DICOM Migrator') }; if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { Show-Error 'The program cannot be in the DICOM folder. Choose another one.'; return }; $setup.dir = $p; Update-Install })
+$ui.InDir.Add_Click({ $p = Select-Folder 'Where should the program be?' $setup.dir; if (-not $p) { return }; if ([IO.Path]::GetFileName($p) -ne 'DICOM Migrator') { $p = [Dm.Win]::Join($p, 'DICOM Migrator') }; if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { Show-Error 'The program cannot be in the DICOM folder. Choose another one.'; return }; $e = Test-AutoClash $p; if ($e) { Show-Error $e; return }; $setup.dir = $p; Update-Install })
 $ui.InGo.Add_Click({
         if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; $k = @($(if ($ui.InDesk.IsChecked) { 'an icon on the desktop' }), $(if ($ui.InMenu.IsChecked) { 'one in the Start menu' }) | Where-Object { $_ }) -join ' and '
         Show-Ask "$("$($ui.InGo.Content)".TrimEnd('.'))?" @("The program is saved in $($setup.dir)$(if ($k) { ", with $k" }).", 'Settings and what has been sent stay as they are.') "$(("$($ui.InGo.Content)".TrimEnd('.') -split ' ')[0])" { try { Install-Program $setup.dir ([bool]$ui.InDesk.IsChecked) ([bool]$ui.InMenu.IsChecked) } catch { return "!$($_.Exception.GetBaseException().Message)" }; Update-Install -Again; Update-Page }
@@ -16834,7 +19315,7 @@ function Save-Source { $t = $ui.UpSrc.Text.Trim().Trim('"'); if ($t -eq $cfg.upd
 $ui.UpSrc.Add_LostFocus({ Save-Source }); $ui.UpSrc.Add_KeyDown({ if ($_.Key -eq 'Return') { $_.Handled = $true; Save-Source; Start-UpdateLook $false } }); $ui.UpDir.Add_Click({ $p = Select-Folder 'Folder with new versions' $cfg.upd; if ($p) { $ui.UpSrc.Text = $p; Save-Source } }); $ui.UpAuto.Add_Click({ $cfg.updauto = [bool]$ui.UpAuto.IsChecked; Save-Config })
 $ui.UpBack.Add_Click({ if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; $to = Get-ProgramFile; Show-Ask "Go back to $([Dm.Setup]::VersionOf([Dm.Setup]::PreviousOf($to)))?" @('The program restarts. The version you have now is kept, so you can change back.') 'Go back' { $to = Get-ProgramFile; try { [Dm.Setup]::Back($to) } catch { return "!$($_.Exception.GetBaseException().Message)" }; Write-AppLog 'info' "Went back from $AppVersion to $([Dm.Setup]::VersionOf($to))"; $script:ScriptPath = $to; Restart-Program } })
 function Update-Program {
-    Update-Install; $busy = [bool]$script:upJob; $ui.UpT.Text = if ($upText) { $upText } else { 'The program is never updated by itself.' }; $ui.UpGo.Content = if ($upFound) { "Update to $($upFound.Version)..." } else { 'Check for updates' }; $ui.UpGo.Style = $win.Resources[$(if ($upFound) { 'Pri' } else { [Windows.Controls.Button] })]; $ui.UpGo.IsEnabled = -not $busy; $ui.UpFile.IsEnabled = -not $busy -and -not $job -and -not $send
+    Update-Install; Update-Starting; $busy = [bool]$script:upJob; $ui.UpT.Text = if ($upText) { $upText } else { 'The program is never updated by itself.' }; $ui.UpGo.Content = if ($upFound) { "Update to $($upFound.Version)..." } else { 'Check for updates' }; $ui.UpGo.Style = $win.Resources[$(if ($upFound) { 'Pri' } else { [Windows.Controls.Button] })]; $ui.UpGo.IsEnabled = -not $busy; $ui.UpFile.IsEnabled = -not $busy -and -not $job -and -not $send
     if (-not $ui.UpSrc.IsKeyboardFocused -and -not ($upText -and [Dm.UpdateJob]::Wrong($ui.UpSrc.Text))) { $ui.UpSrc.Text = $cfg.upd }; $ui.UpAuto.IsChecked = $cfg.updauto; $old = [Dm.Setup]::VersionOf([Dm.Setup]::PreviousOf((Get-ProgramFile))); Set-Vis $ui.UpBack ([bool]$old); $ui.UpBack.Content = "Go back to $old..."
     Update-SharedCard; if ($ui.FoFiles.IsExpanded) { $ui.HomeList.ItemsSource = [Dm.PlaceRow[]]@(Get-Homes) }
     if ($ui.FoRun.IsExpanded) {
@@ -16854,16 +19335,17 @@ $ui.SetPs7.Add_Click({ if ($PSVersionTable.PSVersion.Major -ge 7) { $cfg.ps7 = $
 function Get-Removal([bool]$All) {
     $r = New-Object Dm.Removal(, [string[]]@(@($cfg.dicom, $cfg.copies, $cfg.originals, $cfg.sorted, $cfg.unpacked, $cfg.moved, $cfg.repaired, $cfg.pictures) + @(if ($cfg.work) { foreach ($n in 'Copies', 'Originals', 'Sorted', 'Unpacked', 'Repaired', 'Repaired from other folders', 'Fixed', 'Edited', 'Moved', 'New image IDs', 'Pictures') { Sub $n } }) | Where-Object { $_ })); $i = Get-Install
     if ($i) { foreach ($f in $i.to, [Dm.Setup]::PreviousOf($i.to)) { $r.File($f) }; foreach ($k in 'desk', 'menu') { if ($i[$k]) { $r.File($i.links[$k]) } }; $r.File($setup.file); if ($i.dir -ne $DataDir) { $r.Folders.Add($i.dir) } }
+    if ((Test-StartMine) -and ($All -or $i)) { $r.File((Get-StartFile)) }
     if ($All) { if ($cfg.logdir) { foreach ($f in [IO.Directory]::GetFiles($cfg.logdir)) { if ([Dm.LogKeep]::Mine([IO.Path]::GetFileName($f))) { $r.File($f) } } }; $r.Data($DataDir); if ($cfg.sqlfile) { foreach ($x in '', '-wal', '-shm') { $r.File("$($cfg.sqlfile)$x") } } }; $r
 }
 function Request-Remove([bool]$All) {
-    if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; if ($All) { Save-Config -Now; $book.Wait(2000) }; $r = Get-Removal $All; $script:rmAll = $All; $t = New-Object Windows.Controls.TextBlock; $t.Style = $win.Resources['D']; $t.Margin = '0,0,0,10'; $t.Text = @($r.Lines()) -join "`n"; $every = $null; if ($t.Text -match '(?m) \.\.\.$') { $t.Margin = '0,0,0,4'; $every = New-Object Windows.Controls.Button; $every.Style = $win.Resources['Link']; $every.Content = "Show all $(N $r.Files.Count) files"; $every.HorizontalAlignment = 'Left'; $every.Margin = '0,0,0,10'; $every.Tag = @($t, (@($r.Files) -join "`n")); $every.Add_Click({ param($b) $b.Tag[0].Text = $b.Tag[1]; $b.Visibility = 'Collapsed' }) }; $l = @($(if ($All) { 'This disappears. It cannot be undone:' } else { 'This disappears:' }), $t, $every) + @($(if ($All) { "What has been sent is forgotten, so a new installation would send all images again. Corrections are forgotten too, so make them again before you send. $(Size $r.Size) in all." } else { 'Settings, log and what has been sent stay.' }), "DICOM files, copies and saved originals stay$(if ($cfg.work) { ", with everything else in $($cfg.work)" })."); if ($All -and $r.Kept.Count) { $l += "Not made by the program, so it stays: $(@($r.Kept | Select-Object -First 5) -join ', ')$(if ($r.Kept.Count -gt 5) { " and $($r.Kept.Count - 5) more" })" }
+    if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; if ($All) { Save-Config -Now; $book.Wait(2000) }; $r = Get-Removal $All; $script:rmAll = $All; $t = New-Object Windows.Controls.TextBlock; $t.Style = $win.Resources['D']; $t.Margin = '0,0,0,10'; $t.Text = @($r.Lines()) -join "`n"; $every = $null; if ($t.Text -match '(?m) \.\.\.$') { $t.Margin = '0,0,0,4'; $every = New-Object Windows.Controls.Button; $every.Style = $win.Resources['Link']; $every.Content = "Show all $(N $r.Files.Count) files"; $every.HorizontalAlignment = 'Left'; $every.Margin = '0,0,0,10'; $every.Tag = @($t, (@($r.Files) -join "`n")); $every.Add_Click({ param($b) $b.Tag[0].Text = $b.Tag[1]; $b.Visibility = 'Collapsed' }) }; $l = @($(if ($All) { 'This disappears. It cannot be undone:' } else { 'This disappears:' }), $t, $every) + @($(if ($All) { "What has been sent is forgotten, so a new installation would send all images again. Corrections are forgotten too, so make them again before you send. $(Size $r.Size) in all." } else { 'Settings, log and what has been sent stay.' }), $(if (Test-StartMine) { 'It does not start with Windows any more.' }), "DICOM files, copies and saved originals stay$(if ($cfg.work) { ", with everything else in $($cfg.work)" })."); if ($All -and $r.Kept.Count) { $l += "Not made by the program, so it stays: $(@($r.Kept | Select-Object -First 5) -join ', ')$(if ($r.Kept.Count -gt 5) { " and $($r.Kept.Count - 5) more" })" }
     if ($All) { $l += 'Write REMOVE to go on:' }; if (-not $All) { Show-Ask 'Uninstall the program?' $l 'Uninstall' { Remove-Program $false } } else { Show-Ask 'Remove everything?' $l 'Remove everything' { param($t) if ($t.Trim() -ne 'REMOVE') { return '!Write REMOVE in the box to go on.' }; Remove-Program $true } '' }
 }
 function Remove-Program([bool]$All) {
     if ($job -or $send) { return '!Wait until the job is done.' }; $r = Get-Removal $All
     if (-not $All) { Write-AppLog 'info' 'Uninstalled'; $left = @($r.Run([IO.Path]::GetTempPath())); Update-Install -Again; Update-Page; Show-Ask 'The program is uninstalled' @($(if ($left.Count) { "These could not be deleted: $($left -join ', ')" }), 'This window works until you close it.') 'OK' $null; return }
-    $script:gone = $true; if ($timer) { $timer.Stop() }; $script:dirtyAt = 0; [void]$saver.Wait(5000); if ($state) { $state.Dispose(); $script:state = $null }; $script:cat = $null; $book.Wait(2000); Unlock-Data; $left = @($r.Run([IO.Path]::GetTempPath())); if ($left.Count) { Start-Sleep -Milliseconds 300; $left = @((Get-Removal $true).Run([IO.Path]::GetTempPath())) }
+    Close-Auto; Stop-Life; $script:gone = $true; if ($timer) { $timer.Stop() }; $script:dirtyAt = 0; [void]$saver.Wait(5000); if ($state) { $state.Dispose(); $script:state = $null }; $script:cat = $null; $book.Wait(2000); Unlock-Data; $left = @($r.Run([IO.Path]::GetTempPath())); if ($left.Count) { Start-Sleep -Milliseconds 300; $left = @((Get-Removal $true).Run([IO.Path]::GetTempPath())) }
     Show-Ask 'Everything is removed' @($(if ($left.Count) { "These could not be deleted: $($left -join ', ')" }), 'The program closes now.') 'Close' { & $setup.end }
 }
 $ui.OutGo.Add_Click({ Request-Remove $false }); $ui.OutAll.Add_Click({ Request-Remove $true })
@@ -16874,23 +19356,117 @@ Read-Servers; Show-Live; if (-not $cfg.pacs -and @($cfg.servers).Count -eq 1 -an
 $marks = Get-Marks; if ([IO.File]::Exists($CfgFile)) { try { $savedText = [IO.File]::ReadAllText($CfgFile) } catch { } }
 if ($cfg.logkeep) { $n = [Dm.LogKeep]::Clean($LogDir, $cfg.logkeep, [DateTime]::Now); if ($n) { Write-AppLog 'info' "$(Plural $n 'old log file') deleted" } }
 if ($cfg.updauto -and $cfg.upd -and -not $Test) { Start-UpdateLook $true }
+# ---------------------------------------------------------------- start with Windows. One icon in the Startup folder, which Windows shows in its own list of startup programs. $setup.start is empty in tests, and then nothing is ever written
+$setup.start = if ($Test) { '' } else { [Environment]::GetFolderPath('Startup') }; $setup.seenOff = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'; $startNote = ''
+function Get-StartFile { if ($setup.start) { [IO.Path]::Combine($setup.start, 'DICOM Migrator.lnk') } else { '' } }
+# The program file that the entry starts, '' when there is no entry of ours
+function Get-StartTarget { $f = Get-StartFile; if (-not $f) { return '' }; if ((Get-LinkTarget $f) -match '-File "([^"]*DICOM-Migrator[^"]*\.ps1)"') { $Matches[1] } else { '' } }
+function Test-StartWin { [bool](Get-StartTarget) }
+# Is the entry about this copy: this program file and this settings folder? Data: only the settings folder, because the program file may have been moved
+function Test-StartMine([switch]$Data) { $t = Get-StartTarget; if (-not $t) { return $false }; $d = if ((Get-LinkTarget (Get-StartFile)) -match '-DataDir "([^"]*)"') { $Matches[1] } else { [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'DICOM-Migrator') }; $d.TrimEnd('\') -eq $DataDir.TrimEnd('\') -and ($Data -or $t -eq (Get-ProgramFile)) }
+# Turned off in the list of Windows itself. It is only read
+function Test-StartOff { try { $v = (Get-ItemProperty -LiteralPath $setup.seenOff -Name 'DICOM Migrator.lnk' -ErrorAction Stop).'DICOM Migrator.lnk'; $v -and ($v[0] -band 1) -eq 1 } catch { $false } }
+function Get-SharedArg { if ($SharedArg) { ' -Settings "{0}"' -f $(if ($SharedArg.EndsWith('\')) { "$SharedArg\" } else { $SharedArg }) } else { '' } }
+function Get-StartArguments([string]$To) { $std = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'DICOM-Migrator'); '-NoProfile -ExecutionPolicy Bypass -File "{0}" -FromWindows{1}' -f $To, $(if ($DataDir.TrimEnd('\') -ne $std) { " -DataDir `"$($DataDir.TrimEnd('\'))`"" }) + (Get-SharedArg) }
+function Set-StartWin([bool]$On) {
+    $f = Get-StartFile; if (-not $f) { return }; if (-not $On) { if (Test-StartWin) { [IO.File]::Delete($f); Write-AppLog 'info' 'Start with Windows: off. The entry is removed' }; return }
+    if ($cfg.mode -eq 'read') { throw 'In Read-only nothing is written in Windows.' }; if ([IO.File]::Exists($f) -and -not (Test-StartWin)) { throw "There is something else with the same name: $f" }
+    $to = Get-ProgramFile; $l = (New-Object -ComObject WScript.Shell).CreateShortcut($f); $l.TargetPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $l.Arguments = Get-StartArguments $to; $l.WindowStyle = 7; $l.Description = 'Starts DICOM Migrator when you sign in'; $l.IconLocation = "$env:SystemRoot\System32\imageres.dll,166"; $l.WorkingDirectory = [IO.Path]::GetDirectoryName($to); $l.Save(); Write-AppLog 'info' "Start with Windows: on. $to"
+}
+# When the program file has been moved the entry leads nowhere. It is corrected at the next start
+function Repair-StartWin { $t = Get-StartTarget; if (-not $t -or [IO.File]::Exists($t) -or $cfg.mode -eq 'read' -or -not (Test-StartMine -Data)) { return }; try { Set-StartWin $true; $script:startNote = 'The program had been moved. The entry was corrected.'; Write-AppLog 'warn' "Start with Windows: the program was not in $t any more. The entry was corrected" } catch { Write-AppLog 'warn' "Start with Windows: $($_.Exception.Message)" } }
+
+# ---------------------------------------------------------------- start again after a crash. A process without a window waits until this one ends (-Watch in 0-Start.ps1). It does nothing when the program was closed
+$watcher = $null; $lifeAt = 0; $lifeKey = ''; $lifeOn = $false; $lifeTodo = $null
+function Start-Watch { if ($Test -or ($script:watcher -and -not $script:watcher.HasExited)) { return }; try { $i = New-Start; $i.Arguments = '-NoProfile -Sta -ExecutionPolicy Bypass -File "{0}" -DataDir "{1}" -WatchFor {2}{3}' -f $ScriptPath, $(if ($DataDir.EndsWith('\')) { "$DataDir\" } else { $DataDir }), $PID, (Get-SharedArg); $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $script:watcher = [Diagnostics.Process]::Start($i) } catch { Write-AppLog 'warn' "Start again after a crash does not work now. $($_.Exception.Message)" } }
+function Stop-Watch { if ($script:watcher) { try { if (-not $script:watcher.HasExited) { $script:watcher.Kill() } } catch { }; $script:watcher = $null } }
+# What goes on by itself after a crash, or when Windows starts the program again. now: what is running, or nothing. go: starts it from its saved state. Everything else that was running is only told, because it changes, moves or deletes files
+# Where a sending goes and what is in it. After a crash it goes on only when all of this is the same, and only with the clinic names that were being sent
+$sendAim = $null; $goAim = $null
+function Get-SendAim($List) { @{ pacs = "$($cfg.target)"; to = (Get-PacsAt); dicom = "$($cfg.dicom)"; ae = $cfg.ae.Trim(); one = [bool]$cfg.one; names = @(foreach ($k in $List.Names) { "$k`t$($List.Ae[$k])" }) } }
+# '' or what is not as it was
+function Test-SendAim($x) {
+    if ($null -eq (Get-Field $x 'pacs')) { return 'it is not known where it was sent' }; $n = Get-SendAim ($board.ToSend($cfg.one, $cfg.rae.Trim())); if ("$(Get-Field $x 'pacs')" -cne $n.pacs -or "$(Get-Field $x 'to')" -cne $n.to) { return 'another PACS or address is chosen now' }; if ("$(Get-Field $x 'dicom')" -ne $n.dicom) { return 'another DICOM folder is open now' }; if ("$(Get-Field $x 'ae')" -cne $n.ae) { return 'the AE title of this program is another now' }
+    $h = New-Object 'Collections.Generic.HashSet[string]' (, [string[]]@($n.names)); if ([bool](Get-Field $x 'one') -ne $n.one -or @(@(Get-Field $x 'names') | Where-Object { $_ -and -not $h.Contains("$_") }).Count) { return 'the clinics or their AE titles are not the same now' }; ''
+}
+$goOn = [ordered]@{
+    send  = @{
+        name = 'Sending'; page = 'Send'
+        now  = { if ($send -and -not $send.Stop) { $a = if ($sendAim) { $sendAim } else { @{} }; $a + @{ paused = [bool]($send.Paused -and -not ($clock -and $clock.Shut -and -not $clock.Held)); failed = [bool]$script:onlyFailed; many = [bool]$team; some = [bool]($script:sendOnly -and -not $script:sendOnly.life); at = "$(N $send.Done) of $(N $send.Total)" } } }
+        go   = { param($x) if ($send) { return '' }; if (Get-Field $x 'many') { return 'several computers were sending together. Press Send on the main computer' }; if (Get-Field $x 'some') { return 'only some images were chosen, and that choice is not saved' }; if (-not $state -or -not $cat) { return 'the list of files could not be opened' }; $q = Test-SqlSend; if ($q -match 'in a moment') { return $null }; if ($q) { return $q.TrimEnd('.') }; if ($state.Hiding) { return 'Anonymise is on' }; if ($state.Problem) { return $state.Problem.TrimEnd('.') }; if (Test-PacsMoved) { return 'the PACS must be confirmed first' }; $w = Test-SendAim $x; if ($w) { return $w }; $script:goAim = $x; $names = [string[]]@(foreach ($q in @(Get-Field $x 'names')) { if ($q) { $q.Substring(0, $q.LastIndexOf("`t")) } }); $script:sendBytes = 0; $script:onlyFailed = [bool](Get-Field $x 'failed'); $script:sendOnly = if ($names.Count -ne $board.ToSend($cfg.one, $cfg.rae.Trim()).Names.Count) { @{ name = 'what was being sent before'; clinic = ''; names = $names; study = ''; life = $true } }; $script:goingOn = $true; Start-Check $true; '' }
+    }
+    clone = @{
+        name = 'Back up PACS'; page = 'Clone'
+        now  = { if ($job -is [Dm.CloneList] -and -not $job.Stop) { @{ paused = [bool]$job.Paused; list = $true; at = '' } } elseif ($job -is [Dm.CloneJob] -and -not $job.Stop -and -not $job.Release) { @{ paused = [bool]$job.Paused; fetch = [bool]$job.Fetch; again = [bool]$job.Again; at = "$(N $job.Done) of $(N $job.Total)" } } }
+        go   = { param($x) if ($looks.clopen) { return $null }; if (-not $clone) { return 'its status could not be opened' }; $w = Get-CloneLack; if ($w) { return $w.TrimEnd('.') }; if (Get-Field $x 'list') { Start-CloneList; return '' }; if ($clone.Plan.To -eq 'pacs' -and -not (Confirm-Pacs { Update-Page })) { return 'the PACS must be confirmed first' }; $j = New-CloneJob; $j.Fetch = [bool](Get-Field $x 'fetch'); $j.Again = [bool](Get-Field $x 'again'); Start-Clone $j; '' }
+    }
+    relay = @{
+        name = 'PACS to PACS'; page = 'Relay'
+        now  = { if ($job -is [Dm.RelayRead] -and -not $job.Stop) { @{ paused = $false; list = $true; at = '' } } elseif ($job -is [Dm.RelayJob] -and -not $job.Stop) { @{ paused = [bool]$job.Paused; trial = $job.Trial; at = "$(N $job.StudiesDone) of $(Plural $job.Studies 'study')" } } }
+        go   = { param($x) $w = Resume-Relay $x; if ($w) { $w.TrimEnd('.') } else { $w } }
+    }
+}
+$goingOn = $false; $LifeFile = [IO.Path]::Combine($DataDir, 'running.json'); $EndedFile = [IO.Path]::Combine($DataDir, 'ended.json')
+# Called every second. The file is written when something starts or stops, and every ten seconds while something runs
+function Save-Life {
+    if (-not $script:lifeOn) { return }; $o = [ordered]@{ pid = $PID; jobs = [ordered]@{}; auto = [bool](Test-AutoOn); other = ''; only = $false }; $seen = $false; foreach ($k in $goOn.Keys) { $x = & $goOn[$k].now; if ($x) { $o.jobs[$k] = $x; if ($k -ne 'send') { $seen = $true } } }
+    if ($lifeTodo -and $lifeTodo.self) { foreach ($i in $lifeTodo.list) { if (-not $o.jobs.Contains($i.k)) { $o.jobs[$i.k] = $i.x } } }   # not started yet, for example because the PACS is away
+    if ($job -and -not $seen -and $job -isnot [Dm.LoadJob] -and $job -isnot [Dm.NameJob] -and $job -isnot [Dm.PreCheck] -and $job -isnot [Dm.Prep]) { $o.other = "$($job.Title)$(if ($job.Total) { ", $(N $job.Done) of $(N $job.Total)" })"; $o.only = $job -is [Dm.Scanner] -or $job -is [Dm.VerifyJob] -or $job -is [Dm.Trial] -or $job -is [Dm.RelayLearn] }
+    $key = "$(@(foreach ($k in $o.jobs.Keys) { $x = $o.jobs[$k]; $k; foreach ($q in @($x.Keys | Sort-Object)) { if ($q -ne 'at' -and $q -ne 'names') { "$q=$($x[$q])" } } })) $($o.auto) $($o.other -replace ',.*$')"; if ($key -ceq $script:lifeKey -and $script:tickN - $script:lifeAt -lt 50) { return }; $script:lifeKey = $key; $script:lifeAt = $script:tickN; $e = [Dm.Life]::Say(($o | ConvertTo-Json -Depth 5)); if ($e) { Write-AppLog 'warn' "What is running could not be written down. $e" }
+}
+function Start-Life { $script:lifeOn = $cfg.crash -or (Test-StartWin); if ($script:lifeOn) { [Dm.Life]::Begin($LifeFile, $EndedFile); $script:lifeKey = ''; Save-Life } else { [Dm.Life]::Clear() }; if ($cfg.crash) { Start-Watch } else { Stop-Watch } }
+function Stop-Life { if ($script:lifeOn) { $script:lifeOn = $false; [Dm.Life]::Clear() }; Stop-Watch }
+# When the program opens: what was it doing the last time?
+function Read-Life {
+    $f = if ([IO.File]::Exists($LifeFile)) { $LifeFile } elseif ([IO.File]::Exists($EndedFile)) { $EndedFile } else { return }; $crash = $f -eq $LifeFile; $at = [IO.File]::GetLastWriteTime($f); try { $o = [IO.File]::ReadAllText($f) | ConvertFrom-Json } catch { $o = $null }
+    foreach ($x in $LifeFile, $EndedFile) { foreach ($e in '', '.bak', '.tmp') { try { [IO.File]::Delete("$x$e") } catch { } } }; if ($crash) { Write-AppLog 'warn' "The program ended without being closed. It was seen last $($at.ToString('yyyy-MM-dd HH:mm:ss', $inv))" }
+    $l = @(foreach ($p in @((Get-Field $o 'jobs') | Where-Object { $_ } | ForEach-Object { $_.PSObject.Properties })) { if ($goOn.Contains($p.Name)) { @{ k = $p.Name; x = $p.Value } } }); $other = "$(Get-Field $o 'other')"; if (-not $crash -and -not $l.Count -and -not $other) { return }
+    $script:lifeTodo = @{ crash = $crash; at = $at; auto = (Get-Field $o 'auto') -eq $true; other = $other; only = (Get-Field $o 'only') -eq $true; list = $l; self = $FromCrash -or $FromWindows; wait = 0; ran = @(); not = @(); shown = '' }
+}
+# Called every second until everything has been started or told. One thing at a time, after the list of files is open
+function Update-Life {
+    Save-Life; $t = $script:lifeTodo; if (-not $t -or $job -or $askOn -or $script:waiting -or $ui.Guide.IsVisible -or $script:tickN -lt $t.wait) { return }
+    if ($t.list.Count) {
+        $i = $t.list[0]; $g = $goOn[$i.k]; $where = Get-Field $i.x 'at'; $say = "$($g.name)$(if ($where) { ", $where" })"
+        if (-not $t.self) { $t.not += "$say. Start it again on the page $($ui["Nav$($g.page)"].Content)."; $t.list = @($t.list | Select-Object -Skip 1); return }; if ((Get-Field $i.x 'paused') -eq $true) { $t.not += "$say. It was paused."; $t.list = @($t.list | Select-Object -Skip 1); return }
+        if ($t.shown -ne $i.k) { $t.shown = $i.k; Show-Page $g.page; return }; $r = & $g.go $i.x | Select-Object -Last 1; if ($null -eq $r) { return }; $t.list = @($t.list | Select-Object -Skip 1); if ($r) { $t.not += "$say. It did not go on: $r." } else { $t.ran += $g.name; Write-AppLog 'info' "Goes on by itself: $($g.name)" }; return
+    }
+    $script:lifeTodo = $null; if ($t.auto) { $t.ran += 'Auto send' }; if ($t.other) { $t.not += "$($t.other). $(if (-not $t.only) { 'Work that can change files never goes on by itself. ' })Start it again on its page, and it continues where it was or begins again." }; foreach ($x in $t.not) { Write-AppLog 'warn' "Stopped: $x" }
+    if ($t.crash -or $t.not.Count) { Show-Ask $(if (-not $t.crash) { 'Stopped when Windows closed' } elseif ($FromCrash) { 'The program was started again' } else { 'The program was not closed the last time' }) (@($(if ($t.crash) { "It ended without being closed, $($t.at.ToString('d MMMM HH:mm', $inv)). See the log." }), $(if ($t.ran.Count) { "Goes on by itself: $($t.ran -join ', ')." })) + @($t.not | ForEach-Object { "Stopped: $_" })) 'OK' $null }
+}
+
+# The PACS or the network is not there yet, for example just after Windows has started. It is tried again every minute, for two hours
+$goTries = 0
+function Set-GoLater([string]$Why) { if (++$script:goTries -gt 120) { return $false }; if ($script:goTries -eq 1) { Write-AppLog 'warn' "Sending does not go on yet: $Why. It is tried again every minute" }; $x = @{ failed = $script:onlyFailed }; foreach ($k in 'pacs', 'to', 'dicom', 'ae', 'one', 'names') { $x[$k] = Get-Field $script:goAim $k }; $script:lifeTodo = @{ crash = $false; at = [DateTime]::Now; auto = $false; other = ''; only = $false; list = @(@{ k = 'send'; x = $x }); self = $true; wait = $script:tickN + 300; ran = @(); not = @(); shown = 'send' }; $true }
+
+# ---- the two choices under Settings, Program
+function Update-Starting {
+    $t = Get-StartTarget; $read = $cfg.mode -eq 'read'; $off = $t -and (Test-StartOff); $ui.StWin.IsChecked = [bool]$t; $ui.StWin.IsEnabled = [bool]$t -or -not $read; $ui.StCrash.IsChecked = $cfg.crash
+    $ui.StWinD.Text = if ($off) { 'It is turned off in Windows, under Settings, Apps, Startup. Turn it on there.' } elseif ($startNote) { $startNote } elseif ($t -and $t -ne (Get-ProgramFile)) { "Another copy is started: $t. Untick and tick to use this one." } elseif ($read -and -not $t) { 'Not in Read-only, because nothing is written in Windows then.' } elseif ($t) { 'On. Windows shows it as DICOM Migrator in its list of startup programs.' } else { 'Opens minimised when you sign in. No administrator is needed.' }; Set-Ink $ui.StWinD $(if ($off) { 'Warn' } else { 'Mut' })
+}
+$ui.StWin.Add_Click({ $script:startNote = ''; try { Set-StartWin ([bool]$ui.StWin.IsChecked) } catch { Show-Error $_.Exception.GetBaseException().Message }; Start-Life; Update-Page })
+$ui.StCrash.Add_Click({ $cfg.crash = [bool]$ui.StCrash.IsChecked; Save-Config; Write-AppLog 'info' "Start again after a crash: $(if ($cfg.crash) { 'on' } else { 'off' })"; Start-Life; Update-Page })
 # ---------------------------------------------------------------- start
 $topAt = 1e9
-$win.Add_SourceInitialized({ Update-Theme; if (-not $Test) { [Dm.Fit]::Start((Get-Handle), $cfg.win); if ($cfg.max) { $win.WindowState = 'Maximized' } } })
+$win.Add_SourceInitialized({ Update-Theme; if (-not $Test) { [Dm.Fit]::Start((Get-Handle), $cfg.win); if ($FromWindows) { $win.WindowState = 'Minimized' } elseif ($cfg.max) { $win.WindowState = 'Maximized' }; [Dm.Life]::Follow((Get-Handle)) } })
+# Opened minimised: it gets its size back the first time it is shown
+if ($FromWindows -and $cfg.max) { $script:wasMax = $true; $win.Add_StateChanged({ if ($script:wasMax -and $win.WindowState -eq 'Normal') { $script:wasMax = $false; $win.WindowState = 'Maximized' } }) }
 $a = [Windows.SystemParameters]::WorkArea; $win.MinWidth = [Math]::Min(860, $a.Width); $win.MinHeight = [Math]::Min(560, $a.Height)
 # Always starts on top so it is not missed. It stays there until it has been used, at most 15 seconds. After that other windows may cover it as usual
-if (-not $Test) { $win.Topmost = $true }
-$win.Add_ContentRendered({ if ($win.WindowState -eq 'Minimized') { $win.WindowState = 'Normal' }; if (-not $Test) { Show-Front } })
+# Not when Windows or a crash started it: then it does not take the place of what the user does
+if ($FromWindows -or $FromCrash) { $win.ShowActivated = $false } elseif (-not $Test) { $win.Topmost = $true }
+$win.Add_ContentRendered({ if ($FromWindows -or $FromCrash) { return }; if ($win.WindowState -eq 'Minimized') { $win.WindowState = 'Normal' }; if (-not $Test) { Show-Front } })
 # Stops what is running and closes when it has ended. The window answers all the time
 function Stop-All {
-    $script:closing = $true; $script:closeAt = [DateTime]::UtcNow.AddSeconds(90); foreach ($j in $script:job, $script:send) { if ($j) { $j.Stop = $true; $j.Paused = $false } }; if ($script:helper) { $script:helper.Stop = $true }; $script:askNext.Clear()
+    $script:closing = $true; $script:closeAt = [DateTime]::UtcNow.AddSeconds(90); foreach ($j in $script:job, $script:send) { if ($j) { $j.Stop = $true; $j.Paused = $false } }; if ($script:helper) { $script:helper.Stop = $true }; foreach ($l in $lanes.Values) { $l.Stop() }; $script:askNext.Clear()
     Show-Ask 'Closing' @('Images that are on their way are finished first. The window closes by itself, at the latest in 90 seconds.') '' $null
 }
 $win.Add_Closing({
         if ($script:quit) { return }; if ($script:waiting -or $script:closing) { $_.Cancel = $true; return }; if ($script:askOn -and $ui.AskOk.Content -eq 'Stop and close') { $_.Cancel = $true; return }
-        if ($script:send) { $_.Cancel = $true; Show-Ask 'Images are being sent' @('If you close the program now, sending stops. It continues where it was the next time you press Send.') 'Stop and close' { Stop-All } }
+        if ($script:send) { $_.Cancel = $true; Show-Ask 'Images are being sent' @('If you close the program now, sending stops. It continues where it was the next time you press Send.', $(if (Test-AutoOn) { 'Auto send stops too. Files in its folder wait there until the program is opened again.' })) 'Stop and close' { Stop-All } }
         elseif ($script:helper -and $script:helper.Me.Status -eq 'Working') { $_.Cancel = $true; Show-Ask 'This computer is helping' @('Images that are on their way are finished first. The other computers take over the rest. It helps again the next time the program is opened.') 'Stop and close' { Stop-All } }
-        elseif ($script:job -and $script:job -isnot [Dm.LoadJob] -and $script:job -isnot [Dm.NameJob]) { $_.Cancel = $true; Show-Ask 'A job is running' @('Stop it and close the program?') 'Stop and close' { Stop-All } }
+        elseif ($script:job -and $script:job -isnot [Dm.LoadJob] -and $script:job -isnot [Dm.NameJob]) { $_.Cancel = $true; Show-Ask 'A job is running' @("$(if ($script:job -is [Dm.RelayJob] -or $script:job -is [Dm.RelayRead]) { 'PACS to PACS is running. What is done stays done, and the rest can go on later.' })", 'Stop it and close the program?', $(if (Test-AutoOn) { 'Auto send stops too. Files in its folder wait there until the program is opened again.' })) 'Stop and close' { Stop-All } }
+        elseif (Test-AutoOn) { $_.Cancel = $true; Show-Ask 'Auto send is running' @('When the program is closed nothing is sent. Files that are put in the folder wait there, and are sent when the program is opened again.') 'Stop and close' { Stop-All } }
     })
 $win.Dispatcher.add_UnhandledException({ $m = $_.Exception.Message; $_.Handled = $true; try { Write-AppLog 'error' ("$m " + $_.Exception.StackTrace); if ($_.Exception.ErrorRecord) { Write-AppLog 'error' $_.Exception.ErrorRecord.ScriptStackTrace }; Show-Fail 'That did not work' $m } catch { } })
 $tickErr = ''; $timer = New-Object Windows.Threading.DispatcherTimer; $timer.Interval = [TimeSpan]::FromMilliseconds(200)
@@ -16899,4 +19475,6 @@ Write-AppLog 'info' "DICOM Migrator $AppVersion started. PowerShell $($PSVersion
 Show-Page $(if ($cfg.mode -and $cfg.dicom) { 'Overview' } else { 'Scan' }); if (-not $cfg.mode -or -not $cfg.dicom) { Show-Guide 1 } else { Open-Data }; if ($logNote) { Write-AppLog 'warn' $logNote }; if ($cfgNote) { Write-AppLog 'warn' $cfgNote; Show-Ask 'The settings were damaged' @($cfgNote) 'OK' $null }
 Start-Shared
 if ($Test) { return }   # the tests drive the window themselves
-$timer.Start(); [void]$win.ShowDialog(); $timer.Stop(); Close-Team; if ($sql) { $sql.Dispose(); $sql = $null }; if ($state) { $state.Dispose() }; if ($clone) { $clone.Dispose() }; Save-Config -Now; Write-AppLog 'info' 'Closed'; $book.Wait(3000); Unlock-Data; exit
+# An error that ends the program is written in the log, so that nobody has to wonder why it ended
+try { Repair-StartWin; Read-Life; Start-Life; $timer.Start(); [void]$win.ShowDialog(); $timer.Stop() } catch { try { Write-AppLog 'error' "The program ended because of an error: $($_.Exception.Message) $($_.ScriptStackTrace)"; $book.Wait(3000) } catch { }; throw }
+Close-Auto; Close-Team; if ($sql) { $sql.Dispose(); $sql = $null }; if ($state) { $state.Dispose() }; if ($clone) { $clone.Dispose() }; if ($relay) { $relay.Dispose() }; Save-Config -Now; Write-AppLog 'info' 'Closed'; $book.Wait(3000); Stop-Life; Unlock-Data; exit

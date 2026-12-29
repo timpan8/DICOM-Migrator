@@ -238,8 +238,10 @@ namespace Dm
         public void Save()
         {
             string t = Win.Join(Home, "catalog.tmp"); foreach (Rec r in Files) if (r.M != null) r.M.Id = -1; Alike a = new Alike(); foreach (Meta m in Metas) m.Tight(a);
-            try { using (Book w = new Book(t)) { w.Head(Root, Scanned, Full); w.Expect(Files.Count); w.Add(Files); w.End(Files.Count); w.Flush(true); } Win.Move(t, Win.Join(Home, Name), true); } catch (Exception) { Win.Delete(t); throw; }
+            try { using (Book w = new Book(t)) { w.Head(Root, Scanned, Full); w.Expect(Files.Count); w.Add(Files); w.End(Files.Count); w.Flush(true); } Win.Move(t, Win.Join(Home, Name), true); } catch (Exception) { Win.Delete(t); throw; } Waits.Save(this);
         }
+        // Which DICOM folder something was saved for. "" = not known
+        internal static string RootOf(string home) { try { using (FileStream f = new FileStream(Win.Join(home, Name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { byte[] b = null; int n; f.Position = 4; if (Pen.Next(f, ref b, out n) && b[0] == 1) return Pack.Get(b, 1); } } catch (Exception) { } return ""; }
         public static Catalog Load(string home)
         {
             string p = Win.Join(home, Name); if (!File.Exists(p)) return null; Catalog c = new Catalog(); c.Home = home;
@@ -386,6 +388,10 @@ namespace Dm
         }
         // What one reading thread uses again and again
         sealed class Desk { public readonly Head H = new Head(); public byte[] Big; public char[] Path = new char[600]; public Folder Dir; public int N; public char[] Of(Rec r) { if (r.D != Dir) { string s = Win.Lp(Win.Join(r.D.Path, "")); if (Path.Length < s.Length + 260) Path = new char[s.Length + 600]; s.CopyTo(0, Path, 0, s.Length); N = s.Length; Dir = r.D; } int e = Pack.Chars(r.D.Names, r.At - 1, ref Path, N); Path[e] = '\0'; return Path; } }
+        // One file outside a scan, for Auto send. bench: what one thread uses again and again
+        internal object Bench() { return new Desk(); } internal bool Check(Rec r, object bench) { return ReadOne(r, (Desk)bench); }
+        // About the file that was looked at last. Hollow: it says how large the image is, but there is no image at all. Listing: the list of contents from a disc (DICOMDIR)
+        internal static bool Hollow(object bench) { Head h = ((Desk)bench).H; return h.PixelPos < 0 && Any(h, 0x00280010) && Any(h, 0x00280011); } static bool Any(Head h, uint tag) { int i = h.Find(tag); return i >= 0 && h.E[i].Len >= 2 && (h.B[h.E[i].Val] | h.B[h.E[i].Val + 1]) != 0; } internal static bool Listing(object bench) { return ((Desk)bench).H.Str(0x00020002) == "1.2.840.10008.1.3.10"; }
         // False: the job was stopped before the answer was certain
         bool ReadOne(Rec r, Desk d)
         {

@@ -27,7 +27,7 @@ public static class Attack {
     public static string One(string a, string b) { List<NameRow> l = Rows(new string[] { a, b }); Names.Suggest(l, new Dictionary<string, string>(), new MatchRule()); NameRow r = l[0].How == "Suggestion" ? l[0] : l[1]; return r.How == "Suggestion" ? (r.Sure ? "ticked" : "suggested") : (l[0].Clinic == l[1].Clinic ? "linked" : "apart"); }
 }
 '@
-$dll = (Get-ChildItem "$Work\app\engine\*.dll")[0].FullName; if ($PSVersionTable.PSVersion.Major -ge 6) { Add-Type -TypeDefinition $src -ReferencedAssemblies $dll, 'System.Collections', 'System.Runtime', 'netstandard' } else { Add-Type -TypeDefinition $src -ReferencedAssemblies $dll, 'System.Core' }
+$dll = (Get-ChildItem "$Work\app\engine\*-$($PSVersionTable.PSVersion.Major).dll")[0].FullName; if ($PSVersionTable.PSVersion.Major -ge 6) { Add-Type -TypeDefinition $src -ReferencedAssemblies $dll, 'System.Collections', 'System.Runtime', 'netstandard' } else { Add-Type -TypeDefinition $src -ReferencedAssemblies $dll, 'System.Core' }
 function Report([string]$what) { Is "$what, ticked or linked" "$([Attack]::Ticked) $([Attack]::Joined)" '0 0'; foreach ($w in [Attack]::Wrong) { Write-Host "  $w" }; [Attack]::Wrong.Clear(); [Attack]::Ticked = 0; [Attack]::Joined = 0 }
 foreach ($q in $near) { [Attack]::Pair((Read-Place $q[0]), (Read-Place $q[1]), $forms) }; "$($near.Count) pairs of places that look alike, $('{0:N0}' -f [Attack]::Tried) comparisons"; Report 'pairs'
 foreach ($l in 0..2) { $n = [Attack]::All($places, $forms, $l); "$($places.Count) places in one archive, $('{0:N0}' -f $n) names, level $l"; Report "one archive, level $l" }
@@ -41,4 +41,4 @@ Is 'capitals and spaces' ([Attack]::One('Solberg Djurklinik', 'SOLBERG  DJURKLIN
 # Control signs in a name
 foreach ($i in 0..31 + 127) { $s = "Sol$([char]$i)berg: x"; try { $l = New-Object 'Collections.Generic.List[Dm.NameRow]'; $r = New-Object Dm.NameRow; $r.Name = $s; $l.Add($r); [Dm.Names]::Suggest($l, @{}); $x = "$($r.Shown.Length) $([Dm.Splits]::IsPart($s)) $([Dm.Splits]::Base($s) -ceq $s)" } catch { $x = "$($_.Exception.Message)" }; Is "sign $i" $x "$($s.Length) False True" }
 foreach ($s in 'a (b), Storgatan 12, 123 45 Solberg', 'Storgatan 1', 'Box 12 Solberg', 'Hamngatan 14 B') { Is "street: $s" ([Dm.StationJob].GetMethod('Street', [Reflection.BindingFlags]'NonPublic,Static').Invoke($null, @($s))) $true }; foreach ($s in 'Solberg', '123 45 Solberg', 'SE-123 45 Solberg', 'Solberg 12345', '12345 Solberg', 'S-123 45 SOLBERG, SWEDEN') { Is "only a town: $s" ([Dm.StationJob].GetMethod('Street', [Reflection.BindingFlags]'NonPublic,Static').Invoke($null, @($s))) $false }
-"PowerShell $($PSVersionTable.PSVersion): $good good, $bad bad"; if ($bad) { exit 1 }
+"PowerShell $($PSVersionTable.PSVersion): $good good, $bad bad"; if ($bad) { exit 1 }; exit 0

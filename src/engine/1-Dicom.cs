@@ -61,6 +61,8 @@ namespace Dm
         // For a file that is already in memory
         public Kind Load(byte[] all, int n) { B = all; Clear(); N = n; FileLen = n; try { Kind k = Parse(); return Kind = need == 0 ? k : Kind.CutOff; } catch (Exception) { Count = 0; Why = Strange; return Kind = Kind.Damaged; } }
 
+        // For the beginning of an image that is still coming, so its length is not known. Ok = all tags before the pixels are there
+        internal Kind LoadPart(byte[] all, int n) { B = all; Clear(); N = n; FileLen = 1L << 50; try { Kind k = Parse(); return Kind = need == 0 && PixelPos > 0 ? k : Kind.CutOff; } catch (Exception) { Count = 0; Why = Strange; return Kind = Kind.Damaged; } }
         Kind Bad(Kind k, string w) { Why = w; return k; }
         static bool Plain(string t) { return t == "1.2.840.10008.1.2" || t == "1.2.840.10008.1.2.1" || t == "1.2.840.10008.1.2.2"; }
         static bool Up(byte c) { return c >= 65 && c <= 90; }

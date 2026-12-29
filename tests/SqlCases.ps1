@@ -1,4 +1,5 @@
 # The same cases for the database in memory and for a real server. $world: where the database is. $dir: a folder for the files. $n: images in each archive
+if (-not $dir -or -not $world) { throw 'Run SqlOffline.Tests.ps1 or Sql.Tests.ps1 instead' }
 [Dm.SqlFollow]::Every = 100; [Dm.SqlFollow]::Retry = 200; [Dm.SqlFollow]::Slowest = 1000; [Dm.SqlFollow]::Beats = 500; [Dm.SqlFollow]::Fill = $false
 $script:bad = 0; $script:good = 0; $script:caseNo = 0; $script:lines = New-Object Collections.Generic.List[string]
 function Say([string]$t) { $script:lines.Add($t); if ($LogFile) { [IO.File]::AppendAllText($LogFile, "$([DateTime]::Now.ToString('HH:mm:ss')) $t`r`n") }; if (-not $Quiet) { $t } }

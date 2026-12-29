@@ -112,4 +112,4 @@ if ($Big) {
         "{0:N0} images: answers noted {1} ms, written {2} ms, file {3:N0} MB, extra memory {4:N0} MB, report counted {5:N1} ms, {6:N0} wrong images found {7} ms, read again {8} ms, opened after restart {9} + {10} ms, with held images {11} ms the first time and {12} ms after that" -f $Big, $t1, $t2, $size, ($m1 - $m0), $t3, $wi, $t4, $t5, $t6, $t7, $t8, $t9
     } finally { $mx.ReleaseMutex() }
 }
-Write-Host "$good passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }
+Write-Host "$good passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }; exit 0

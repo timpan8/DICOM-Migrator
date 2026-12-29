@@ -36,7 +36,7 @@ function Show-Live {
 function Use-Pacs { $p = Get-Pacs; foreach ($k in $pacsKeys) { $cfg[$k] = $p[$k] }; $cfg.pacs = $p.at; $cfg.nodes = @($p.nodes); Set-PacsAes $p; Show-Live }
 function Switch-Pacs([string]$Id) {
     if ($Id -ceq $cfg.target -or -not (Get-Pacs $Id)) { return }; if ($send -or $job) { Show-Error 'Wait until the job is done, or stop it first.'; Update-Page; return }
-    Save-Aes; Save-Pacs; $cfg.target = $Id; Use-Pacs; Save-Config; Write-AppLog 'info' "PACS: $((Get-Pacs).name)"; if ($cfg.dicom) { Open-Data }; Update-Page
+    $script:lifeTodo = $null; Save-Aes; Save-Pacs; $cfg.target = $Id; Use-Pacs; Save-Config; Write-AppLog 'info' "PACS: $((Get-Pacs).name)"; if ($cfg.dicom) { Open-Data }; Update-Page
 }
 function Test-PacsName([string]$Name) { if (-not $Name.Trim()) { 'Write a name.' } elseif ($Name.Trim().Length -gt 40) { 'Use at most 40 characters.' } elseif (@($cfg.servers | Where-Object { $_.name -eq $Name.Trim() -and $_ -ne $script:pcEdit }).Count) { 'There is a PACS with that name already.' } else { '' } }
 function Add-Pacs([string]$Name) { Save-Pacs; $p = ConvertTo-Pacs @{ id = (New-PacsId); name = $Name.Trim(); ae = $cfg.ae }; $cfg.servers = @($cfg.servers) + $p; Write-AppLog 'info' "PACS added: $($p.name)"; Switch-Pacs $p.id }
@@ -53,6 +53,7 @@ function Test-PacsMoved { $a = Get-PacsAt; [bool]($a -and $a -cne $cfg.pacs -and
 function Format-Pacs([string]$At) { $x = $At.Split('|'); "$($x[0]) port $($x[1])$(if ($x[2]) { ", AE title $($x[2])" })" }
 # The PACS that was used before gets its address back, and the new address gets a PACS of its own
 function Split-Pacs {
+    if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }
     $a = Get-PacsAt; $k = Find-Known $a; Save-Pacs; $old = Get-Pacs; $new = ConvertTo-Pacs $old; $id = if ($k) { "$(Get-Field $k 'id')" } else { New-PacsId }
     if ($old.sure) { $old.nodes = @($old.sure.nodes); $old.rae = $old.sure.rae } else { $x = $old.at.Split('|'); if ($x.Count -eq 3 -and @($old.nodes).Count) { $old.nodes[0].host = $x[0]; $old.nodes[0].port = $x[1]; $old.rae = $x[2] } }
     if (-not (Get-Pacs $id)) { $new.id = $id; $new.name = Get-FreeName $a.Split('|')[0] $cfg.servers; $new.thumb = ''; $new.Remove('sure'); $cfg.servers = @($cfg.servers) + $new }; $cfg.target = $id; $cfg.pacs = $a; Use-Pacs; Set-Pacs $id (Get-PacsAt); Write-AppLog 'info' "Another PACS: $((Get-Pacs).name), $(Format-Pacs $a)"; Open-Data
@@ -60,10 +61,10 @@ function Split-Pacs {
 # True when the address is known. Otherwise it asks, and goes on with Next when it is the same PACS
 function Confirm-Pacs([scriptblock]$Next) {
     if (-not (Test-SharedReady)) { return $false }
-    $a = Get-PacsAt; if (-not (Test-PacsMoved)) { if ($a) { Set-Pacs $cfg.target $a }; return $true }; $script:pacsNext = $Next; $k = Find-Known $a
+    $a = Get-PacsAt; if (-not (Test-PacsMoved)) { if ($a) { Set-Pacs $cfg.target $a }; return $true }; if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return $false }; $script:pacsNext = $Next; $k = Find-Known $a
     if (-not $cfg.pacs) {   # a new PACS in the list, with an address from before. Its list may belong to another PACS in the list or to one that was removed
         $p = Get-Pacs (Get-Field $k 'id'); Show-Ask 'This address has been used before' @("$(Format-Pacs $a)$(if ($p) { " is also $($p.name)" }).", 'Use the earlier list: images that were sent there are not sent again.', 'Start from zero: nothing counts as sent, so all images are sent.') 'Use the earlier list' {
-            $k = Find-Known (Get-PacsAt); $id = "$(Get-Field $k 'id')"; $me = Get-Pacs; if (Get-Pacs $id) { Switch-Pacs $id } else { Save-Pacs; $me.id = $id; Set-Pacs $id (Get-PacsAt); Open-Data }
+            if ($job -or $send) { return '!Wait until the job is done, or stop it first.' }; $k = Find-Known (Get-PacsAt); $id = "$(Get-Field $k 'id')"; $me = Get-Pacs; if (Get-Pacs $id) { Switch-Pacs $id } else { Save-Pacs; $me.id = $id; Set-Pacs $id (Get-PacsAt); Open-Data }
         } -Other 'Start from zero' -OtherAct { Set-Pacs $cfg.target (Get-PacsAt); Update-Page; if ($script:pacsNext) { & $script:pacsNext } }; return $false
     }
     Show-Ask 'Is this the same PACS?' @("Before: $(Format-Pacs $cfg.pacs)", "Now: $(Format-Pacs $a)", 'Same PACS: images that have been sent are not sent again.', $(if ($k) { 'Another PACS: this address has been used before. Its own list of sent images is used again.' } else { 'Another PACS: nothing counts as sent there, so all images are sent. Both are then in the list of PACS.' })) 'Same PACS' {
@@ -77,7 +78,7 @@ $titleRows = New-Object 'Collections.ObjectModel.ObservableCollection[Dm.TitleRo
 $titleView.Filter = [Predicate[object]] { param($r) $q = $ui.TiQ.Text.Trim(); -not $q -or $r.Title.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $r.Text.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
 function Get-Uses {
     Save-Pacs; $u = @{}; $many = @($cfg.servers).Count -gt 1; $add = { param($t, $what) $t = [Dm.TitleRow]::Clean($t); if ($t) { if (-not $u.ContainsKey($t)) { $u[$t] = [Collections.ArrayList]@() }; [void]$u[$t].Add($what) } }
-    foreach ($p in $cfg.servers) { $in = if ($many) { " ($($p.name))" } else { '' }; & $add $p.ae "This program$in"; & $add $p.rae "Default$in"; $c = @{}; foreach ($x in $p.aes) { $i = $x.LastIndexOf("`t"); $t = $x.Substring($i + 1); if (-not $c[$t]) { $c[$t] = @() }; $c[$t] += $x.Substring(0, $i) }; foreach ($t in $c.Keys) { $n = $c[$t]; $k = [Dm.TitleRow]::Clean($t); if ($k) { $h = $u[$k]; if (-not $h) { $h = $u[$k] = [Collections.ArrayList]@() }; [void]$h.Add($(if ($n.Count -eq 1) { $n[0] + $in } else { "$($n.Count) clinics$in" })) } } }; $u
+    foreach ($p in $cfg.servers) { $in = if ($many) { " ($($p.name))" } else { '' }; & $add $p.ae "This program$in"; & $add $p.rae "Default$in"; $c = @{}; foreach ($x in $p.aes) { $i = $x.LastIndexOf("`t"); $t = $x.Substring($i + 1); if (-not $c[$t]) { $c[$t] = @() }; $c[$t] += $x.Substring(0, $i) }; foreach ($t in $c.Keys) { $n = $c[$t]; $k = [Dm.TitleRow]::Clean($t); if ($k) { $h = $u[$k]; if (-not $h) { $h = $u[$k] = [Collections.ArrayList]@() }; [void]$h.Add($(if ($n.Count -eq 1) { $n[0] + $in } else { "$($n.Count) clinics$in" })) } } }; foreach ($a in $cfg.auto) { if ($a) { & $add "$(Get-Field $a 'ae')" 'Auto send'; & $add "$(Get-Field $a 'rae')" 'Auto send' } }; $u
 }
 function Get-TitleOf($x) { [Dm.TitleRow]::Clean("$(Get-Field $x 'a')") }
 # A title that is written somewhere else joins the list by itself
@@ -92,7 +93,7 @@ function Show-Titles {
 }
 # Changes it everywhere: in every PACS, for every clinic, and in the list
 function Rename-Title([string]$Old, [string]$New) {
-    Save-Pacs; foreach ($p in $cfg.servers) { foreach ($k in 'ae', 'rae') { if ([Dm.TitleRow]::Clean($p[$k]) -ceq $Old) { $p[$k] = $New } }; $p.aes = @(foreach ($x in $p.aes) { if ($x.EndsWith("`t$Old", [StringComparison]::Ordinal)) { $x.Substring(0, $x.Length - $Old.Length) + $New } else { $x } }) }
+    Save-Pacs; foreach ($p in $cfg.servers) { foreach ($k in 'ae', 'rae') { if ([Dm.TitleRow]::Clean($p[$k]) -ceq $Old) { $p[$k] = $New } }; $p.aes = @(foreach ($x in $p.aes) { if ($x.EndsWith("`t$Old", [StringComparison]::Ordinal)) { $x.Substring(0, $x.Length - $Old.Length) + $New } else { $x } }) }; foreach ($a in $cfg.auto) { if ($a -is [hashtable]) { foreach ($k in 'ae', 'rae') { if ([Dm.TitleRow]::Clean($a[$k]) -ceq $Old) { $a[$k] = $New } } } }
     $text = @{}; foreach ($x in $cfg.aelist) { $text[(Get-TitleOf $x)] = "$(Get-Field $x 'd')" }; $done = $false; $cfg.aelist = @(foreach ($x in $cfg.aelist) { $t = Get-TitleOf $x; if ($t -ceq $Old -or $t -ceq $New) { if (-not $done) { $done = $true; @{ a = $New; d = $(if ($text[$New]) { $text[$New] } else { $text[$Old] }) } } } else { $x } })
     Use-Pacs; Save-Config; Write-AppLog 'info' "AE title $Old is now $New"; Update-Page
 }
@@ -122,7 +123,7 @@ $parts = [ordered]@{
     tags    = @{ n = 'Changes of tags'; k = @() }
     sort    = @{ n = 'Sorting'; k = @('levels', 'sortname', 'sorts', 'sortdate', 'sortsame') }
     speed   = @{ n = 'Speed and sending'; k = @('files', 'conn', 'low', 'timeout', 'retries', 'hours', 'hourFrom', 'hourTo', 'hourWeek', 'full') }
-    storage = @{ n = 'Storage'; k = @('sqlkind', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust') }
+    storage = @{ n = 'Index database'; k = @('sqlkind', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust') }
     log     = @{ n = 'How long the log is kept'; k = @('logkeep') }
     update  = @{ n = 'Where updates come from'; k = @('upd', 'updauto') }
 }
@@ -202,9 +203,10 @@ function Merge-Import($f, [string[]]$Keys, [bool]$Replace) {
         if ($k -eq 'sort' -and -not $Replace) { $names = @($cfg.sorts | ForEach-Object { "$_".Split("`t")[0] }); $cfg.sorts = @($cfg.sorts) + @($before.sorts | Where-Object { $names -notcontains "$_".Split("`t")[0] }) }
         if ($k -eq 'storage') { $say += @(Import-Sql $before) }
         if ($k -eq 'access') {
-            if ($cfg.mode -eq 'open' -and $before.mode -ne 'open') { $cfg.mode = 'hybrid'; $say += 'Full access is not imported. The access is Hybrid until you choose something else here.' }
+            if ($cfg.mode -eq 'open' -and $before.mode -ne 'open') { $cfg.mode = 'hybrid'; $say += 'Full access is not imported. The access is Edit copies only until you choose something else here.' }
             if ($cfg.work -and $cfg.dicom -and @(Get-Clash $cfg.work @($cfg.dicom)).Count) { foreach ($n in $before.Keys) { $cfg[$n] = $before[$n] }; $say += 'Access and folders were not changed: the work folder and the DICOM folder in the file are inside each other.' }
-            foreach ($n in 'copies', 'originals', 'sorted', 'unpacked', 'moved', 'repaired', 'pictures', 'export', 'logdir') { if ($cfg[$n] -and $cfg.dicom -and $cfg[$n] -ne $before[$n] -and @(Get-Clash $cfg[$n] @($cfg.dicom)).Count) { $cfg[$n] = ''; $say += 'A folder of its own was left out, because it is inside the DICOM folder.' } }
+            foreach ($n in 'work', 'dicom') { $e = if ($cfg[$n] -and $cfg[$n] -ne $before[$n]) { Test-AutoClash $cfg[$n] }; if ($e) { foreach ($q in $before.Keys) { $cfg[$q] = $before[$q] }; $say += "Access and folders were not changed. $e"; break } }
+            foreach ($n in 'copies', 'originals', 'sorted', 'unpacked', 'moved', 'repaired', 'pictures', 'export', 'logdir') { if ($cfg[$n] -and $cfg[$n] -ne $before[$n] -and (Test-AutoClash $cfg[$n])) { $cfg[$n] = ''; $say += 'A folder of its own was left out, because Auto send uses it.' }; if ($cfg[$n] -and $cfg.dicom -and $cfg[$n] -ne $before[$n] -and @(Get-Clash $cfg[$n] @($cfg.dicom)).Count) { $cfg[$n] = ''; $say += 'A folder of its own was left out, because it is inside the DICOM folder.' } }
             if ($cfg.logdir -ne $before.logdir) { Set-LogPlace $cfg.logdir }
         }
     }
@@ -246,7 +248,7 @@ function Import-Parts($f, [string[]]$Keys, [bool]$Replace, [string]$From) {
 # Everything becomes as it was. What has been sent, and where, is never taken back
 function Restore-Past([string]$File) {
     $o = [IO.File]::ReadAllText($File) | ConvertFrom-Json; if ($o -isnot [Management.Automation.PSCustomObject]) { throw 'The file has no settings.' }; Save-Step 'Restored earlier settings'; $day = @{}; foreach ($p in $cfg.servers) { foreach ($n in $p.nodes) { $day["$($p.id) $($n.host) $($n.port)"] = $n } }; $log = $cfg.logdir
-    foreach ($k in @($cfg.Keys)) { if ('win', 'max', 'known', 'ps7', 'menu', 'team', 'teamdir', 'teamat', 'teamjob', 'clDay', 'shared', 'sqlon', 'sqlkind', 'sqlfile', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust' -contains $k) { continue }; $cfg[$k] = $cfgNew[$k]; $v = Get-Field $o $k; if ($null -ne $v) { Set-Value $k $v } }; $ids = @($cfg.known | ForEach-Object { "$(Get-Field $_ 'id')" }); $cfg.known = @($cfg.known) + @((Get-Field $o 'known') | Where-Object { $_ -and $ids -notcontains "$(Get-Field $_ 'id')" }); Limit-Config; Read-Lists; Read-Servers
+    foreach ($k in @($cfg.Keys)) { if ('win', 'max', 'known', 'ps7', 'menu', 'team', 'teamdir', 'teamat', 'teamjob', 'clDay', 'rlDay', 'auto', 'crash', 'shared', 'sqlon', 'sqlkind', 'sqlfile', 'sqltags', 'sqlsrv', 'sqldb', 'sqlauth', 'sqluser', 'sqlenc', 'sqltrust' -contains $k) { continue }; $cfg[$k] = $cfgNew[$k]; $v = Get-Field $o $k; if ($null -ne $v) { Set-Value $k $v } }; $ids = @($cfg.known | ForEach-Object { "$(Get-Field $_ 'id')" }); $cfg.known = @($cfg.known) + @((Get-Field $o 'known') | Where-Object { $_ -and $ids -notcontains "$(Get-Field $_ 'id')" }); Limit-Config; Read-Lists; Read-Servers
     foreach ($p in $cfg.servers) { foreach ($n in $p.nodes) { $x = $day["$($p.id) $($n.host) $($n.port)"]; if ($x) { $n.day = $x.day; $n.used = $x.used } } }; $cfg.nodes = @((Get-Pacs).nodes); if ($cfg.logdir -ne $log) { Set-LogPlace $cfg.logdir }; $script:marks = Get-Marks; Use-Config $true; Save-Config -Now; Write-AppLog 'info' "Earlier settings restored: $([IO.Path]::GetFileNameWithoutExtension($File))"
 }
 # Letters outside ASCII are written as numbers, because the program file has only ASCII
@@ -267,20 +269,20 @@ function Update-SetPage {
 }
 
 # ---- Folders
-$heavy = 'copies', 'originals', 'sorted', 'unpacked', 'repaired'; $placeRows = [Dm.PlaceRow[]]@(foreach ($x in @('copies', 'Copies', 'Corrected copies. Send uses them'), @('originals', 'Originals', 'Saved before a file is overwritten'), @('sorted', 'Sorted', 'Sorted files'), @('unpacked', 'Unpacked', 'Files from archives'), @('repaired', 'Repaired', 'Files from Repair files. Send uses them'), @('pictures', 'Pictures', 'Images and films from Convert to images'), @('export', 'Export', 'Lists and reports'), @('logdir', 'Log', 'What the program has done')) { $r = New-Object Dm.PlaceRow; $r.Key = $x[0]; $r.Name = $x[1]; $r.About = $x[2]; $r }); $ui.PlaceList.ItemsSource = $placeRows
+$heavy = 'copies', 'originals', 'sorted', 'unpacked', 'repaired'; $placeRows = [Dm.PlaceRow[]]@(foreach ($x in @('copies', 'Copies', 'Corrected copies. Send uses them'), @('originals', 'Originals', 'Saved before a file is overwritten'), @('sorted', 'Sorted', 'Sorted files'), @('unpacked', 'Unpacked', 'Files from archives'), @('repaired', 'Repaired', 'Files from Repair files. Send uses them'), @('pictures', 'Pictures', 'Images and films from DICOM to image/video'), @('export', 'Export', 'Lists and reports'), @('logdir', 'Log', 'What the program has done')) { $r = New-Object Dm.PlaceRow; $r.Key = $x[0]; $r.Name = $x[1]; $r.About = $x[2]; $r }); $ui.PlaceList.ItemsSource = $placeRows
 function Get-Place([string]$k) { if ($cfg[$k]) { $cfg[$k] } else { switch ($k) { 'logdir' { [IO.Path]::Combine($DataDir, 'log') } 'copies' { Sub 'Copies' } 'originals' { Sub 'Originals' } 'sorted' { Sub 'Sorted' } 'unpacked' { Sub 'Unpacked' } 'repaired' { Sub 'Repaired' } 'pictures' { Sub 'Pictures' } 'export' { Sub 'Export' } } } }
 # Where a list is saved from the start
 function Get-ExportDir { $p = Get-Place 'export'; if ($p -and ($cfg.export -or [Dm.Space]::There($cfg.work))) { try { [void][IO.Directory]::CreateDirectory($p); return $p } catch { } }; if ($cfg.work -and [Dm.Space]::There($cfg.work)) { $cfg.work } else { '' } }
 function Get-PathRoom([double]$Taken) { if (-not $script:pathWide) { $t = New-Object Windows.Controls.TextBlock; $t.Style = $win.Resources['Path']; $t.Text = 'm' * 100; $t.Measure((New-Object Windows.Size([double]::PositiveInfinity, 100))); $script:pathWide = $t.DesiredSize.Width / 100 }; [int][Math]::Max(20, [Math]::Floor(($ui.PSettings.ActualWidth - $Taken) / $script:pathWide)) }
 function Update-Places {
-    $ui.SetMode.Text = @{ read = 'Read-only'; hybrid = 'Hybrid'; open = 'Full access'; '' = 'Not chosen yet' }[$cfg.mode]; $n = Get-PathRoom 380; $ui.SetDirs.Text = "DICOM folder: $([Dm.Many]::Short("$($cfg.dicom)", $n))$(if ($cfg.work) { "`nRoot folder for what is saved: $([Dm.Many]::Short($cfg.work, $n))" })"; $ui.SetDirs.ToolTip = "$($cfg.dicom)`n$($cfg.work)"
+    $ui.SetMode.Text = @{ read = 'Read-only'; hybrid = 'Edit copies only'; open = 'Full access'; '' = 'Not chosen yet' }[$cfg.mode]; $n = Get-PathRoom 380; $ui.SetDirs.Text = "DICOM folder: $([Dm.Many]::Short("$($cfg.dicom)", $n))$(if ($cfg.work) { "`nRoot folder for what is saved: $([Dm.Many]::Short($cfg.work, $n))" })"; $ui.SetDirs.ToolTip = "$($cfg.dicom)`n$($cfg.work)"
     foreach ($r in $placeRows) { $p = Get-Place $r.Key; $r.Own = [bool]$cfg[$r.Key]; $r.Full = $p; $r.Tip = $(if ($p) { $p } else { $null }); $r.Path = if ($p) { [Dm.Many]::Short($p, (Get-PathRoom $(if ($r.Own) { 330 } else { 165 }))) } elseif ($r.Key -eq 'export') { 'You choose a folder when you save a list' } else { 'Not used in Read-only' }; $r.Can = -not $send -and -not $job -and ([bool]$cfg.work -or 'export', 'logdir' -contains $r.Key) }
     $ui.SetKeep.SelectedIndex = @{ 0 = 0; 12 = 1; 3 = 2; 1 = 3 }[[int]$cfg.logkeep]; $ui.SetKeepD.Text = if ($cfg.logkeep) { 'There is one file for each month. Whole months that are older are deleted when the program starts.' } else { 'One small file for each month. Nothing is deleted.' }
 }
 # '' when the folder may be used. The disk is asked, so a link, a share or another drive letter to the DICOM folder is found too
 function Test-Place([string]$k, [string]$p) {
     if ($p -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { return 'Choose a whole path, for example D:\Copies.' }
-    if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { return 'The folder and the DICOM folder are inside each other. Choose another one.' }
+    if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { return 'The folder and the DICOM folder are inside each other. Choose another one.' }; $e = Test-AutoClash $p; if ($e) { return $e }
     if ($heavy -contains $k) { $o = @($heavy | Where-Object { $_ -ne $k -and (Get-Place $_) }); $l = @($o | ForEach-Object { Get-Place $_ }); if ($l.Count) { $hit = @(Get-Clash $p $l); if ($hit.Count) { $x = $o[$hit[0]]; return "The folder is also used for $(@($placeRows | Where-Object { $_.Key -eq $x })[0].Name). Files with the same name would meet there. Choose another one." } } }
     $e = Wait-For ([Dm.Away]::Write($p, "$($cfg.dicom)", $false)); if ($e.StartsWith('?')) { $e.Substring(1) } elseif ($e) { "The program cannot write in $p. $($e.TrimEnd('.')). $(Get-Advice $e)" } else { '' }
 }
@@ -381,7 +383,7 @@ function Set-Link([string]$File, [string]$To, [bool]$On) {
 function Install-Program([string]$Dir, [bool]$Desk, [bool]$Menu) {
     $i = Get-Install; $to = [IO.Path]::Combine($Dir, 'DICOM-Migrator.ps1'); $links = @{ desk = [IO.Path]::Combine($setup.desk, 'DICOM Migrator.lnk'); menu = [IO.Path]::Combine($setup.menu, 'DICOM Migrator.lnk') }; $from = if ($i -and -not (Test-Newer $AppVersion $i.version)) { $i.to } else { $ScriptPath }
     [Dm.Setup]::Put($from, [Dm.Setup]::ShaOf($from), $to); [Dm.Saver]::Write($setup.file, (@{ program = $to } | ConvertTo-Json)); if ($i -and $i.to -ne $to) { foreach ($f in $i.to, [Dm.Setup]::PreviousOf($i.to)) { if ($f -ne $ScriptPath) { [void][Dm.Win]::Delete($f) } }; foreach ($k in 'desk', 'menu') { Set-Link $links[$k] $i.to $false }; if ($i.dir -ne $DataDir) { try { [IO.Directory]::Delete($i.dir) } catch { } } }
-    Set-Link $links.desk $to $Desk; Set-Link $links.menu $to $Menu; Write-AppLog 'info' "Installed in $Dir"
+    Set-Link $links.desk $to $Desk; Set-Link $links.menu $to $Menu; if ((Test-StartMine -Data) -and $cfg.mode -ne 'read') { Set-StartWin $true }; Write-AppLog 'info' "Installed in $Dir"
 }
 function Test-Newer([string]$a, [string]$b) { $x = [Dm.Setup]::Parse($a); $y = [Dm.Setup]::Parse($b); $x -and (-not $y -or $x.CompareTo($y) -gt 0) }
 $inst = $null; $instSeen = $false
@@ -392,7 +394,7 @@ function Update-Install([switch]$Again) {
     $ui.InGo.Content = if (-not $i) { 'Install...' } elseif ($new) { "Update to $AppVersion..." } elseif ($ch) { 'Save changes...' } else { 'Installed, no changes' }; $ui.InGo.IsEnabled = ($ch -or $new) -and -not $job -and -not $send
 }
 $ui.InDesk.Add_Click({ Update-Install }); $ui.InMenu.Add_Click({ Update-Install })
-$ui.InDir.Add_Click({ $p = Select-Folder 'Where should the program be?' $setup.dir; if (-not $p) { return }; if ([IO.Path]::GetFileName($p) -ne 'DICOM Migrator') { $p = [Dm.Win]::Join($p, 'DICOM Migrator') }; if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { Show-Error 'The program cannot be in the DICOM folder. Choose another one.'; return }; $setup.dir = $p; Update-Install })
+$ui.InDir.Add_Click({ $p = Select-Folder 'Where should the program be?' $setup.dir; if (-not $p) { return }; if ([IO.Path]::GetFileName($p) -ne 'DICOM Migrator') { $p = [Dm.Win]::Join($p, 'DICOM Migrator') }; if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { Show-Error 'The program cannot be in the DICOM folder. Choose another one.'; return }; $e = Test-AutoClash $p; if ($e) { Show-Error $e; return }; $setup.dir = $p; Update-Install })
 $ui.InGo.Add_Click({
         if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; $k = @($(if ($ui.InDesk.IsChecked) { 'an icon on the desktop' }), $(if ($ui.InMenu.IsChecked) { 'one in the Start menu' }) | Where-Object { $_ }) -join ' and '
         Show-Ask "$("$($ui.InGo.Content)".TrimEnd('.'))?" @("The program is saved in $($setup.dir)$(if ($k) { ", with $k" }).", 'Settings and what has been sent stay as they are.') "$(("$($ui.InGo.Content)".TrimEnd('.') -split ' ')[0])" { try { Install-Program $setup.dir ([bool]$ui.InDesk.IsChecked) ([bool]$ui.InMenu.IsChecked) } catch { return "!$($_.Exception.GetBaseException().Message)" }; Update-Install -Again; Update-Page }
@@ -429,7 +431,7 @@ function Save-Source { $t = $ui.UpSrc.Text.Trim().Trim('"'); if ($t -eq $cfg.upd
 $ui.UpSrc.Add_LostFocus({ Save-Source }); $ui.UpSrc.Add_KeyDown({ if ($_.Key -eq 'Return') { $_.Handled = $true; Save-Source; Start-UpdateLook $false } }); $ui.UpDir.Add_Click({ $p = Select-Folder 'Folder with new versions' $cfg.upd; if ($p) { $ui.UpSrc.Text = $p; Save-Source } }); $ui.UpAuto.Add_Click({ $cfg.updauto = [bool]$ui.UpAuto.IsChecked; Save-Config })
 $ui.UpBack.Add_Click({ if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; $to = Get-ProgramFile; Show-Ask "Go back to $([Dm.Setup]::VersionOf([Dm.Setup]::PreviousOf($to)))?" @('The program restarts. The version you have now is kept, so you can change back.') 'Go back' { $to = Get-ProgramFile; try { [Dm.Setup]::Back($to) } catch { return "!$($_.Exception.GetBaseException().Message)" }; Write-AppLog 'info' "Went back from $AppVersion to $([Dm.Setup]::VersionOf($to))"; $script:ScriptPath = $to; Restart-Program } })
 function Update-Program {
-    Update-Install; $busy = [bool]$script:upJob; $ui.UpT.Text = if ($upText) { $upText } else { 'The program is never updated by itself.' }; $ui.UpGo.Content = if ($upFound) { "Update to $($upFound.Version)..." } else { 'Check for updates' }; $ui.UpGo.Style = $win.Resources[$(if ($upFound) { 'Pri' } else { [Windows.Controls.Button] })]; $ui.UpGo.IsEnabled = -not $busy; $ui.UpFile.IsEnabled = -not $busy -and -not $job -and -not $send
+    Update-Install; Update-Starting; $busy = [bool]$script:upJob; $ui.UpT.Text = if ($upText) { $upText } else { 'The program is never updated by itself.' }; $ui.UpGo.Content = if ($upFound) { "Update to $($upFound.Version)..." } else { 'Check for updates' }; $ui.UpGo.Style = $win.Resources[$(if ($upFound) { 'Pri' } else { [Windows.Controls.Button] })]; $ui.UpGo.IsEnabled = -not $busy; $ui.UpFile.IsEnabled = -not $busy -and -not $job -and -not $send
     if (-not $ui.UpSrc.IsKeyboardFocused -and -not ($upText -and [Dm.UpdateJob]::Wrong($ui.UpSrc.Text))) { $ui.UpSrc.Text = $cfg.upd }; $ui.UpAuto.IsChecked = $cfg.updauto; $old = [Dm.Setup]::VersionOf([Dm.Setup]::PreviousOf((Get-ProgramFile))); Set-Vis $ui.UpBack ([bool]$old); $ui.UpBack.Content = "Go back to $old..."
     Update-SharedCard; if ($ui.FoFiles.IsExpanded) { $ui.HomeList.ItemsSource = [Dm.PlaceRow[]]@(Get-Homes) }
     if ($ui.FoRun.IsExpanded) {
@@ -449,16 +451,17 @@ $ui.SetPs7.Add_Click({ if ($PSVersionTable.PSVersion.Major -ge 7) { $cfg.ps7 = $
 function Get-Removal([bool]$All) {
     $r = New-Object Dm.Removal(, [string[]]@(@($cfg.dicom, $cfg.copies, $cfg.originals, $cfg.sorted, $cfg.unpacked, $cfg.moved, $cfg.repaired, $cfg.pictures) + @(if ($cfg.work) { foreach ($n in 'Copies', 'Originals', 'Sorted', 'Unpacked', 'Repaired', 'Repaired from other folders', 'Fixed', 'Edited', 'Moved', 'New image IDs', 'Pictures') { Sub $n } }) | Where-Object { $_ })); $i = Get-Install
     if ($i) { foreach ($f in $i.to, [Dm.Setup]::PreviousOf($i.to)) { $r.File($f) }; foreach ($k in 'desk', 'menu') { if ($i[$k]) { $r.File($i.links[$k]) } }; $r.File($setup.file); if ($i.dir -ne $DataDir) { $r.Folders.Add($i.dir) } }
+    if ((Test-StartMine) -and ($All -or $i)) { $r.File((Get-StartFile)) }
     if ($All) { if ($cfg.logdir) { foreach ($f in [IO.Directory]::GetFiles($cfg.logdir)) { if ([Dm.LogKeep]::Mine([IO.Path]::GetFileName($f))) { $r.File($f) } } }; $r.Data($DataDir); if ($cfg.sqlfile) { foreach ($x in '', '-wal', '-shm') { $r.File("$($cfg.sqlfile)$x") } } }; $r
 }
 function Request-Remove([bool]$All) {
-    if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; if ($All) { Save-Config -Now; $book.Wait(2000) }; $r = Get-Removal $All; $script:rmAll = $All; $t = New-Object Windows.Controls.TextBlock; $t.Style = $win.Resources['D']; $t.Margin = '0,0,0,10'; $t.Text = @($r.Lines()) -join "`n"; $every = $null; if ($t.Text -match '(?m) \.\.\.$') { $t.Margin = '0,0,0,4'; $every = New-Object Windows.Controls.Button; $every.Style = $win.Resources['Link']; $every.Content = "Show all $(N $r.Files.Count) files"; $every.HorizontalAlignment = 'Left'; $every.Margin = '0,0,0,10'; $every.Tag = @($t, (@($r.Files) -join "`n")); $every.Add_Click({ param($b) $b.Tag[0].Text = $b.Tag[1]; $b.Visibility = 'Collapsed' }) }; $l = @($(if ($All) { 'This disappears. It cannot be undone:' } else { 'This disappears:' }), $t, $every) + @($(if ($All) { "What has been sent is forgotten, so a new installation would send all images again. Corrections are forgotten too, so make them again before you send. $(Size $r.Size) in all." } else { 'Settings, log and what has been sent stay.' }), "DICOM files, copies and saved originals stay$(if ($cfg.work) { ", with everything else in $($cfg.work)" })."); if ($All -and $r.Kept.Count) { $l += "Not made by the program, so it stays: $(@($r.Kept | Select-Object -First 5) -join ', ')$(if ($r.Kept.Count -gt 5) { " and $($r.Kept.Count - 5) more" })" }
+    if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; if ($All) { Save-Config -Now; $book.Wait(2000) }; $r = Get-Removal $All; $script:rmAll = $All; $t = New-Object Windows.Controls.TextBlock; $t.Style = $win.Resources['D']; $t.Margin = '0,0,0,10'; $t.Text = @($r.Lines()) -join "`n"; $every = $null; if ($t.Text -match '(?m) \.\.\.$') { $t.Margin = '0,0,0,4'; $every = New-Object Windows.Controls.Button; $every.Style = $win.Resources['Link']; $every.Content = "Show all $(N $r.Files.Count) files"; $every.HorizontalAlignment = 'Left'; $every.Margin = '0,0,0,10'; $every.Tag = @($t, (@($r.Files) -join "`n")); $every.Add_Click({ param($b) $b.Tag[0].Text = $b.Tag[1]; $b.Visibility = 'Collapsed' }) }; $l = @($(if ($All) { 'This disappears. It cannot be undone:' } else { 'This disappears:' }), $t, $every) + @($(if ($All) { "What has been sent is forgotten, so a new installation would send all images again. Corrections are forgotten too, so make them again before you send. $(Size $r.Size) in all." } else { 'Settings, log and what has been sent stay.' }), $(if (Test-StartMine) { 'It does not start with Windows any more.' }), "DICOM files, copies and saved originals stay$(if ($cfg.work) { ", with everything else in $($cfg.work)" })."); if ($All -and $r.Kept.Count) { $l += "Not made by the program, so it stays: $(@($r.Kept | Select-Object -First 5) -join ', ')$(if ($r.Kept.Count -gt 5) { " and $($r.Kept.Count - 5) more" })" }
     if ($All) { $l += 'Write REMOVE to go on:' }; if (-not $All) { Show-Ask 'Uninstall the program?' $l 'Uninstall' { Remove-Program $false } } else { Show-Ask 'Remove everything?' $l 'Remove everything' { param($t) if ($t.Trim() -ne 'REMOVE') { return '!Write REMOVE in the box to go on.' }; Remove-Program $true } '' }
 }
 function Remove-Program([bool]$All) {
     if ($job -or $send) { return '!Wait until the job is done.' }; $r = Get-Removal $All
     if (-not $All) { Write-AppLog 'info' 'Uninstalled'; $left = @($r.Run([IO.Path]::GetTempPath())); Update-Install -Again; Update-Page; Show-Ask 'The program is uninstalled' @($(if ($left.Count) { "These could not be deleted: $($left -join ', ')" }), 'This window works until you close it.') 'OK' $null; return }
-    $script:gone = $true; if ($timer) { $timer.Stop() }; $script:dirtyAt = 0; [void]$saver.Wait(5000); if ($state) { $state.Dispose(); $script:state = $null }; $script:cat = $null; $book.Wait(2000); Unlock-Data; $left = @($r.Run([IO.Path]::GetTempPath())); if ($left.Count) { Start-Sleep -Milliseconds 300; $left = @((Get-Removal $true).Run([IO.Path]::GetTempPath())) }
+    Close-Auto; Stop-Life; $script:gone = $true; if ($timer) { $timer.Stop() }; $script:dirtyAt = 0; [void]$saver.Wait(5000); if ($state) { $state.Dispose(); $script:state = $null }; $script:cat = $null; $book.Wait(2000); Unlock-Data; $left = @($r.Run([IO.Path]::GetTempPath())); if ($left.Count) { Start-Sleep -Milliseconds 300; $left = @((Get-Removal $true).Run([IO.Path]::GetTempPath())) }
     Show-Ask 'Everything is removed' @($(if ($left.Count) { "These could not be deleted: $($left -join ', ')" }), 'The program closes now.') 'Close' { & $setup.end }
 }
 $ui.OutGo.Add_Click({ Request-Remove $false }); $ui.OutAll.Add_Click({ Request-Remove $true })

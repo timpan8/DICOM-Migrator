@@ -1,5 +1,5 @@
 
-# ---------------------------------------------------------------- the common list of files, with ticks. Used by Problem files, Unpack archives and Repair files
+# ---------------------------------------------------------------- the common list of files, with ticks. Used by Problem files, Unpack zipped studies and Repair files
 # 1. Make it once, when the program starts:
 #      New-FileList 'broken' $ui.BrkPlace @(@{ h = 'File'; b = 'File'; w = '2*'; s = 'Path' }, @{ h = 'Size'; b = 'SizeText'; w = 100; s = 'Size' }, @{ h = 'Reason'; b = 'Detail'; w = '1.2*'; s = 'Detail' }) @{ Kinds = 'All reasons'; Changed = { Update-Page } }
 #    name, the Border it is put in, the columns (h heading, b what is shown: File, Name, Folder, Path, SizeText, Kind, Detail, Extra, CountText or DateText, b2 a second line in grey, two = $true up to two lines of text, w width, s sorted by: Path, Size, Date, Kind, Detail, Extra or Count, ink colour) and options:
@@ -12,6 +12,7 @@
 #      Start-Look 'broken' (New-Object Dm.ListFiles($cat, 'broken', (New-Object Dm.ListText), $true)) { param($j) Set-FileList 'broken' $j.List }
 #    The last argument: all are ticked from the start. Own texts: inherit Dm.ListText in the engine. Headings that can be opened: give Dm.PickList a list of Dm.FileGroup
 # 3. Use it: $fileLists.broken.list is a Dm.PickList (or $null) with Ticked, TickedBytes, Summary ("12 of 86 ticked, 141 KB"), Chosen() = the ticked files, Tick(which, on), Refresh() when texts have changed
+# A list of something else than files (Dm.StudyList) has its own NewView, and the option Fill that makes the whole right-click menu: param($Menu, $Row)
 $fileLists = @{}
 $fileListXaml = @'
 <DockPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
@@ -34,7 +35,7 @@ function New-FileList([string]$Name, $Place, $Columns, [hashtable]$Opt = @{}) {
     $h.Add_Click({ $l = $fileLists[$this.Uid]; if ($l.list) { $l.list.All($l.list.AllOn -ne $true) }; Update-FileTicks $l }); $l.Q.Add_TextChanged({ Update-FileView $this.Uid }); $l.K.Add_SelectionChanged({ $l = $fileLists[$this.Uid]; if (-not $l.busy) { Update-FileView $this.Uid } })
     $l.G.Add_Sorting({ $_.Handled = $true; $l = $fileLists[$this.Uid]; $l.down = $l.col -eq $_.Column.SortMemberPath -and -not $l.down; $l.col = $_.Column.SortMemberPath; Update-FileView $this.Uid })
     $l.G.Add_PreviewMouseLeftButtonDown({ Invoke-FileClick $fileLists[$this.Uid] $_ }); $l.G.Add_PreviewKeyDown({ Invoke-FileKey $fileLists[$this.Uid] $_ }); $l.G.Add_MouseDoubleClick({ $l = $fileLists[$this.Uid]; $r = Get-FileRow $_.OriginalSource; if ($r -and -not $r.IsGroup -and $_.GetPosition($l.G).X -ge 46) { $_.Handled = $true; if ($l.opt.Double) { & $l.opt.Double $r } else { Open-File $r.Rec } } })
-    $m = New-Object Windows.Controls.ContextMenu; $m.Uid = $Name; $l.G.ContextMenu = $m; $l.G.Add_ContextMenuOpening({ $l = $fileLists[$this.Uid]; $r = Get-FileRow $_.OriginalSource; if (-not $r -and $l.G.SelectedItem -and $_.CursorLeft -lt 0) { $r = $l.G.SelectedItem }; if (-not $r) { $_.Handled = $true; return }; $l.G.SelectedItem = $r; Set-FileMenu $l $r })
+    $m = New-Object Windows.Controls.ContextMenu; $m.Uid = $Name; $l.G.ContextMenu = $m; $l.G.Add_ContextMenuOpening({ $l = $fileLists[$this.Uid]; $r = Get-FileRow $_.OriginalSource; if (-not $r -and $l.G.SelectedItem -and $_.CursorLeft -lt 0) { $r = $l.G.SelectedItem }; if (-not $r) { $_.Handled = $true; return }; $l.G.SelectedItem = $r; if ($l.opt.Fill) { & $l.opt.Fill $l.G.ContextMenu $r } else { Set-FileMenu $l $r } })
     $Place.Child = $x; Set-FileList $Name $null
 }
 # Shows a new list. $null = nothing to show, and Text says why
@@ -47,11 +48,11 @@ function Set-FileList([string]$Name, $List, [string]$Text = '') {
 }
 function Update-FileView([string]$Name) {
     $l = $fileLists[$Name]; if (-not $l.list) { return }; $k = if ($l.K.SelectedItem) { "$($l.K.SelectedItem.Tag)" } else { '' }
-    Start-Look "view $Name" (New-Object Dm.ViewJob($l.list, $l.Q.Text, $k, "$($l.col)", [bool]$l.down)) { param($j, $n) $l = $fileLists[$n.Substring(5)]; if (-not [object]::ReferenceEquals($l.list, $j.List)) { return }; $l.G.ItemsSource = $j.Use(); foreach ($c in $l.G.Columns) { $c.SortDirection = if ($l.col -and $c.SortMemberPath -eq $l.col) { if ($l.down) { 'Descending' } else { 'Ascending' } } else { $null } }; $l.None.Text = if ($j.List.Rows.Count) { '' } elseif ($l.opt.None) { $l.opt.None } else { 'No file matches the search.' }; Set-Vis $l.G ($j.List.Rows.Count -gt 0); Update-FileTicks $l }
+    Start-Look "view $Name" $(if ($l.list -is [Dm.PickList]) { New-Object Dm.ViewJob($l.list, $l.Q.Text, $k, "$($l.col)", [bool]$l.down) } else { $l.list.NewView($l.Q.Text, $k, "$($l.col)", [bool]$l.down) }) { param($j, $n) $l = $fileLists[$n.Substring(5)]; if (-not [object]::ReferenceEquals($l.list, $j.List)) { return }; $l.G.ItemsSource = $j.Use(); foreach ($c in $l.G.Columns) { $c.SortDirection = if ($l.col -and $c.SortMemberPath -eq $l.col) { if ($l.down) { 'Descending' } else { 'Ascending' } } else { $null } }; $l.None.Text = if ($j.List.Rows.Count) { '' } elseif ($l.opt.None) { $l.opt.None } else { 'No file matches the search.' }; Set-Vis $l.G ($j.List.Rows.Count -gt 0); Update-FileTicks $l }
 }
 # The box in the heading, and the page
 function Update-FileTicks($l, [switch]$Quiet) { $l.H.IsChecked = $(if ($l.list) { $l.list.AllOn } else { $false }); $l.H.IsEnabled = $l.list -and $l.list.CanTickN -gt 0; if (-not $Quiet -and $l.opt.Changed) { & $l.opt.Changed } }
-function Get-FileRow($e) { while ($e -and $e -isnot [Windows.Controls.DataGridRow]) { if ($e -is [Windows.Media.Visual]) { $e = [Windows.Media.VisualTreeHelper]::GetParent($e) } elseif ($e -is [Windows.FrameworkContentElement]) { $e = $e.Parent } else { return $null } }; if ($e -and $e.Item -is [Dm.PickRow]) { $e.Item } }
+function Get-FileRow($e) { while ($e -and $e -isnot [Windows.Controls.DataGridRow]) { if ($e -is [Windows.Media.Visual]) { $e = [Windows.Media.VisualTreeHelper]::GetParent($e) } elseif ($e -is [Windows.FrameworkContentElement]) { $e = $e.Parent } else { return $null } }; if ($e -and ($e.Item -is [Dm.PickRow] -or $e.Item -is [Dm.RelayRow])) { $e.Item } }
 function Switch-FileGroup($l, $Row) { if ($l.opt.Group) { & $l.opt.Group $Row; return }; $g = $Row.Group; Edit-Rows $l.G { $l.list.Open($g, -not $g.Open); $l.G.ItemsSource = $l.list.Rows } }
 function Invoke-FileClick($l, $e) {
     $r = Get-FileRow $e.OriginalSource; if (-not $r -or -not $l.list) { return }; $o = $e.OriginalSource; while ($o -and $o -isnot [Windows.Controls.DataGridRow]) { if ($o -is [Windows.Controls.Button]) { return }; if ($o -isnot [Windows.Media.Visual]) { break }; $o = [Windows.Media.VisualTreeHelper]::GetParent($o) }
@@ -161,7 +162,7 @@ function Request-Rule {
     Show-Ask "$(Plural $n 'image') $(if ($n -eq 1) { 'has' } else { 'have' }) already been sent" @("Of the $(Plural $a.Count 'image ID') that $(if ($a.Count -eq 1) { 'is' } else { 'are' }) ticked, $(N $n) already $(if ($n -eq 1) { 'has' } else { 'have' }) an image in the PACS.", 'If another image is chosen for them, it is sent with the same ID. The PACS may keep the old image, or replace it.') $(if ($b.Count) { 'Leave those as they are' } else { 'Change nothing' }) { if ($script:picks[1].Count) { Start-Pick $script:picks[1] } } -Other 'Use the rule for them too' -OtherAct { Start-Pick $script:picks[0] }
 }
 function Start-Pick($Wants, [switch]$Next) {
-    if ($send) { Show-Error 'Wait until the sending is done, or stop it first.'; return }; $to = Sub 'New image IDs'; if ($Wants[0].How -eq 'all') { if ($cfg.mode -eq 'read') { Show-Error 'Read-only does not save copies. Change the access to Hybrid first, at the top of the menu.'; return }; $e = Test-Target $to; if ($e) { Show-Error $e; return } } elseif (-not $to) { $to = [IO.Path]::Combine((Get-Home), 'New image IDs') }
+    if ($send) { Show-Error 'Wait until the sending is done, or stop it first.'; return }; $to = Sub 'New image IDs'; if ($Wants[0].How -eq 'all') { if ($cfg.mode -eq 'read') { Show-Error 'Read-only does not save copies. Change the access to Edit copies only first, at the top of the menu.'; return }; $e = Test-Target $to; if ($e) { Show-Error $e; return } } elseif (-not $to) { $to = [IO.Path]::Combine((Get-Home), 'New image IDs') }
     $prob.next = [bool]$Next; Start-Work (New-Object Dm.PickJob($cat, $state, $Wants, $to, $fixes)) { param($j)
         Write-AppLog 'info' "Same ID: a choice was made for $(Plural $j.Groups 'image ID'), $(Plural $j.Copies 'copy') with new IDs, $(N $j.Failed) failed"; if ($j.Result) { Use-Catalog $j.Result }
         if ($j.Failed) { Show-Ask 'Some choices could not be carried out' @("$(Plural $j.Failed 'file') could not be used, so $(if ($j.Failed -eq 1) { 'its' } else { 'their' }) image IDs are as before. See the log.") 'OK' $null }
@@ -198,7 +199,7 @@ function Request-One($Rec) {
 function Start-SideRule([string]$How) { $f = Get-SideFiles; $w = New-Object 'Collections.Generic.List[Dm.Want]'; $w.Add((New-Object Dm.Want($f[0], $How, $null, 'sent'))); Start-Pick $w }
 $ui.SideAll.Add_Click({ Start-SideRule 'all' }); $ui.SideNone.Add_Click({ Start-SideRule 'none' }); $ui.SideUndo.Add_Click({ Start-SideRule 'undo' })
 
-# ---------------------------------------------------------------- Unpack archives
+# ---------------------------------------------------------------- Unpack zipped studies
 function Test-ZipIn { $cfg.mode -eq 'open' -and $ui.ZipIn.SelectedIndex -eq 1 }
 function Update-Unpack {
     Set-AnonNote $ui.ZipAnon $anonNot $true; $far = [bool]$ui.ZipOwn.IsChecked; $ui.ZipScan.Content = "Found by the scan ($(N (Get-ProblemCount 'zip')))"; Set-Vis $ui.ZipFrom $far; Set-Path $ui.ZipPath $(if ($prob.zipFrom) { $prob.zipFrom } else { 'Not chosen yet' }); $ready = Update-ProblemList 'zip'; $l = $fileLists.zip.list; $open = $cfg.mode -eq 'open'; if (-not $open -and $ui.ZipThen.SelectedIndex) { $ui.ZipThen.SelectedIndex = 0 }; if (-not $open -and $ui.ZipIn.SelectedIndex) { $ui.ZipIn.SelectedIndex = 0 }

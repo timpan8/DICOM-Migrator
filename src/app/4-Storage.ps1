@@ -1,4 +1,4 @@
-# ---------------------------------------------------------------- Settings, Storage: no database, the built-in one (a file) or SQL Server. It gets the list of files, what has been sent, tags and settings
+# ---------------------------------------------------------------- Settings, Index database: no database, the built-in one (a file) or SQL Server. It gets the list of files, what has been sent, tags and settings
 # The files on this computer are always what the program works with. $sql (Dm.SqlFollow) copies them in the background, so nothing waits for the database
 $sqlDirty = $true; $sqlFix = $null; $sqlSeen = 0; $sqlLost = $false; $sqlStops = 0; $sqlShow = if ($cfg.sqlon) { [int]$cfg.sqlkind } else { 0 }; $sqlFrom = $null; $sqlOffer = ''; $sqlOfferOf = ''; $sqlSize = 0L; $sqlSizeAt = [DateTime]::MinValue;   # sqlShow: 0 none, 1 built-in, 2 SQL Server $sqlTest = $null; $sqlOk = ''; $sqlPw = 0; $sqlArch = $null; $sqlKeyBad = $false; $sqlDead = $false
 $SqlKey = [IO.Path]::Combine($DataDir, 'sql.key')
@@ -18,7 +18,7 @@ function Get-TagAsk { if ($cfg.sqlon -and $cfg.sqltags -and $cfg.dicom -and -not
 function New-SqlFetch([string]$Id, [string]$Path) { New-Object Dm.SqlFetch((New-SqlAt), $Id, (Get-Home $Path), $Path) }
 function Start-Sql {
     if (-not $cfg.sqlon -or $sql -or -not $state) { return }; $a = New-SqlAt; $script:sqlKeyBad = $cfg.sqlkind -eq 2 -and $cfg.sqlauth -eq 1 -and -not $a.Password
-    if ($sqlKeyBad) { Write-AppLog 'warn' 'Database: the password cannot be read here. Write it again under Settings, Storage'; return }
+    if ($sqlKeyBad) { Write-AppLog 'warn' 'Database: the password cannot be read here. Write it again under Settings, Index database'; return }
     $l = New-Object 'Collections.Generic.List[Dm.SqlPacs]'; foreach ($p in @($cfg.servers) + @($cfg.known)) { $x = New-Object Dm.SqlPacs; $x.Id = "$(Get-Field $p 'id')"; $x.Name = "$(Get-Field $p 'name')"; $x.At = "$(Get-Field $p 'at')"; if ($x.Id -and -not $l.Exists({ param($y) $y.Id -ceq $x.Id })) { $l.Add($x) } }
     try { $script:sql = New-SqlFollow $a $l } catch { $script:sqlDead = $true; Write-AppLog 'error' "Database: $($_.Exception.GetBaseException().Message)"; return }
     $sql.AllTags = [bool]$cfg.sqltags; $sql.From = $sqlFrom; $script:sqlFrom = $null; $script:sqlDirty = $true; $script:sqlSeen = 0; $script:sqlLost = $false; $script:sqlStops = 0
@@ -46,7 +46,7 @@ function Update-Sql {
     if (-not $sql) { if (Use-SqlHolds) { return }; if ($page -eq 'Settings' -and $sqlTest -and $ui.StStorage.IsChecked) { Update-Storage }; return }
     $x = ''; while ($sql -and $sql.Log.TryDequeue([ref]$x)) { $i = $x.IndexOf('|'); Write-AppLog $x.Substring(0, $i) $x.Substring($i + 1) }
     if ($cat -and -not [object]::ReferenceEquals($sql.Cat, $cat)) { $sql.Cat = $cat }; $sql.Busy = [bool]($job -or $send); $sql.AllTags = [bool]$cfg.sqltags
-    if ($sql.LostIt -and -not $sqlLost) { $script:sqlLost = $true; $s = Get-Sending; if ($s) { $s.Stop = $true; $s.Paused = $false }; if ($s) { Show-Ask 'Another computer has taken over this archive' @('Sending has stopped here, so no image is sent twice. Images that were on their way are finished and noted.', 'See Settings, Storage.') 'OK' $null } } elseif (-not $sql.LostIt) { $script:sqlLost = $false }
+    if ($sql.LostIt -and -not $sqlLost) { $script:sqlLost = $true; $s = Get-Sending; if ($s) { $s.Stop = $true; $s.Paused = $false }; if ($s) { Show-Ask 'Another computer has taken over this archive' @('Sending has stopped here, so no image is sent twice. Images that were on their way are finished and noted.', 'See Settings, Index database.') 'OK' $null } } elseif (-not $sql.LostIt) { $script:sqlLost = $false }
     # News that came while images are sent: some of them may be held now, sent already or get another clinic
     if ($sql.Stops -ne $sqlStops) { $script:sqlStops = $sql.Stops; $s = Get-Sending; if ($s -and -not $s.Stop) { $s.Stop = $true; $s.Paused = $false; Write-AppLog 'warn' 'Database: sending has stopped, because of news from another computer'; Show-Ask 'Sending has stopped' @($(if ($sql.Phase -eq 'wait') { "$($sql.Holder) works with this archive now." } elseif ($sql.Harm) { "$($sql.Harm)." } else { 'Another computer has sent, held or changed something in this archive. It is used here now.' }), 'Images that were on their way are finished and noted. Look at the page Send before you start again.') 'OK' $null } }
     if (-not $job -and -not $send) {
@@ -67,10 +67,10 @@ $sqlRulesBad = $false
 
 # ---- before anything is sent. '' when it may start
 # What sends images to a PACS now, or nothing
-function Get-Sending { if ($send) { $send } elseif ($job -is [Dm.Trial] -or ($job -is [Dm.CloneJob] -and $job.Sends)) { $job } }
+function Get-Sending { if ($send) { $send } elseif ($job -is [Dm.Trial] -or ($job -is [Dm.CloneJob] -and $job.Sends) -or ($job -is [Dm.RelayJob] -and -not $relay.Plan.Files)) { $job } }
 function Test-SqlSend {
     if ($sql -and $sql.Harm) { return "$($sql.Harm). Nothing is sent before you have chosen what to do." }; $n = if ($sql) { $sql.Stops }
-    if (Test-SqlFresh) { return 'What other computers have sent or hold in this archive has not been read from the database. Nothing is sent before that. See Settings, Storage.' }
+    if (Test-SqlFresh) { return 'What other computers have sent or hold in this archive has not been read from the database. Nothing is sent before that. See Settings, Index database.' }
     if ($cfg.dicom -and [Dm.SqlFollow]::Waits((Get-Home))) { return 'What another computer holds is taken over now. Try again in a moment.' }
     if (-not $sql) { return '' }; if ($sqlRulesBad) { return 'The corrections or split clinic names from another computer could not be read, so images could be sent wrong. See the log.' }; $h = $false; $who = $sql.MaySend([ref]$h)
     if ($h) { "$who works with this archive now, so nothing is sent from here." } elseif ($who) { 'The program is reading from the database what other computers have sent. Try again in a moment.' } else { if (-not (Get-Sending)) { $script:sqlStops = $n }; '' }
@@ -148,7 +148,7 @@ function Test-SqlFile { Wait-For (New-Object Dm.SqlTry (New-SqlAt 1)) 35 }
 $ui.SqStart.Add_Click({ if ($job -or $send) { return }; $e = (New-SqlAt 1).Bad(); if (-not $e) { $e = Test-SqlFile }; if ($e) { Show-Fail 'The database cannot be used' $e; return }; Set-Sql 1 })
 $ui.SqPlace.Add_Click({
         if ($job -or $send) { Show-Error 'Wait until the job is done, or stop it first.'; return }; $old = Get-SqlFile; $p = Select-Folder 'Where should the database file be?' ([IO.Path]::GetDirectoryName($old)); if (-not $p) { return }; $f = [IO.Path]::Combine($p, 'DICOM-Migrator.db'); if ($f -eq $old) { return }
-        if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { Show-Error 'The database cannot be in the DICOM folder. Choose another one.'; return }; $e = [Dm.SqlLite]::Place($f); if ($e) { Show-Error $e; return }
+        if ($cfg.dicom -and @(Get-Clash $p @($cfg.dicom)).Count) { Show-Error 'The database cannot be in the DICOM folder. Choose another one.'; return }; $e = Test-AutoClash $p; if (-not $e) { $e = [Dm.SqlLite]::Place($f) }; if ($e) { Show-Error $e; return }
         $was = $cfg.sqlfile; $from = New-SqlAt 1; $cfg.sqlfile = $f; $e = Test-SqlFile; if ($e) { $cfg.sqlfile = $was; Show-Fail 'The database cannot be used' $e; return }
         if ($cfg.sqlon -and $cfg.sqlkind -eq 1) { Save-SqlStop; Stop-Sql; $script:sqlRulesBad = $false; $script:sqlFrom = $from; $script:sqlDead = $false; Start-Sql; Write-AppLog 'info' "Database: moved to $f"; Show-Ask 'The database is in the new place' @("Everything is saved in $f from now on, and what was saved before is copied in the background.", "The old file is still in $old. Delete it when the copy is done, because it holds patient data.") 'OK' $null }; $script:sqlSizeAt = [DateTime]::MinValue; Save-Config -Now; Update-Page
     })
@@ -165,8 +165,8 @@ $ui.SqCopy.Add_Click({ try { [Windows.Clipboard]::SetText($ui.SqScript.Text); $u
 # Settings from a file: a database is never turned on by them, and another server has to be tested first
 function Import-Sql($Before) {
     $k = [int]$cfg.sqlkind; if ($k -lt 1 -or $k -gt 2) { $k = $cfg.sqlkind = [int]$Before.sqlkind }; $srv = [bool]@($Before.Keys | Where-Object { $_ -ne 'sqlkind' -and $_ -ne 'sqltags' -and "$($Before[$_])" -cne "$($cfg[$_])" }).Count
-    if ($cfg.sqlon) { $cfg.sqlkind = [int]$Before.sqlkind; if ($cfg.sqlkind -eq 2 -and $srv) { $script:sqlTest = $null; Set-Sql 0; $script:sqlShow = 2; Show-SqlForm; return 'The database is turned off, because the file has another server. Test it under Storage, then start using it.' }; Show-SqlForm; if ($k -ne $cfg.sqlkind) { return "The file has another choice under Storage. $(Get-SqlName) is still used here." }; return }
-    $script:sqlTest = $null; $script:sqlShow = $k; Show-SqlForm; if ($k -eq 2) { 'SQL Server is not turned on by an import. Test it under Storage first. A password is never in the file.' } elseif ($k -ne [int]$Before.sqlkind) { 'The built-in database is not turned on by an import. Start using it under Storage.' }
+    if ($cfg.sqlon) { $cfg.sqlkind = [int]$Before.sqlkind; if ($cfg.sqlkind -eq 2 -and $srv) { $script:sqlTest = $null; Set-Sql 0; $script:sqlShow = 2; Show-SqlForm; return 'The database is turned off, because the file has another server. Test it under Index database, then start using it.' }; Show-SqlForm; if ($k -ne $cfg.sqlkind) { return "The file has another choice under Index database. $(Get-SqlName) is still used here." }; return }
+    $script:sqlTest = $null; $script:sqlShow = $k; Show-SqlForm; if ($k -eq 2) { 'SQL Server is not turned on by an import. Test it under Index database first. A password is never in the file.' } elseif ($k -ne [int]$Before.sqlkind) { 'The built-in database is not turned on by an import. Start using it under Index database.' }
 }
 # ---- an archive that another computer has read
 function Show-SqlArchives { $ui.SqArchD.Text = 'Reading...'; $ui.SqArch.ItemsSource = $null; Start-Look 'sqlarch' (New-Object Dm.SqlList (New-SqlAt)) { param($j) $script:sqlArch = $j.Rows; $ui.SqArch.ItemsSource = @(foreach ($a in $j.Rows) { [pscustomobject]@{ Root = $a.Root; Id = $a.Id; Can = $a.Scanned -gt 0; About = "$(Plural $a.Images 'image') in $(Plural $a.Files 'file'), $(Size $a.Bytes)$(if ($a.Holder) { ". Used by $($a.Holder)" })$(if (-not $a.Scanned) { '. Not completely copied yet' })" } }); $ui.SqArchD.Text = if ($j.Rows.Count) { 'Open an archive here without scanning it again. This computer must be able to read the same DICOM files.' } else { 'There are no archives in the database yet.' } } }
@@ -177,7 +177,7 @@ function Select-SqlArchive($Row) { if ($job -or $send) { Show-Error 'Wait until 
 }
 function Select-SqlFolder { $p = Select-Folder 'Where are the DICOM files of this archive?' $sqlRow.Root; if ($p) { Open-SqlArchive $sqlRow.Id $p } }
 function Open-SqlArchive([string]$Id, [string]$Path, [switch]$Blind) {
-    if ($cfg.work -and @(Get-Clash $Path @($cfg.work)).Count) { Show-Error "The folder and the work folder $($cfg.work) are inside each other. Choose another one, or change the work folder under Settings."; return }; $e = if ($Blind) { '' } else { Test-Folder $Path ($cfg.mode -eq 'open') }; if ($e) { Show-Fail 'The folder cannot be used' "$($e.TrimEnd('.')): $Path"; return }
+    $e = Test-AutoClash $Path; if ($e) { Show-Error $e; return }; if ($cfg.work -and @(Get-Clash $Path @($cfg.work)).Count) { Show-Error "The folder and the work folder $($cfg.work) are inside each other. Choose another one, or change the work folder under Settings."; return }; $e = if ($Blind) { '' } else { Test-Folder $Path ($cfg.mode -eq 'open') }; if ($e) { Show-Fail 'The folder cannot be used' "$($e.TrimEnd('.')): $Path"; return }
     $script:sqlPath = $Path; if ($Path -eq $cfg.dicom) { Stop-Sql }
     $f = New-SqlFetch $Id $Path; $f.Blind = [bool]$Blind; Start-Work $f -Root $Path -Done { param($j) if ($j.Stop) { if (-not $sql) { Start-Sql }; return }; Write-AppLog $(if ($j.Wrong) { 'warn' } else { 'info' }) "Database: the archive $($j.Found.Root) is opened from $sqlPath. $(if ($j.Kept) { 'The list of files here was as new and is kept' } else { "$(Plural $j.Found.Files 'file'). Compared $(N $j.Checked) of them with the folder, $(N $j.Wrong) differ" })"; if ($j.Settings -and $j.SettingsOf -ne $env:COMPUTERNAME) { $script:sqlOffer = $j.Settings; $script:sqlOfferOf = $j.SettingsOf }; if ($sqlPath -eq $cfg.dicom) { Open-Data } else { Set-Dicom $sqlPath } }
 }

@@ -7,4 +7,4 @@ foreach ($t in [Dm.Rec].Assembly.GetTypes()) {
     try { [Runtime.CompilerServices.RuntimeHelpers]::RunClassConstructor($t.TypeHandle) } catch { $e = $_.Exception.GetBaseException(); $bad++; Write-Host "FAIL $($t.FullName): $($e.GetType().Name) $($e.Message) $("$($e.StackTrace)".Split("`n")[-1].Trim())" }
 }
 if ($n -lt 50) { $bad++; Write-Host "FAIL only $n types have an initialiser" }
-$script:quit = $true; $win.Close(); if ($state) { $state.Dispose() }; $book.Wait(1000); Unlock-Data; Write-Host "$n types, $($n - $bad) good, $bad bad (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }
+$script:quit = $true; $win.Close(); if ($state) { $state.Dispose() }; $book.Wait(1000); Unlock-Data; Write-Host "$n types, $($n - $bad) good, $bad bad (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }; exit 0

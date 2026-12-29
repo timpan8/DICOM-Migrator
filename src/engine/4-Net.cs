@@ -99,7 +99,7 @@ namespace Dm
             do
             {
                 int k = Math.Min(max, n); n -= k; byte f = (byte)(last && n == 0 ? 2 : 0); int at = off - 12 - sn;
-                if (k >= 32768 && at >= 0) { Head12(b, off - 12, k, id, f); if (sn > 0) { Buffer.BlockCopy(st, 0, b, at, sn); sn = 0; } Raw(b, at, off + k - at); }
+                if (k >= 32768 && at >= 0) { byte[] was = null; if (Keep) { was = new byte[off - at]; Buffer.BlockCopy(b, at, was, 0, was.Length); } try { Head12(b, off - 12, k, id, f); if (sn > 0) { Buffer.BlockCopy(st, 0, b, at, sn); sn = 0; } Raw(b, at, off + k - at); } finally { if (was != null) Buffer.BlockCopy(was, 0, b, at, was.Length); } }
                 else { Room(k + 12); Head12(st, sn, k, id, f); Buffer.BlockCopy(b, off, st, sn + 12, k); sn += k + 12; }
                 off += k;
             } while (n > 0);
@@ -121,6 +121,11 @@ namespace Dm
             Flush(); Used = Mono.Now; wait = (int)Math.Min(3600000, waits + all / 10000); return m;   // very large images take time to save
         }
 
+        // Keep: the image is the same in memory after it has been sent, so that it can be sent again
+        internal bool Keep; byte going;
+        // An image that is sent while it still comes from somewhere else. Every part but the last has an even number of bytes, and 12 free bytes in front of it
+        internal ushort Begin(Loaded l) { going = ctx[l.Pair]; ushort m = Command(going, 1, l.Cls, l.Sop, true); Data(going, l.B, l.Start, l.N - l.Start, false); return m; }
+        internal void Part(byte[] b, int off, int n, bool last, long all) { Data(going, b, off, n, last); if (!last) return; Flush(); Used = Mono.Now; wait = (int)Math.Min(3600000, waits + all / 10000); }
         // How long an answer may take. The first conversation has a shorter limit
         internal void Limit(int ms) { wait = waits = ms; s.SendTimeout = ms; }
 
@@ -181,7 +186,7 @@ namespace Dm
     sealed class Loaded
     {
         public const int Front = 1024; const int Whole = 8 << 20, Part = 2 << 20;
-        public Work W; public byte[] B; public int Start, N; public string Error = "", Cls = "", Ts = "", Sop = "", Pair = ""; public SafeFileHandle Rest; public long RestLen; public bool Retry, Disk, Cutoff, Need, Spoiled, Bare; public string Veil = ""; public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false);
+        public Work W; public byte[] B; public int Start, N; public string Error = "", Cls = "", Ts = "", Sop = "", Pair = ""; public SafeFileHandle Rest; public long RestLen; public bool Retry, Disk, Cutoff, Need, Spoiled, Bare, Copy; public string Veil = "", Bar = ""; public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false);
         readonly Head H = new Head(); static readonly byte[] none = new byte[0]; bool pad; long pixels; uint pixelLen; Ahead a1, a2;
         sealed class Ahead { public byte[] B; public int N; public string Error; public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false); }
                 // CHECKSUM OF A CORRECTED COPY. Known: State has a checksum of the file, Should: what it is. It covers the bytes of the file from the first to the last, before anything is changed or converted.
@@ -204,7 +209,7 @@ namespace Dm
                 Ts = H.Ts; Start = H.DataStart; if (H.Deflated) { Ts = Assoc.Deflated; int p = 132; while (p + 12 < N && B[p] == 2 && B[p + 1] == 0) { bool lg = B[p + 4] == 79 || B[p + 4] == 85 && B[p + 5] == 78; p += lg ? 12 + BitConverter.ToInt32(B, p + 8) : 8 + (B[p + 6] | B[p + 7] << 8); if (p < 0) break; } Start = p; }
                 if (Start < 0 || Start >= N) { Error = "The file header is too large"; return; }
                 Cls = H.Str(0x00080016); Sop = H.Str(0x00080018); pixels = H.Deflated ? -1 : H.PixelPos; pixelLen = H.PixelLen; if (Cls.Length == 0 || Sop.Length == 0) { Error = "The image has no type or ID"; return; }
-                if (!Scanner.SopOf(H).Equals(want)) { Error = "The file has changed since the scan"; return; } if (Veil.Length > 0 && H.Str(0x00120063) != Veil) { Bare = true; Error = State.BareWhy; return; }
+                if (!Scanner.SopOf(H).Equals(want)) { Error = "The file has changed since the scan"; return; } if (Veil.Length > 0 && H.Str(0x00120063) != Veil) { Bare = true; Error = State.BareWhy; return; } if (Copy && Veil.Length == 0 && Anon.Stale(H.Str(0x00120063))) { Bare = true; Error = State.OldWhy; return; }
                 RestLen = len - N; if (big && (N - Start & 1) == 1) { N--; RestLen++; } if (big) { Win.Seek(f, N); Rest = f; f = null; }
                 if (!H.Deflated && pixelLen == 0xFFFFFFFF && pixels > 0) { frag = true; ended = false; have = 0; skip = Math.Max(0, pixels - N); if (pixels < N && !Walk(B, (int)pixels, N - (int)pixels) || !big && !ended) { Cutoff = true; Error = "The image is cut off or damaged: its end is missing"; if (Known) Spoil(); return; } }
                 if (Known && big) { sum.Reset(); sum.Add(B, 0, N); }
@@ -215,6 +220,8 @@ namespace Dm
             catch (Exception) { Error = "The file is damaged"; }
             finally { H.B = none; if (f != null) f.Dispose(); if (Error.Length > 0) Free(); }
         }
+        // An image that is already in memory, read by h. b: a whole file with at least 16 free bytes after n, start: where the tags begin
+        internal void Hold(byte[] b, int start, int n, Head h, string cls, string sop, string ts) { Error = ""; Cutoff = frag = Retry = Disk = Pressed = Need = Spoiled = Known = false; Rest = null; RestLen = 0; B = b; Start = start; N = n; Cls = cls; Sop = sop; Ts = ts; Pair = cls + "|" + ts; pixels = h.Deflated ? -1 : h.PixelPos; pixelLen = h.PixelLen; pad = (n - start & 1) == 1; if (pad) B[N++] = 0; }
         // Size and time when the file was opened. A file that is written to while it is sent would become a mix of two images
         [DllImport("kernel32", SetLastError = true)] static extern bool GetFileInformationByHandle(SafeFileHandle h, [Out] byte[] b);
         long size0, time0; readonly byte[] info = new byte[52];
@@ -262,9 +269,12 @@ namespace Dm
             pad = (N - Start + RestLen & 1) == 1; if (pad && Rest == null) B[N++] = 0;
         }
         // For a PACS that only takes the simplest format: the tags are written again without their types. The pixels are not touched
-        public bool Simplify()
+        public bool Simplify() { return Simplify(false); }
+        // part: the rest of the image has not come yet. The one who sends it checks that nothing follows the pixels
+        internal long Pixels { get { return pixels < 0 || pixelLen == 0xFFFFFFFF ? -1 : pixels + pixelLen - Start; } }
+        internal bool Simplify(bool part)
         {
-            if (Ts != Assoc.ExplicitVr || pixels <= Start || pixels > N || pixelLen == 0xFFFFFFFF) return false; long after = N + RestLen + (Rest != null && pad ? 1 : 0) - pixels; if (after != pixelLen && after != (long)pixelLen + (pixelLen & 1)) return false;
+            if (Ts != Assoc.ExplicitVr || pixels <= Start || pixels > N || pixelLen == 0xFFFFFFFF) return false; long after = N + RestLen + (Rest != null && pad ? 1 : 0) - pixels; if (!part && after != pixelLen && after != (long)pixelLen + (pixelLen & 1)) return false;
             using (MemoryStream o = new MemoryStream()) { if (!Plain(o, Start, (int)pixels, 0) || o.Length > pixels) return false; Start = (int)(pixels - o.Length); Buffer.BlockCopy(o.GetBuffer(), 0, B, Start, (int)o.Length); } Ts = Assoc.ImplicitVr; Pair = Cls + "|" + Ts; return true;
         }
         static void Out(MemoryStream o, byte[] b, int tag, uint len) { o.Write(b, tag, 4); o.Write(BitConverter.GetBytes(len), 0, 4); }
@@ -341,6 +351,50 @@ namespace Dm
         public volatile bool Trouble; internal double Taken; internal double Tokens = 1; internal DateTime TokenAt = Mono.Now; internal readonly Dictionary<string, DateTime> AeNo = new Dictionary<string, DateTime>(); internal readonly HashSet<string> BadAe = new HashSet<string>(), GoodAe = new HashSet<string>(), Plain = new HashSet<string>(); internal readonly Dictionary<string, bool> Takes = new Dictionary<string, bool>(); internal Flow Flow; internal volatile int Cap = int.MaxValue; internal DateTime CapAt, CapNo; internal double CapWait = 3; internal int CapStep = 1; internal bool Idle, WasDown; internal volatile bool NoWindow, WindowOk;
         internal int Fails, Streak, Patience = 50, Flying; internal long FlyBytes, lastS, lastB; internal double Backoff; internal DateTime Starved, LastOk, BadSince, DownSince, Reached, ProbeAt; internal bool Full; internal readonly Dictionary<int, long> Codes = new Dictionary<int, long>(); internal string AnyAe = "";
         public static Node Make(string host, int port, double weight, double perSecond, double gbDay, long dayBytes) { Node n = new Node(); n.Host = host; n.Port = port; n.Weight = weight; n.MaxPerSecond = perSecond; n.MaxGbDay = gbDay; n.DayBytes = dayBytes; return n; }
+    }
+    // One common count of the connections to each server, for everything that shares the user's limit (Auto send and PACS to PACS). A place is taken before a connection is opened and given back when it is closed,
+    // so the limit cannot be passed however late anybody hears about a change. Share only says who may have how many, and who has too many closes what is too much
+    public sealed class Seats
+    {
+        static readonly Dictionary<string, Seats> all = new Dictionary<string, Seats>(StringComparer.OrdinalIgnoreCase); public static volatile int Most = -1;   // the user's limit now, 0 = none. -1: what each of them was started with
+        public static volatile int TurnMs = 3000; public static volatile ConcurrentQueue<string> Trace; static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        internal readonly List<Seat> L = new List<Seat>(); internal string Name; internal int Open;
+        public static Seat Join(string host, int port, string who, int most, bool rest) { string k = host.Trim() + ":" + port; Seats s; lock (all) if (!all.TryGetValue(k, out s)) { s = new Seats(); s.Name = k; all[k] = s; } Seat x = new Seat(); x.S = s; x.Who = who; x.Own = most; x.Rest = rest; lock (s.L) s.L.Add(x); return x; }
+        public static int OpenAt(string host, int port) { Seats s; lock (all) if (!all.TryGetValue(host + ":" + port, out s)) return 0; lock (s.L) return s.Open; }
+        // The user's limit now, for somebody that was started with own. 0 = none
+        public static int Now(int own) { int m = Most; return m >= 0 ? m : Math.Max(0, own); }
+        internal static void Note(Seat x, string what) { ConcurrentQueue<string> q = Trace; if (q != null) q.Enqueue(clock.ElapsedMilliseconds + "|" + x.S.Name + "|" + x.Who + "|" + what + "|" + x.Open + "|" + x.S.Open); }
+        internal int Limit() { int m = Most; if (m >= 0) return m; m = 0; foreach (Seat x in L) if (x.Own > 0 && (m == 0 || x.Own < m)) m = x.Own; return m; }
+        internal int Share(Seat s)
+        {
+            int most = Limit(), n = 0, at = -1; if (most <= 0) return int.MaxValue; foreach (Seat x in L) if (x.Wants && !x.Gone) { if (x == s) at = n; n++; } if (at < 0) return n > 0 ? 0 : most; if (n == 1) return most;
+            if (most >= n) { int part = most / n; return s.Rest ? most - part * (n - 1) : part; }
+            // Fewer places than those who want one: they take turns, so that nobody waits for ever
+            long slot = clock.ElapsedMilliseconds / Math.Max(1, TurnMs); return (at + n - (int)(slot * most % n)) % n < most ? 1 : 0;
+        }
+    }
+    // What one job has at one server. Wants: it has something to send now. Rest: gets what is left when the limit cannot be divided evenly
+    public sealed class Seat
+    {
+        internal Seats S; public string Who; public int Own, Open; public bool Rest, Gone; volatile bool wants; int told = -1; public bool Wants { get { return wants; } set { if (wants == value) return; lock (S.L) { wants = value; Seats.Note(this, value ? "wants" : "rests"); } } }
+        public int Share { get { lock (S.L) { int n = S.Share(this); if (n != told) { told = n; Seats.Note(this, "share " + (n == int.MaxValue ? "all" : n.ToString())); } return n; } } }
+        bool Fits() { int m = S.Limit(); return m <= 0 || S.Open < m && Open < S.Share(this); }
+        public bool May { get { lock (S.L) return Fits(); } }
+        public bool Enter() { lock (S.L) { if (Gone || !Fits()) return false; Open++; S.Open++; Seats.Note(this, "open"); return true; } }
+        public void Leave() { lock (S.L) { if (Open == 0) return; Open--; S.Open--; Seats.Note(this, "close"); if (Gone && Open == 0) S.L.Remove(this); } }
+        // For Auto send, whose connections are opened by the ordinary sending: places are taken before it is told that it may use them, and given back when it has no more connections than it may have.
+        // A connection that is just being opened is not in open yet, so it is half a second before a place is given back. Returns how many it may have now
+        int calm = -1; internal int Hold(int open)
+        {
+            lock (S.L)
+            {
+                int most = S.Limit(), was = Open, may; if (most <= 0) { S.Open += open - Open; Open = open; calm = -1; return int.MaxValue; } may = Share; if (Open <= may) { calm = -1; while (Open < may && S.Open < most) { Open++; S.Open++; } }
+                else if (open >= Open) calm = -1; else if (calm < 0) calm = Environment.TickCount & int.MaxValue; else if ((Environment.TickCount & int.MaxValue) - calm > 500) { int keep = Math.Max(may, open); S.Open += keep - Open; Open = keep; calm = -1; }
+                if (Open != was) Seats.Note(this, "holds"); return Math.Min(may, Open);
+            }
+        }
+        // The job is over. What is still open counts until it is closed
+        public void Quit() { lock (S.L) { if (Gone) return; Gone = true; wants = false; Seats.Note(this, "gone"); if (Open == 0) S.L.Remove(this); } }
     }
     public sealed class Target { public string Calling = "", Thumb = ""; public bool Tls; public int Timeout = 60, Retries = 3, Connections = 0; public double MaxPerSecond; public string Share = "auto"; public List<Node> Nodes = new List<Node>(); internal Action<Loaded> Press; internal string PressTs = ""; public int Window = 16, RetrySeconds = 30; public double EndMinutes = 10; }
     // Share: auto, even, weight, reserve. Window: images on their way on one connection, only if the PACS offers it. EndMinutes: how long the very last images may be refused before they are given up
@@ -438,8 +492,10 @@ namespace Dm
             Now = Total == 0 ? "There is nothing to send" : ""; Prepared = true;
         }
         bool Needs(Rec r) { return r.Need || state.Holds(r); }
+        internal HashSet<Rec> Copies;   // On a computer that helps: which files are corrected copies. The images there are not marked as changed
+        public Func<Rec, string> Bar;   // "" or why this image must not be sent, for reasons outside its own folder. Asked just before it is read
         // The copy was made before anonymising was chosen, or with other choices. The next correction makes it again
-        void Bare(Work w, Node n) { if (w.R.Changed != w.Was) { Back(w, n); return; } Keep(w, n, State.BareWhy); state.Need(w.R, State.BareWhy); }
+        void Bare(Work w, Node n, string why) { if (w.R.Changed != w.Was) { Back(w, n); return; } Keep(w, n, why); state.Need(w.R, why); }
         // The corrected copy is not there. The original has the old values, so it is never sent instead. The image is marked in the lists, so the next correction makes the copy again, also after a restart.
         // When the whole drive or share is away the copies are most likely fine: nothing is marked. Wait for it for CopyWait seconds, then go on with the other images and hold these, with the reason
         void Miss(Work w, Node n, string why)
@@ -544,6 +600,8 @@ namespace Dm
         bool Ending() { if (t.Nodes.Count < 2) return false; int c = 0; foreach (Node n in t.Nodes) c += n.Open; lock (gate) return fresh + waiting < 2 * c; }
 
         // ---- what happened to an image. Every image that Next has handed out ends in exactly one of Confirm, Lose, Back and Hold
+        // For Auto send, null otherwise: images that the PACS saved with a remark
+        internal ConcurrentDictionary<Rec, KeyValuePair<int, string>> Remarks;
         void Confirm(Work w, Node n, int st, string note)
         {
             // It is saved in the PACS whatever happens here, so it is never sent again
@@ -682,7 +740,7 @@ namespace Dm
             catch (NoDicom e) { if (w == 1 || n.WindowOk || TimedOut(e.InnerException)) throw; a = new Assoc(n.Host, n.Port, t.Tls, t.Thumb, t.Calling, ae, p, ms, 1); n.NoWindow = true; }
             a.Limit(t.Timeout * 1000); if (t.PressTs.Length > 0) lock (n.Takes) foreach (string x in p) if (a.Asked(x)) n.Takes[x] = a.Accepts(x); lock (gate) { n.GoodAe.Add(ae); n.AeNo.Remove(ae); n.AnyAe = ae; } return a;
         }
-        void Begin(Loaded l, Work w, Node n) { l.W = w; l.Ready.Reset(); ThreadPool.UnsafeQueueUserWorkItem(delegate(object o) { try { string p; l.Need = false; if (Needs(w.R)) { l.Need = true; l.Error = "Needs a correction"; return; } w.Was = w.R.Changed; try { p = state.PathOf(w.R, root); } catch (DmException e) { l.Need = true; l.Error = e.Message; return; } l.Should = state.SumOf(w.R); l.Known = l.Should != 0; l.Veil = state.Veil; l.Read(p, w.R.Sop); if (l.Error.Length == 0 && t.Press != null) { l.Takes = delegate(string ts) { bool yes; lock (n.Takes) return n.Takes.TryGetValue(l.Cls + "|" + ts, out yes) && yes; }; t.Press(l); } } catch (Exception e) { l.Error = e.Message; l.Retry = l.Disk = false; } finally { l.Ready.Set(); } }, null); }
+        void Begin(Loaded l, Work w, Node n) { l.W = w; l.Ready.Reset(); ThreadPool.UnsafeQueueUserWorkItem(delegate(object o) { try { string p; l.Need = false; l.Bar = ""; if (Needs(w.R)) { l.Need = true; l.Error = "Needs a correction"; return; } if (Bar != null && (l.Bar = Bar(w.R)).Length > 0) { l.Need = true; l.Error = l.Bar; return; } w.Was = w.R.Changed; try { p = state.PathOf(w.R, root); } catch (DmException e) { l.Need = true; l.Error = e.Message; return; } l.Should = state.SumOf(w.R); l.Known = l.Should != 0; l.Veil = state.Veil; l.Copy = w.Was || Copies != null && Copies.Contains(w.R); l.Read(p, w.R.Sop); if (l.Error.Length == 0 && t.Press != null) { l.Takes = delegate(string ts) { bool yes; lock (n.Takes) return n.Takes.TryGetValue(l.Cls + "|" + ts, out yes) && yes; }; t.Press(l); } } catch (Exception e) { l.Error = e.Message; l.Retry = l.Disk = false; } finally { l.Ready.Set(); } }, null); }
         static bool Network(Exception e) { return e is SocketException || e is IOException || e is ObjectDisposedException || e is System.Security.Authentication.AuthenticationException; }
 
         void Worker(Node n, int idx, Lane lane)
@@ -691,7 +749,7 @@ namespace Dm
             Action<bool> close = delegate(bool nice) { if (a != null) { if (nice) a.Release(); else a.Abort(); a = null; lane.A = null; } if (open) { open = false; lock (gate) n.Open--; } };
             Action give = delegate() { while (line.Count > 0) { Loaded l = line.Dequeue(); l.Ready.Wait(); l.Free(); Back(l.W, n); l.W = null; spare.Push(l); } };
             // One answer. The connection is useless if it belongs to nothing that was sent
-            Action answer = delegate() { int id; string text; int st = a.Stored(out id, out text), k = outs.FindIndex(delegate(Flight f) { return f.Id == id; }); if (k < 0) throw new IOException("The PACS answered about an image that was not sent"); Work w = outs[k].W; outs.RemoveAt(k); served++; if (st != 0 && st != 0x0111 && (st < 0xB000 || st >= 0xC000) && !w.Maybe) Answered(w); if (st == 0 || st == 0x0111 || st >= 0xB000 && st < 0xC000) { Confirm(w, n, st, st == 0 ? note : note + " " + st.ToString("X4")); if (st != 0 && (st != 0x0111 || w.R.Sent)) Say("st" + st, "warn", (st == 0x0111 ? "The PACS already has the image (0111) and keeps what it has: " : "The PACS saved the image with a remark (" + st.ToString("X4") + (text.Length > 0 ? ", " + text : "") + "): ") + w.R.Path, 1); } else Refused(w, n, st, text); };
+            Action answer = delegate() { int id; string text; int st = a.Stored(out id, out text), k = outs.FindIndex(delegate(Flight f) { return f.Id == id; }); if (k < 0) throw new IOException("The PACS answered about an image that was not sent"); Work w = outs[k].W; outs.RemoveAt(k); served++; if (st != 0 && st != 0x0111 && (st < 0xB000 || st >= 0xC000) && !w.Maybe) Answered(w); if (st == 0 || st == 0x0111 || st >= 0xB000 && st < 0xC000) { if (st >= 0xB000 && Remarks != null) Remarks[w.R] = new KeyValuePair<int, string>(st, text); Confirm(w, n, st, st == 0 ? note : note + " " + st.ToString("X4")); if (st != 0 && (st != 0x0111 || w.R.Sent)) Say("st" + st, "warn", (st == 0x0111 ? "The PACS already has the image (0111) and keeps what it has: " : "The PACS saved the image with a remark (" + st.ToString("X4") + (text.Length > 0 ? ", " + text : "") + "): ") + w.R.Path, 1); } else Refused(w, n, st, text); };
             Action<Exception> broken = delegate(Exception e) { bool had = a != null; close(false); string why = Clean(e); Flight[] left = outs.ToArray(); outs.Clear(); foreach (Flight f in left) if (Stop) Back(f.W, n); else Cut(f.W, n, why); if (!Stop) Broken(n, e, had, served > 0); if (!Stop && served == 0) Thread.Sleep(Math.Min(1000, 100 * Math.Max(1, n.Fails))); served = 0; };
             try
             {
@@ -712,7 +770,7 @@ namespace Dm
                     }
                     empty = 0; Loaded cur = line.Peek(); Work me = cur.W;
                     try { while (outs.Count > 0 && !cur.Ready.IsSet) if (a.Ready) answer(); else cur.Ready.Wait(1); } catch (Exception e) { broken(e); continue; }
-                    cur.Ready.Wait(); if (cur.Error.Length > 0) { line.Dequeue(); if (cur.Bare) Bare(me, n); else if (cur.Need) { if (Needs(me.R)) Keep(me, n, ""); else Miss(me, n, cur.Error); } else BadFile(me, n, cur, cur.Error, cur.Retry); cur.W = null; spare.Push(cur); continue; }
+                    cur.Ready.Wait(); if (cur.Error.Length > 0) { line.Dequeue(); if (cur.Bare) Bare(me, n, cur.Error); else if (cur.Need) { if (Needs(me.R)) Keep(me, n, ""); else if (cur.Bar.Length > 0) Keep(me, n, cur.Bar); else Miss(me, n, cur.Error); } else BadFile(me, n, cur, cur.Error, cur.Retry); cur.W = null; spare.Push(cur); continue; }
                     bool sending = false; try
                     {
                         string simple = cur.Ts == Assoc.ExplicitVr ? cur.Cls + "|" + Assoc.ImplicitVr : null; bool plain = false; if (simple != null) lock (n.Plain) plain = n.Plain.Contains(simple); string pair = plain ? simple : cur.Pair;
@@ -727,6 +785,9 @@ namespace Dm
                         if (plain && cur.Pair != simple && !cur.Simplify()) { line.Dequeue(); Unfit(me, n, "The PACS does not accept the image format " + cur.Ts); cur.Free(); cur.W = null; spare.Push(cur); continue; }
                         // An image that has broken a connection is sent alone
                         bool alone = probe || me.Cuts > 0; int max = alone ? 1 : a.Window; while (outs.Count > 0 && (outs.Count >= max || a.Ready)) answer();
+                        // It has been in the memory for a while. Meanwhile it can have been held, corrected or anonymised, so that is asked once more
+                        string bar = ""; bool wait = Needs(me.R), other = !wait && (cur.Veil != state.Veil || me.R.Changed != me.Was); if (!wait && !other && Bar != null) bar = Bar(me.R);
+                        if (wait || other || bar.Length > 0) { line.Dequeue(); cur.Free(); cur.W = null; spare.Push(cur); if (other) Back(me, n); else Keep(me, n, bar); continue; }
                         if (State.Corrected(me.R)) { if (!Mark()) { stuck = true; line.Dequeue(); cur.Free(); cur.W = null; spare.Push(cur); Back(me, n); continue; } Leaves(me, cur.Should); }
                         sending = true; Flight f = new Flight(); f.W = me; f.Id = a.Store(cur); line.Dequeue(); outs.Add(f); sending = false; cur.Free(); cur.W = null; spare.Push(cur); if (max == 1) answer();
                     }

@@ -101,4 +101,4 @@ $err = $null; try {
     Pick 'undo'; & $catch 4; Send; Is 'taken back: only what is anonymised' "$(& $leak)" "$($sent.Done)"; Is 'originals are not touched' (Get-Sums) $sums; $pacs.SaveTo = ''
 } catch { $err = $_ }
 if ($err) { $bad++; Write-Host "FAIL $err $($err.ScriptStackTrace)" -ForegroundColor Red }
-if ($st) { $st.Dispose() }; Write-Host "SameId: $good right, $bad wrong"; if ($bad) { exit 1 }
+if ($st) { $st.Dispose() }; Write-Host "SameId: $good right, $bad wrong"; if ($bad) { exit 1 }; exit 0

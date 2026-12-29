@@ -7,7 +7,7 @@ if (Test-Path -LiteralPath "$Work\app") { Remove-Item -LiteralPath "$Work\app" -
 $base = @{ mode = 'hybrid'; dicom = 'D:\DICOM'; work = "$Work\work"; theme = $Theme; rae = 'NEWPACS'; nodes = @(@{ host = '127.0.0.1'; port = "$Port"; share = '50' }) }
 [IO.File]::WriteAllText("$Work\app\settings.json", (@{ theme = $Theme } | ConvertTo-Json))
 . $App -Test -DataDir "$Work\app"
-$u = ($EngineSource -split 'namespace Dm')[0]; $dll = (Get-ChildItem "$Work\app\engine\*.dll")[0].FullName; $cs = $u + [IO.File]::ReadAllText("$PSScriptRoot\Gen.cs") + "`n" + ([IO.File]::ReadAllText("$PSScriptRoot\TestPacs.cs") -replace "(?m)^\s*public static void Fake.*$", "") + @'
+$u = ($EngineSource -split 'namespace Dm')[0]; $dll = (Get-ChildItem "$Work\app\engine\*-$($PSVersionTable.PSVersion.Major).dll")[0].FullName; $cs = $u + [IO.File]::ReadAllText("$PSScriptRoot\Gen.cs") + "`n" + ([IO.File]::ReadAllText("$PSScriptRoot\TestPacs.cs") -replace "(?m)^\s*public static void Fake.*$", "") + @'
 
 namespace Dm
 {
@@ -68,4 +68,4 @@ Time 'Verify report saved' { $ui.RepTab.IsChecked = $true } -Idle; Time 'Report,
 Show-Page 'Export'; $ui.ExFmt.SelectedIndex = 1; foreach ($i in 'studies', 'names', 'problems') { foreach ($k in $exBox.Keys) { $exBox[$k].IsChecked = $k -eq $i }; Time "Export, $i" { Click $ui.ExGo } -Idle }; Shot '08-export'
 if (Get-Command Set-Names -ErrorAction SilentlyContinue) { Time 'Names read again' { Set-Names } -Idle }
 $errs = @($logRows | Where-Object { $_.L -eq 'error' -and $_.X -notlike 'D:\DICOM\*' } | Select-Object -First 5 | ForEach-Object X); if ($errs.Count) { $bad++; Write-Host ('In the log: ' + ($errs -join "`n")) -ForegroundColor Red }
-$beat.Stop = $true; $script:quit = $true; $timer.Stop(); if ($state) { $state.Dispose() }; $win.Close(); $pacs.Close(); Write-Host ("Memory {0:N0} MB. {1} steps, {2} over {3} ms, longest {4} ms (PowerShell {5})" -f ([Diagnostics.Process]::GetCurrentProcess().PrivateMemorySize64 / 1MB), $res.Count, $bad, $Limit, ($res | Measure-Object LongestMs -Maximum).Maximum, $PSVersionTable.PSVersion); if ($bad) { exit 1 }
+$beat.Stop = $true; $script:quit = $true; $timer.Stop(); if ($state) { $state.Dispose() }; $win.Close(); $pacs.Close(); Write-Host ("Memory {0:N0} MB. {1} steps, {2} over {3} ms, longest {4} ms (PowerShell {5})" -f ([Diagnostics.Process]::GetCurrentProcess().PrivateMemorySize64 / 1MB), $res.Count, $bad, $Limit, ($res | Measure-Object LongestMs -Maximum).Maximum, $PSVersionTable.PSVersion); if ($bad) { exit 1 }; exit 0

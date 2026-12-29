@@ -50,4 +50,4 @@ $err = $null; try {
     $cat.Save(); Restart; Is 'still not looked for' $cat.Past 2; $s = New-Object Dm.Scanner($dir, $hm, $false, $cat); $s.St = $st; $s = Go $s; $cat = $s.Result; Is 'read again' "$($s.Reused) $($cat.Past) $($cat.Flaws) $(Shown)" '0 0 1 a.dcm:sent c.dcm:sent'; Send; Is 'nothing twice' $sent.Done 0
 } catch { $err = $_ }
 if ($err) { $bad++; Write-Host "FAIL $err $($err.ScriptStackTrace)" -ForegroundColor Red }
-if ($st) { $st.Dispose() }; Write-Host "Together: $good good, $bad bad"; if ($bad) { exit 1 }
+if ($st) { $st.Dispose() }; Write-Host "Together: $good good, $bad bad"; if ($bad) { exit 1 }; exit 0

@@ -87,4 +87,4 @@ Is 'Windows is safe' ([bool][Dm.Files]::MayDelete('C:\Windows\Temp')) $true; Is 
 $j = Wait-Job2 (New-Object Dm.DeleteJob("$Work\sorted", $true, $false, $true)).Start(); Is 'counted' $j.Done $n0; $j = Wait-Job2 (New-Object Dm.DeleteJob("$Work\sorted", $true, $false, $false)).Start(); Is 'deleted' "$($j.Done) $($j.Failed) $(@(Get-ChildItem "$Work\sorted").Count)" "$n0 0 0"; Is 'links are not followed' (Test-Path "$Work\keep\a.txt") $true
 $j = Wait-Job2 (New-Object Dm.DeleteJob($src, $false, $true, $false)).Start(); Is 'only DICOM is deleted' ((Get-ChildItem $src -Recurse -File | ForEach-Object Name | Sort-Object) -join ',') 'a.dicomzip,empty.dcm,notes.txt'
 $st.Dispose(); $p1.Close(); $p2.Close()
-Write-Host "$ok passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }
+Write-Host "$ok passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }; exit 0

@@ -108,4 +108,4 @@ Test 'a control character inside the patient ID or the name needs a yes' {
     $j = New-Object Dm.RepairJob $c, $st, (List $c.Where('repair')), $rp, $false, ''; $j.Asks = New-Object 'Collections.Generic.HashSet[Dm.Rec]'; $j = Run $j; Is 'not without a look' "$($j.Made) $($j.Skipped)" '2 2'
 }
 Test 'random damage is repaired correctly or refused' { foreach ($k in 0..3) { $b = switch ($k) { 0 { Native 1 } 1 { Native 1 $IM } 2 { Squeezed 1 $JB (, $JpgB) } 3 { Native 1 $BE } }; $g = New-Object Dm.Head; [void]$g.Load([byte[]]$b, $b.Length); $r = [Dm.RepairFuzz]::Run($Work, [byte[]]$b, $Fuzz, (Get-Random), $g.DataStart, [int]$g.PixelPos - 20); Is $r[0] (($r | Select-Object -Skip 1) -join '; ') '' } }
-if ($script:st) { $script:st.Dispose() }; $pacs.Close(); Write-Host "$script:ok right, $script:bad wrong in PowerShell $($PSVersionTable.PSVersion)"; if ($script:bad) { exit 1 }
+if ($script:st) { $script:st.Dispose() }; $pacs.Close(); Write-Host "$script:ok right, $script:bad wrong in PowerShell $($PSVersionTable.PSVersion)"; if ($script:bad) { exit 1 }; exit 0

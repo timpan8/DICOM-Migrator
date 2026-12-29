@@ -14,12 +14,15 @@ namespace Dm
         {
             HashSet<string> k = new HashSet<string>(kinds); List<Rule> l = new List<Rule>(); if (k.Contains("name")) l.Add(One(0x00100010, "code", secret, Front)); if (k.Contains("id")) l.Add(One(0x00100020, "code", secret, Front)); if (k.Contains("birth")) l.Add(One(0x00100030, "year", "", ""));
             if (k.Contains("acc")) { l.Add(One(0x00080050, "code", secret, Front)); l.Add(One(0x00200010, "empty", "", "")); } if (k.Contains("vet")) l.Add(One(0x00080090, "empty", "", ""));
-            l.Add(One(0, "strip", "", string.Join(",", All.Where(delegate(string x) { return k.Contains(x); })))); l.Add(One(0x00120063, "set", "", Method + "\\" + Make(secret, "2|" + l[l.Count - 1].Value))); return l;
+            l.Add(One(0, "strip", "", string.Join(",", All.Where(delegate(string x) { return k.Contains(x); })))); l.Add(One(0x00120063, "set", "", Ours + Make(secret, "3|" + l[l.Count - 1].Value))); return l;
         }
         // The choices that these rules were made from. Empty = the images are not anonymised
         public static string[] Kinds(IEnumerable<Rule> l) { foreach (Rule r in l) if (r.How == "strip") return r.Value.Split(','); return new string[0]; }
-        // What the copies have in 0012,0063: the method and a mark that only this secret and these choices give. The number in it is changed when more is cleaned than before, so old copies are made again. "" = not anonymised
-        public static string Mark(IEnumerable<Rule> l) { if (Kinds(l).Length == 0) return ""; foreach (Rule r in l) if (r.Tag == 0x00120063 && r.Set == "anon") return r.Value.IndexOf('\\') > 0 ? r.Value : ""; return ""; }
+        // What the copies have in 0012,0063: the method and a mark that only this secret and these choices give. The numbers in it (here and in Rules) are changed when more is cleaned than before, so old copies are made again. "" = not anonymised, or with the rules of an older version
+        public static string Mark(IEnumerable<Rule> l) { if (Kinds(l).Length == 0) return ""; foreach (Rule r in l) if (r.Tag == 0x00120063 && r.Set == "anon") return Now(r.Value) ? r.Value : ""; return ""; }
+        const string Ours = Method + "\\3-"; public static bool Now(string mark) { return mark != null && mark.StartsWith(Ours, StringComparison.Ordinal); }
+        // A mark of an older version: a name can be left in the copy, so it is not sent, also when nothing says any more that Anonymise was on
+        public static bool Stale(string mark) { return mark != null && mark.StartsWith(Method + "\\", StringComparison.Ordinal) && !Now(mark); }
         [ThreadStatic] static System.Security.Cryptography.HMACSHA256 mac; [ThreadStatic] static string macOf;
         static byte[] Sum(string secret, string s) { if (macOf != secret) { byte[] k = new byte[secret.Length / 2]; for (int i = 0; i < k.Length; i++) k[i] = Convert.ToByte(secret.Substring(i * 2, 2), 16); mac = new System.Security.Cryptography.HMACSHA256(k); macOf = secret; } return mac.ComputeHash(Encoding.UTF8.GetBytes(s)); }
         // 50 bits, and one sign that shows that the code was made here. 16 signs in all, the most that fits in an accession number
@@ -196,7 +199,7 @@ namespace Dm
     public sealed class UncopyJob : FileJob
     {
         // An image that waits for another reason, for example another choice for its ID, still waits
-        static bool Mine(string why) { why = EditJob.Plain(why); return why == EditJob.NeedText || why == Sender.NoCopy || why == Loaded.SpoiledWhy; }
+        static bool Mine(string why) { why = EditJob.Plain(why); return why == EditJob.NeedText || why == Sender.NoCopy || why == Loaded.SpoiledWhy || why == State.OldWhy; }
         readonly Catalog c; readonly State st; readonly string root, fixes; public long Left; public UncopyJob(Catalog c, State st, string fixes) { this.c = c; this.st = st; root = c.Root; this.fixes = fixes; Title = "Removing the copies"; }
         protected override void Run()
         {

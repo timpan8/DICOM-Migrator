@@ -13,4 +13,4 @@ foreach ($kind in 'TSql110Parser', 'TSql160Parser') {
     $p = New-Object "Microsoft.SqlServer.TransactSql.ScriptDom.$kind" $true
     foreach ($q in $all) { $n++; $err = $null; $r = New-Object IO.StringReader $q; [void]$p.Parse($r, [ref]$err); foreach ($e in $err) { $bad++; "BAD ($kind, line $($e.Line), column $($e.Column)): $($e.Message)`n    $($q.Substring(0, [Math]::Min(300, $q.Length)))" } }
 }
-"$n texts read, $bad errors"; if ($bad) { exit 1 }
+"$n texts read, $bad errors"; if ($bad) { exit 1 }; exit 0

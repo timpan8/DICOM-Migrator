@@ -105,7 +105,7 @@ namespace Dm
             HashSet<uint> groups = new HashSet<uint>(); foreach (KeyValuePair<uint, string> k in put) { groups.Add(k.Key >> 16); if (h.Find(k.Key) < 0) add[k.Key] = k.Value; } foreach (uint t in gone) groups.Add(t >> 16); if (raw != null) foreach (uint t in raw.Keys) groups.Add(t >> 16); int end = BodyStart(h); HashSet<uint> done = new HashSet<uint>();
             using (MemoryStream s = new MemoryStream(end + 512))
             {
-                int from = 0; if (h.HasMeta && !h.Deflated && h.DataStart >= 132 && IsAnon(all)) { byte[] m = Meta2(h.B, h.DataStart); s.Write(m, 0, m.Length); from = h.DataStart; }
+                int from = 0; if (!h.Deflated && h.DataStart > 0 && IsAnon(all)) { byte[] m = Meta2(h.B, h.HasMeta ? 132 : 0, h.DataStart); s.Write(m, 0, m.Length); from = h.DataStart; }
                 for (int i = 0; i < h.Count; i++)
                 {
                     El e = h.E[i]; if (e.Tag >> 16 < 8 && e.Pos < h.DataStart) continue; if (e.Pos >= end) break;
@@ -120,11 +120,11 @@ namespace Dm
         }
         // An anonymised file gets an empty beginning, and a file header without what programs may have written there themselves. Gives how much of the old file is done
         static bool IsAnon(List<Change> ch) { return ch != null && ch.Exists(delegate(Change c) { return c.By != null && c.By.Set == "anon"; }); }
-        static byte[] Meta2(byte[] b, int end)
+        static byte[] Meta2(byte[] b, int top, int end)
         {
-            MemoryStream m = new MemoryStream(); int len = -1, p = 132;
-            while (p + 8 <= end) { int e = b[p + 2] | b[p + 3] << 8; string vr = Encoding.ASCII.GetString(b, p + 4, 2); bool wide = vr == "OB" || vr == "UN" || vr == "OW" || vr == "SQ" || vr == "UT"; long n = wide ? 12L + BitConverter.ToUInt32(b, p + 8) : 8L + BitConverter.ToUInt16(b, p + 6); if (p + n > end) throw new DmException("The file header is damaged"); if (e == 0 && n == 12) len = (int)m.Length + 8; if (e < 0x13) m.Write(b, p, (int)n); p += (int)n; }
-            byte[] o = m.ToArray(); if (len >= 0) { uint n = (uint)(o.Length - len - 4); for (int i = 0; i < 4; i++) o[len + i] = (byte)(n >> 8 * i); } byte[] all = new byte[132 + o.Length]; Buffer.BlockCopy(b, 128, all, 128, 4); Buffer.BlockCopy(o, 0, all, 132, o.Length); return all;
+            MemoryStream m = new MemoryStream(); int len = -1, p = top;
+            while (p + 8 <= end) { int e = b[p + 2] | b[p + 3] << 8; string vr = Encoding.ASCII.GetString(b, p + 4, 2); bool wide = vr == "OB" || vr == "UN" || vr == "OW" || vr == "SQ" || vr == "UT"; long n = wide ? 12L + BitConverter.ToUInt32(b, p + 8) : 8L + BitConverter.ToUInt16(b, p + 6); if (p + n > end) throw new DmException("The file header is damaged"); if (e == 0 && n == 12) len = (int)m.Length + 8; if (e < 4 || e == 0x10 || e == 0x12) m.Write(b, p, (int)n); p += (int)n; }
+            byte[] o = m.ToArray(); if (len >= 0) { uint n = (uint)(o.Length - len - 4); for (int i = 0; i < 4; i++) o[len + i] = (byte)(n >> 8 * i); } byte[] all = new byte[top + o.Length]; if (top > 0) Buffer.BlockCopy(b, 128, all, 128, 4); Buffer.BlockCopy(o, 0, all, top, o.Length); return all;
         }
         static void New(Stream s, Head h, uint t, string v, Encoding enc) { string vr = Tags.Vr(t); if (vr == "UN") vr = "LO"; WriteEl(s, t, vr, Bytes(v, vr, enc), h.Explicit, h.Big); }
         public static int BodyStart(Head h) { return h.Count > 0 && h.E[h.Count - 1].Tag >> 16 == 0x7FE0 ? h.E[h.Count - 1].Pos : (h.Count > 0 ? h.E[h.Count - 1].End : h.DataStart); }
@@ -142,7 +142,7 @@ namespace Dm
             while (p + 12 <= raw.Length && raw[p] == 2 && raw[p + 1] == 0) { string vr = Encoding.ASCII.GetString(raw, p + 4, 2); long n = vr == "OB" || vr == "UN" || vr == "OW" || vr == "SQ" || vr == "UT" ? 12L + BitConverter.ToUInt32(raw, p + 8) : 8L + BitConverter.ToUInt16(raw, p + 6); if (p + n > raw.Length) throw new DmException("The file header is damaged"); p += (int)n; }
             MemoryStream all = new MemoryStream(); all.Write(head, 0, head.Length); byte[] b = new byte[1 << 16]; long at = 0; int g;
             using (DeflateStream d = new DeflateStream(new MemoryStream(raw, p, raw.Length - p), CompressionMode.Decompress)) while ((g = d.Read(b, 0, b.Length)) > 0) { for (int i = 0; i < g && at + i < h.N && at + i < body; i++) if (b[i] != h.B[at + i]) throw new DmException("The compressed file cannot be changed"); int skip = (int)Math.Max(0, Math.Min(g, body - at)); all.Write(b, skip, g - skip); at += g; if (all.Length > 1 << 30) throw new DmException("The compressed file is too large to change"); }
-            want = all.ToArray(); MemoryStream o = new MemoryStream(); if (anon && p > 132) { byte[] m = Meta2(raw, p); o.Write(m, 0, m.Length); } else o.Write(raw, 0, p); using (DeflateStream d = new DeflateStream(o, CompressionMode.Compress, true)) d.Write(want, 0, want.Length); if ((o.Length & 1) == 1) o.WriteByte(0); return o.ToArray();
+            want = all.ToArray(); MemoryStream o = new MemoryStream(); if (anon && p > 0) { byte[] m = Meta2(raw, raw[0] == 2 && raw[1] == 0 && !(raw[128] == 0x44 && raw[129] == 0x49 && raw[130] == 0x43 && raw[131] == 0x4D) ? 0 : 132, p); o.Write(m, 0, m.Length); } else o.Write(raw, 0, p); using (DeflateStream d = new DeflateStream(o, CompressionMode.Compress, true)) d.Write(want, 0, want.Length); if ((o.Length & 1) == 1) o.WriteByte(0); return o.ToArray();
         }
         // Head + the rest of the source from body, to a new file that has no name yet. Then it is read back and checked
         internal static void Fill(NewFile n, SafeFileHandle src, Head h, byte[] head, long body, List<Change> check, Tray w)

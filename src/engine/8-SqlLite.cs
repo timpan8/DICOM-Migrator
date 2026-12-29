@@ -57,8 +57,8 @@ namespace Dm
 
     public sealed class SqlLite : SqlStore
     {
-        // A database that is closed by one thread while another one is in it would destroy the memory of the program. So every question holds the gate from Start to End, and closing waits for it
-        readonly object gate = new object(); readonly SqlAt at; IntPtr db; readonly Dictionary<string, IntPtr> made = new Dictionary<string, IntPtr>(StringComparer.Ordinal); public static int Busy = 30000;
+        // A database that is closed by one thread while another one is in it would destroy the memory of the program. So every question holds the gate from Start to End, and closing waits for it. The one who closes it while he gets rows (deep) closes it after the last one
+        readonly object gate = new object(); int deep; bool leave; readonly SqlAt at; IntPtr db; readonly Dictionary<string, IntPtr> made = new Dictionary<string, IntPtr>(StringComparer.Ordinal); public static int Busy = 30000;
         public override int Batch { get { return 50000; } }   // nobody else waits for this file, and each batch writes the pages of the index it touches once
         public SqlLite(SqlAt at) { this.at = at; }
         // "" when this computer has it. Otherwise why not
@@ -77,22 +77,26 @@ namespace Dm
         void Fail(int e) { string m = db == IntPtr.Zero ? "" : Marshal.PtrToStringUni(Lite.sqlite3_errmsg16(db)); throw LiteError.New(e, m); }
         IntPtr Ready(string sql) { IntPtr s; if (db == IntPtr.Zero) throw new DmException("The database is closed"); if (made.TryGetValue(sql, out s)) return s; int e = Lite.sqlite3_prepare16_v2(db, sql, -1, out s, IntPtr.Zero); if (e != 0) Fail(e); made[sql] = s; return s; }
         // Statements are used again. ? = the values in their order
-        IntPtr Start(string sql, object[] p) { Monitor.Enter(gate); try { IntPtr s = Ready(sql); for (int i = 0; i < p.Length; i++) Lite.Bind(s, i + 1, p[i]); return s; } catch (Exception) { Monitor.Exit(gate); throw; } }
+        IntPtr Start(string sql, object[] p) { Monitor.Enter(gate); try { IntPtr s = Ready(sql); for (int i = 0; i < p.Length; i++) Lite.Bind(s, i + 1, p[i]); deep++; return s; } catch (Exception) { Monitor.Exit(gate); throw; } }
         bool Step(IntPtr s) { int e = Lite.sqlite3_step(s); if (e == 100) return true; if (e == 101) return false; string m = Marshal.PtrToStringUni(Lite.sqlite3_errmsg16(db)); Lite.sqlite3_reset(s); throw LiteError.New(e, m); }
         void Free(IntPtr s) { Lite.sqlite3_reset(s); Lite.sqlite3_clear_bindings(s); }
-        void End(IntPtr s) { try { Free(s); } finally { Monitor.Exit(gate); } }
+        void End(IntPtr s) { try { Free(s); } finally { Out(); Monitor.Exit(gate); } }
+        void Out() { if (--deep == 0 && leave) Close(); }
         int Do(string sql, params object[] p) { IntPtr s = Start(sql, p); try { while (Step(s)) { } return Lite.sqlite3_changes(db); } finally { End(s); } }
         object One(string sql, params object[] p) { IntPtr s = Start(sql, p); try { return Step(s) ? Lite.Get(s, 0, null) : null; } finally { End(s); } }
         long Num(string sql, params object[] p) { object o = One(sql, p); return o == null ? 0 : Convert.ToInt64(o, CultureInfo.InvariantCulture); }
         // For the tests and for questions about the whole database
         public List<object[]> Ask(string sql, params object[] p) { List<object[]> l = new List<object[]>(); IntPtr s = Start(sql, p); try { int n = Lite.sqlite3_column_count(s); while (Step(s)) { object[] v = new object[n]; for (int i = 0; i < n; i++) v[i] = Lite.Get(s, i, null); l.Add(v); } } finally { End(s); } return l; }
-        void Whole(Action a) { lock (gate) { Do("BEGIN IMMEDIATE"); try { a(); Do("COMMIT"); } catch (Exception) { try { Do("ROLLBACK"); } catch (Exception) { } throw; } } }
+        void Whole(Action a) { lock (gate) { deep++; try { Do("BEGIN IMMEDIATE"); try { a(); Do("COMMIT"); } catch (Exception) { try { Do("ROLLBACK"); } catch (Exception) { } throw; } } finally { Out(); } } }
 
         public void Reach()
         {
             string w = Missing(); if (w.Length > 0) throw new DmException(w); w = Place(at.File); if (w.Length > 0) throw new DmException(w.TrimEnd('.')); Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(at.File)));
-            int e = Lite.sqlite3_open_v2(Encoding.UTF8.GetBytes(Path.GetFullPath(at.File) + "\0"), out db, 2 | 4 | 0x10000, IntPtr.Zero); if (e != 0) { IntPtr d = db; db = IntPtr.Zero; if (d != IntPtr.Zero) Lite.sqlite3_close_v2(d); throw LiteError.New(e, ""); }   // read, write, make, with a lock of its own
-            Lite.sqlite3_extended_result_codes(db, 1); Lite.sqlite3_busy_timeout(db, Busy); One("PRAGMA page_size = 8192"); One("PRAGMA journal_mode = WAL"); One("PRAGMA synchronous = NORMAL"); One("PRAGMA cache_size = -65536"); One("PRAGMA temp_store = 2"); One("PRAGMA journal_size_limit = 67108864"); One("PRAGMA wal_autocheckpoint = 8000");
+            lock (gate)
+            {
+                int e = Lite.sqlite3_open_v2(Encoding.UTF8.GetBytes(Path.GetFullPath(at.File) + "\0"), out db, 2 | 4 | 0x10000, IntPtr.Zero); if (e != 0) { IntPtr d = db; db = IntPtr.Zero; if (d != IntPtr.Zero) Lite.sqlite3_close_v2(d); throw LiteError.New(e, ""); }   // read, write, make, with a lock of its own
+                Lite.sqlite3_extended_result_codes(db, 1); Lite.sqlite3_busy_timeout(db, Busy); One("PRAGMA page_size = 8192"); One("PRAGMA journal_mode = WAL"); One("PRAGMA synchronous = NORMAL"); One("PRAGMA cache_size = -65536"); One("PRAGMA temp_store = 2"); One("PRAGMA journal_size_limit = 67108864"); One("PRAGMA wal_autocheckpoint = 8000");
+            }
         }
         public override void Open() { if (db == IntPtr.Zero) Reach(); if (!Known()) Whole(delegate() { if (Num("SELECT COUNT(*) FROM sqlite_master WHERE name = 'Info'") > 0) return; if (Num("SELECT COUNT(*) FROM sqlite_master") > 0) throw new DmException("The file is a database that belongs to something else. Choose another file"); foreach (string s in Schema()) Do(s); }); Known(); }
         bool Known() { if (Num("SELECT COUNT(*) FROM sqlite_master WHERE name = 'Info'") == 0) return false; object v = One("SELECT Version FROM Info"); if (v == null) throw new DmException("The file is a database that belongs to something else. Choose another file"); if (Convert.ToInt32(v, CultureInfo.InvariantCulture) > SqlText.Version) throw new DmException("The database was made by a newer version of DICOM Migrator. Update this one first"); return true; }
@@ -137,7 +141,7 @@ namespace Dm
         public override long Now() { return Num("SELECT Change FROM Info"); }
         static string Where(SqlTab t) { return " WHERE ArchiveNo = ?" + (t.Pacs ? " AND PacsNo = ?" : ""); }
         static object[] Args(SqlTab t, int archive, int pacs, params object[] more) { List<object> l = new List<object>(); l.Add(archive); if (t.Pacs) l.Add(pacs); l.AddRange(more); return l.ToArray(); }
-        public override void Keys(SqlTab t, int archive, int pacs, Action<Key, long> on) { IntPtr s = Start("SELECT K, H FROM " + t.Name + Where(t), Args(t, archive, pacs)); byte[] b = new byte[16]; try { while (Step(s)) { Marshal.Copy(Lite.sqlite3_column_blob(s, 0), b, 0, 16); on(SqlTab.KeyOf(b), Lite.sqlite3_column_int64(s, 1)); } } finally { End(s); } }
+        public override void Keys(SqlTab t, int archive, int pacs, Action<Key, long> on) { IntPtr s = Start("SELECT K, H FROM " + t.Name + Where(t), Args(t, archive, pacs)); byte[] b = new byte[16]; try { while (Step(s)) { IntPtr k = Lite.sqlite3_column_blob(s, 0); if (Lite.sqlite3_column_bytes(s, 0) == 16) Marshal.Copy(k, b, 0, 16); else Array.Clear(b, 0, 16); on(SqlTab.KeyOf(b), Lite.sqlite3_column_int64(s, 1)); } } finally { End(s); } }
         static string List(SqlTab t) { return "[" + string.Join("], [", t.Cols) + "]"; }
         static SqlRow Row(SqlTab t, IntPtr s) { int n = t.Cols.Length; SqlRow r = new SqlRow(); r.K = SqlTab.KeyOf((byte[])Lite.Get(s, 0, typeof(byte[]))); r.V = new object[n]; for (int i = 0; i < n; i++) r.V[i] = Lite.Get(s, i + 1, t.Net(i)); r.H = Lite.sqlite3_column_int64(s, n + 1); return r; }
         public override void Read(SqlTab t, int archive, int pacs, long after, int notBy, Action<SqlRow> on) { IntPtr s = Start("SELECT K, " + List(t) + ", H FROM " + t.Name + Where(t) + " AND Rv > ? AND ByNo <> ?", Args(t, archive, pacs, after, notBy)); try { while (Step(s)) on(Row(t, s)); } finally { End(s); } }
@@ -168,6 +172,7 @@ namespace Dm
         public override void Stamp(int archive, int me, long scanned, bool full, long files, long images, long bytes) { if (Do("UPDATE Archives SET Scanned = ?, FullCheck = ?, Files = ?, Images = ?, Bytes = ?, Beat = ? WHERE ArchiveNo = ? AND HolderNo = ?", scanned, full, files, images, bytes, Now2(0), archive, me) == 0) throw new SqlLost(); }
         public override List<SqlHit> Find(string[] words, int archive, int most) { List<object> v = new List<object>(); string q = SqlFind.Sql(words, archive, most, true, v); List<SqlHit> l = Ask(Marks(q), v.ToArray()).Select(delegate(object[] r) { return SqlFind.Hit(r); }).ToList(); return l; }
         static string Marks(string q) { return System.Text.RegularExpressions.Regex.Replace(q, "@w([0-9]+)", delegate(System.Text.RegularExpressions.Match m) { return "?" + (int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) + 1); }); }
-        public override void Dispose() { lock (gate) { if (db == IntPtr.Zero) return; foreach (IntPtr s in made.Values) Lite.sqlite3_finalize(s); made.Clear(); Lite.sqlite3_close_v2(db); db = IntPtr.Zero; } }
+        public override void Dispose() { lock (gate) { if (deep > 0) leave = true; else Close(); } }
+        void Close() { leave = false; if (db == IntPtr.Zero) return; foreach (IntPtr s in made.Values) Lite.sqlite3_finalize(s); made.Clear(); Lite.sqlite3_close_v2(db); db = IntPtr.Zero; }
     }
 }

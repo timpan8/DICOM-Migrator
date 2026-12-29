@@ -1,6 +1,6 @@
 namespace Dm
 {
-    // What the user chose on the page "Convert to images"
+    // What the user chose on the page "DICOM to image/video"
     public sealed class ConvertOptions
     {
         public string Image = "jpg", Film = "mp4", Layout = "tree"; public int Max; public bool Burn, Csv; public uint[] Tags = new uint[0]; public int Quality = 90;   // Film: mp4 or frames. Layout: tree, patient or one. Max: longest side, 0 = as the original

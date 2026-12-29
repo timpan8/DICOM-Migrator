@@ -67,7 +67,7 @@ function Start-Convert2 {
     Start-Work (New-PicJob 'work' (Get-PicOptions) $script:picTo) -Root $root -Done {
         param($j) $n = @(); if ($j.Pictures -or -not $j.Films) { $n += Plural $j.Pictures 'picture' }; if ($j.Films) { $n += Plural $j.Films 'film' }; $why = $j.Reasons.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1
         $x = @("$($n -join ' and ') ready.", $(if ($j.Kept) { "$(Plural $j.Kept 'file') $(if ($j.Kept -eq 1) { 'was' } else { 'were' }) ready from before." }), $(if ($j.Held) { "$(Plural $j.Held 'image') $(if ($j.Held -eq 1) { 'waits' } else { 'wait' }) for a correction and $(if ($j.Held -eq 1) { 'was' } else { 'were' }) skipped." }), $(if ($j.Other + $j.NoPicture) { "$(Plural ($j.Other + $j.NoPicture) 'file') had no image." }), $j.Mp4Missing, $(if ($j.Failed) { "$(Plural $j.Failed 'file') could not be converted.$(if ($why) { " Most common reason: $($why.Key)." }) See the log." }), $(if ($j.Stop) { 'Press Convert again to go on where it stopped.' }))
-        Write-AppLog 'info' "Convert to images$(if ($j.Stop) { ', stopped' }): $(N $j.Pictures) pictures, $(N $j.Films) films, $(N $j.Kept) from before, $(N $j.Held) waiting, $(N $j.Failed) failed. Saved in $script:picTo"
+        Write-AppLog 'info' "DICOM to image/video$(if ($j.Stop) { ', stopped' }): $(N $j.Pictures) pictures, $(N $j.Films) films, $(N $j.Kept) from before, $(N $j.Held) waiting, $(N $j.Failed) failed. Saved in $script:picTo"
         Show-Ask $(if ($j.Stop) { 'Stopped' } else { 'Done' }) $x 'OK' $null -Other 'Open the folder' -OtherAct { [void][Dm.Away]::Start((New-Object Diagnostics.ProcessStartInfo('explorer.exe', "`"$script:picTo`""))) }
     }
 }

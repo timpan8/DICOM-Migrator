@@ -72,6 +72,8 @@ namespace Dm
         public static bool GoodName(string name) { try { new SortPlan(new string[0], name); return true; } catch (DmException) { return false; } }
         // The only place where the clinic of a file is found. says: what the file says, used when the name is not linked to a clinic
         internal string ClinicOf(Tagged t, string says) { Meta m = t.C ?? t.M; string c; return Clinic != null && Clinic.TryGetValue(m != null ? m.Place : says, out c) && c != null ? c : says; }
+        // The same choices with other clinics
+        internal SortPlan With(Dictionary<string, string> clinic) { SortPlan p = (SortPlan)MemberwiseClone(); p.Clinic = clinic; return p; }
         // As people read it, in the middle of a sentence
         public static string Show(string l) { if (l.StartsWith("=", StringComparison.Ordinal)) return "\"" + Plain(l.Substring(1)) + "\""; uint t = Tags.Parse(l); string n = t == 0 ? l : PicText.Name(t); return n.Length > 1 && char.IsUpper(n[0]) && !char.IsUpper(n[1]) ? char.ToLowerInvariant(n[0]) + n.Substring(1) : n; }
         internal string[] None { get { return dirs.Select(delegate(Piece p) { return p.None; }).Distinct().ToArray(); } } internal bool Own { get { return !keep; } } internal bool DirFile { get { return dirs.Any(delegate(Piece p) { return p.FromFile; }); } } internal bool NameFile { get { return sop || name.Any(delegate(Piece p) { return p.FromFile; }); } }

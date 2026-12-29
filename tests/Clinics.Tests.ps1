@@ -4,7 +4,7 @@ param([string]$Work = (Join-Path $env:TEMP 'dm-clinics'), [int]$Port = 22300)
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot
 if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; foreach ($d in 'pic', 'in', 'app', 'work', 'got') { [void][IO.Directory]::CreateDirectory("$Work\$d") }
 . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"; . "$PSScriptRoot\SetTools.ps1"
-$x = [IO.File]::ReadAllText("$PSScriptRoot\Gen.cs"); $u = ($EngineSource -split 'namespace Dm')[0]; $dll = (Get-ChildItem "$Work\app\engine\*.dll")[0].FullName; $cs = $u + $x + "`n" + ([IO.File]::ReadAllText("$PSScriptRoot\TestPacs.cs") -replace "(?m)^\s*public static void Fake.*$", "")
+$x = [IO.File]::ReadAllText("$PSScriptRoot\Gen.cs"); $u = ($EngineSource -split 'namespace Dm')[0]; $dll = (Get-ChildItem "$Work\app\engine\*-$($PSVersionTable.PSVersion.Major).dll")[0].FullName; $cs = $u + $x + "`n" + ([IO.File]::ReadAllText("$PSScriptRoot\TestPacs.cs") -replace "(?m)^\s*public static void Fake.*$", "")
 if ($PSVersionTable.PSVersion.Major -ge 6) { Add-Type -TypeDefinition $cs -ReferencedAssemblies (@($dll) + @('System.Collections', 'System.Collections.Concurrent', 'System.Linq', 'System.Net.Primitives', 'System.Net.Sockets', 'System.Net.Security', 'System.Threading', 'System.Threading.Thread', 'System.Runtime', 'System.IO.Compression', 'System.Security.Cryptography', 'Microsoft.Win32.Primitives', 'netstandard', 'System.Net.NameResolution')) -IgnoreWarnings -WarningAction SilentlyContinue } else { Add-Type -TypeDefinition $cs -ReferencedAssemblies $dll, 'System.Core' }
 $aa = [string][char]0xE5; $ae = [string][char]0xE4; $oe = [string][char]0xF6
 
@@ -93,4 +93,4 @@ $ui.Like2.IsChecked = $true; Click $ui.Like2; Wait-Idle; Is 'likeness is saved' 
 # ---- a damaged list of split names stops everything instead of sending to the wrong clinic
 Close-Splits; $f = "$(Get-Home)\split names.txt"; [IO.File]::WriteAllText($f, ([IO.File]::ReadAllText($f) -replace 'end\r\n$', '')); Open-Data; Wait-Idle; Is 'a damaged list is told, and nothing can be sent' "$($null -eq $cat) $("$(Ask-Text)" -like '*split clinic names is damaged*')" 'True True'
 Is 'errors in the log' (@($logRows | Where-Object { $_.L -eq 'error' -and $_.X -notlike '*split clinic names is damaged*' } | ForEach-Object X) -join "`n") ''
-$pacs.Close(); Close-Test; Write-Host "PowerShell $($PSVersionTable.PSVersion): $good good, $bad bad"; if ($bad) { exit 1 }
+$pacs.Close(); Close-Test; Write-Host "PowerShell $($PSVersionTable.PSVersion): $good good, $bad bad"; if ($bad) { exit 1 }; exit 0

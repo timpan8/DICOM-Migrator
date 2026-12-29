@@ -29,6 +29,14 @@ function Test($n, [scriptblock]$b) { if ($Only -and $n -notlike "*$Only*") { ret
 $small = Files 'small' 3000 2000; $few = Files 'few' 200 40000; foreach ($i in 1..12) { Put "large\$i.dcm" (One @('explicit', 'implicit', 'jpeg', 'big')[$i % 4] "55.$i" (9000001 + $i)) }; $large = Scan "$Work\large"
 
 Test 'many small studies' { $j = Send $small (Target $one); All-Sent $small $j; Is 'counted' $j.Total 3000 }
+Test 'Anonymise switched on while it sends' {
+    # Only the images on their way go, one for each connection. Those that were read before it was switched on do not
+    $p1.DelayMs = 250; $t = Target $one 'auto' 4; $t.Window = 1; $script:more = -1; $j = Send $few $t { param($j) while ($p1.Got -lt 20 -and $j.Running) { Start-Sleep -Milliseconds 2 }; $script:st.Hide(1, ''); $script:more = $p1.Got }
+    $script:more = $p1.Got - $script:more; Write-Host "           $more more"; Is 'at most one for each connection' ($more -ge 0 -and $more -le 4) $true
+    # Those on their way have arrived with their names, but they are not called sent: the anonymised copies have to go too
+    $over = $j.Held + $p1.Images.Count - 200; Is 'the others wait' "$($over -ge 0 -and $over -le 4) $(@($few | Where-Object { $_.Sent }).Count -eq $p1.Images.Count - $over) $($j.Failed) $($j.Error)" 'True True 0 '
+    $p1.DelayMs = 0; $script:st.Hide(0, ''); $j = Send $few $t -Keep; Is 'switched off: all are there' $p1.Images.Count 200; Same $few
+}
 Test 'exact bytes, all sizes and packet sizes' {
     foreach ($pdu in 0, 16384, 16378, 1024, 65537, 1000000) { foreach ($win in 1, 0) { $p1.Reset(); $p1.Pdu = $pdu; $p1.Window = $win; $p1.Hash = $true; $mix = @($few[0..30]) + @($large[0..5]); $j = Send $mix (Target $one 'auto' 3); All-Sent $mix $j; $diff = 0; foreach ($r in $mix) { [void]$h.Load($r.Path); if ($p1.Hashes[$h.Str([uint32]0x00080018)] -ne [Dm.TestPacs]::HashOf($r.Path)) { $diff++ } }; Is "packet $pdu window $win`: same bytes" $diff 0 } }
 }
@@ -220,4 +228,4 @@ Test 'only what is sent is compared, but held images count' {
     $j = Send $f (Target $one) -Keep; Is 'held after 0111' "$($j.Kept) $(Only)" '2 2 0 1 missing,1 missing'; $script:st.Unsent($f[1]); $script:st.Unsent($f[0]); $script:st.Unsent($f[2]); Is 'nothing sent' (Only) '0 0 '
 }
 if ($script:st) { $script:st.Dispose() }; $p1.Close(); $p2.Close()
-Write-Host "$ok passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }
+Write-Host "$ok passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }; exit 0

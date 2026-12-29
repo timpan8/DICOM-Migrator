@@ -18,7 +18,7 @@ powershell -ExecutionPolicy Bypass -File .\DICOM-Migrator.ps1 -Settings https://
 Set up one computer. Then either
 
 - choose a folder without a file, and press **Save to the file...**, or
-- use **Import and export, Export**, and put that file in the folder or at the web address.
+- use **Back up settings, Export**, and put that file in the folder or at the web address.
 
 It is the same file as an export. A part that is not in the file is left alone.
 
@@ -28,7 +28,7 @@ It is the same file as an export. A part that is not in the file is left alone.
 - What is changed only in the file is used. What is changed only on the computer stays, and is marked **Changed here**. When both have changed, the program shows what differs and asks.
 - A new PACS address, port, AE title, certificate or changed link to a clinic is shown, old and new, with addresses and AE titles first. Nothing is sent before somebody has said yes. Other folders, where updates come from and a shorter log also need a yes.
 - Nothing is changed while a job runs.
-- What was there before is kept under **Import and export, Earlier settings**.
+- What was there before is kept under **Back up settings, Earlier settings**.
 - In Read-only nothing from the file is saved on the computer.
 
 ## Example
@@ -111,7 +111,7 @@ Every line can be left out. The names are invented.
 | `logkeep` | Months the log is kept: 1, 3 or 12. 0 = always |
 | `upd`, `updauto` | Where new versions are, and whether to look for them at the start |
 
-The file can also have `mode` (`read`, `hybrid` or `open`) and folders such as `dicom` and `work`. They belong to one computer, so they are normally left out. A file can never give more access than the computer already has. On a new computer the most it can give is Hybrid.
+The file can also have `mode` (`read`, `hybrid` or `open`) and folders such as `dicom` and `work`. They belong to one computer, so they are normally left out. A file can never give more access than the computer already has. On a new computer the most it can give is Edit copies only.
 
 In JSON a `\` is written `\\`.
 

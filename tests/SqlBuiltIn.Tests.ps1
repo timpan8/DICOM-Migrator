@@ -38,4 +38,4 @@ try {
             $script:note = "list $([int]$t1) s ($([int]($io1[1] - $io0[1])) s of processor, $([int](($io1[0] - $io0[0]) / 1MB)) MB written), status $([int]$t2) s, view $([Math]::Round($t3, 1)) s, search $([Math]::Round($t4, 1)) s ($($h.Count) studies), open elsewhere $([int]$t5) s, $([int]([Dm.SqlLite]::SizeOf($world.At.File) / 1MB)) MB (guess $([int]($est / 1MB)))" } finally { $world.At = $old }
     }
 } finally { try { [IO.Directory]::Delete($dir, $true) } catch { } ; "$good right, $bad wrong. PowerShell $($PSVersionTable.PSVersion)" }
-if ($bad) { exit 1 }
+if ($bad) { exit 1 }; exit 0

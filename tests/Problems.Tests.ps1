@@ -1,4 +1,4 @@
-# The pages Problem files and Unpack archives in the built program, with invented files: every tab, every choice, and pictures in light and dark in two sizes. The window never takes the focus
+# The pages Problem files and Unpack zipped studies in the built program, with invented files: every tab, every choice, and pictures in light and dark in two sizes. The window never takes the focus
 param([string]$Work = (Join-Path $env:TEMP 'dm-problems'), [string]$Sizes = '1024x700,1440x900', [switch]$NoShots)
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\app", "$Work\work", "$Work\in" -Force)
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem; Add-Type -TypeDefinition @"
@@ -47,4 +47,4 @@ try {
     Mode 'read'; [void](On-Page 'broken'); $fileLists.broken.list.All($true); Update-FileTicks $fileLists.broken; Is 'read-only' "$($ui.PrbGo.IsEnabled) $($ui.PrbMsg.Text) $($ui.PrbMode.IsVisible)" 'False Read-only does not copy, move or delete files. True'; Shot '7-read'
     Is 'no errors in the log' (@($book.Rows | Where-Object { $_.Word -eq 'Error' } | ForEach-Object X) -join '; ') ''
 } catch { $bad++; Write-Host "FAIL $_ $($_.ScriptStackTrace)" -ForegroundColor Red; try { Shot '0-failed' } catch { } }
-Close-Test; Write-Host "Problems: $good right, $bad wrong"; if ($bad) { exit 1 }
+Close-Test; Write-Host "Problems: $good right, $bad wrong"; if ($bad) { exit 1 }; exit 0

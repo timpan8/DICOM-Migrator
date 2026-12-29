@@ -29,7 +29,7 @@ namespace Dm
                 {
                     string[] v = l[i].Split('\t'); switch (v[0])
                     {
-                        case "hiding": h.Hiding = int.Parse(v[1], CultureInfo.InvariantCulture); h.Mark = v[2]; if (h.Hiding < 0 || h.Hiding > 2) throw new InvalidDataException(); break;
+                        case "hiding": h.Hiding = int.Parse(v[1], CultureInfo.InvariantCulture); h.Mark = v[2]; if (h.Hiding < 0 || h.Hiding > 2) throw new InvalidDataException(); if (h.Hiding == 2 && !Anon.Now(h.Mark)) { h.Hiding = 1; h.Mark = ""; } break;
                         case "folder": h.Folder = From(v[1], root); break; case "bad": h.Bad = true; break;
                         case "id": p = new SameId(); p.K = Key.Parse(v[1]); p.How = v[2]; p.Main = int.Parse(v[3], CultureInfo.InvariantCulture); h.Same.Add(p); break;
                         case "file": { PickFile x = new PickFile(); x.Size = long.Parse(v[1], CultureInfo.InvariantCulture); x.Time = long.Parse(v[2], CultureInfo.InvariantCulture); x.Sum = ulong.Parse(v[3], NumberStyles.HexNumber, CultureInfo.InvariantCulture); x.Path = From(v[4], root); x.Uid = v[5]; x.Copy = v[6].Length > 0 ? From(v[6], root) : ""; p.Files.Add(x); break; }

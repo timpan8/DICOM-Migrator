@@ -61,4 +61,4 @@ finally {
     $r = @($head) + @($lines | ForEach-Object { if ($_.Length -gt 180) { $_.Substring(0, 180) + '...' } else { $_ } }) + @($(if ($stop) { $stop }), "$gone. $([int]$good) right, $([int]$bad) wrong, $([Math]::Round($all.Elapsed.TotalMinutes, 1)) minutes. Everything: $LogFile") | Where-Object { $_ }
     [IO.File]::WriteAllLines($ResultFile, [string[]]$r); [IO.File]::AppendAllText($LogFile, "`r`n$($r -join "`r`n")`r`n"); $r
 }
-if ($stop -or $bad) { exit 1 }
+if ($stop -or $bad) { exit 1 }; exit 0

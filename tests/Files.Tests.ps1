@@ -1,5 +1,5 @@
 # Runs everything that changes files against invented files: tags, originals, sorting, archives, deleting, lists. Works in Windows PowerShell 5.1 and PowerShell 7.
-param([string]$Work = (Join-Path $env:TEMP 'dm-files-test'), [string]$Crash = '', [int]$Kills = 6)
+param([string]$Work = (Join-Path $env:TEMP 'dm-files-test'), [string]$Crash = '', [int]$Kills = 6, [string]$Only = '')   # Only: change, over, copy or rest. Empty = all
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Load.ps1"
 $gen = [Dm.Gen]; $h = New-Object Dm.Head
@@ -26,7 +26,10 @@ function Deflate([byte[]]$b) { $x = New-Object Dm.Head; [void]$x.Load($b, $b.Len
 function Plan([byte[]]$b, $rules) { $script:er = ''; [void]$h.Load($b, $b.Length); , [Dm.Editor]::Plan($h, $rules, [ref]$script:er) }
 function Try-Build([byte[]]$b, $rules) { $c = Plan $b $rules; if ($er) { return "refused: $er" }; try { [byte[]]$o = [Dm.Editor]::Build($h, $c); $script:built = $o; [void]$h.Load($o, $o.Length); "$($h.Str([uint32]0x00080005))|$($h.Str([uint32]0x00080080))" } catch { "refused: $($_.Exception.InnerException.Message)" } }
 if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory $Work)
-$aa = [string][char]0xE5; $none = New-Object 'Collections.Generic.List[Dm.Rule]'; $nomap = Dict @{}
+$aa = [string][char]0xE5; $none = New-Object 'Collections.Generic.List[Dm.Rule]'; $nomap = Dict @{}; $r1 = Rules @(0x00100020, 'set', '', 'NEW')
+function Part($n) { -not $Only -or $Only -eq $n }
+
+if (Part 'change') {
 
 # ---- character sets and values
 $r = Rules @(0x00080080, 'set', '', "Klinik $aa"); $r2 = Rules @(0x00080080, 'set', '', ('Klinik ' + [char]0x159))
@@ -48,7 +51,7 @@ $d = Dir2 'un'; Put "$d\in\a.dcm" $un; $c = Scan "$d\in" 'un\h'; $j = Run (New-O
 $d = Dir2 'defl'; [byte[]]$plain = One 6.1 explicit 60000; Put "$d\in\a.dcm" (Deflate $plain); $c = Scan "$d\in" 'defl\h'; $j = Run (New-Object Dm.EditJob($c.Files, $r, $null, "$d\in", "$d\out", $false, $false, $null)); Is 'deflated' "$($j.Failed) $(Logs $j)" '0 '; [void]$h.Load("$d\out\a.dcm"); [byte[]]$o = $h.B[0..($h.N - 1)]; Is 'deflated value' "$($h.Deflated) $($h.Str([uint32]0x00080080))" "True Klinik $aa"; Is 'deflated image' ([Convert]::ToBase64String($o, $o.Length - 60000, 60000) -ceq [Convert]::ToBase64String($plain, $plain.Length - 60000, 60000)) $true
 
 # ---- copies
-$d = Dir2 'copy'; $gen::Many("$d\in", 400, 20000, $true); $was = Sums "$d\in"; $c = Scan "$d\in" 'copy\h'; $st = New-Object Dm.State("$d\h", 'x'); $r1 = Rules @(0x00100020, 'set', '', 'NEW')
+$d = Dir2 'copy'; $gen::Many("$d\in", 400, 20000, $true); $was = Sums "$d\in"; $c = Scan "$d\in" 'copy\h'; $st = New-Object Dm.State("$d\h", 'x')
 $j = Run (New-Object Dm.EditJob($c.Files, $r1, $null, "$d\in", "$d\out", $false, $false, $st)); Is 'copies' "$($j.Changed) $($j.Failed) $($j.Already) $((Sums "$d\out").Count)" '400 0 0 400'; Is 'originals untouched' (Same $was (Sums "$d\in")) 'same'; Is 'all marked' @($c.Files | Where-Object Changed).Count 400
 $first = Sums "$d\out"; $j = Run (New-Object Dm.EditJob($c.Files, $r1, $null, "$d\in", "$d\out", $false, $false, $st)); Is 'second run redoes nothing' "$($j.Already) $($j.Failed)" '400 0'
 $one = $c.Files[5]; $p = $one.Path.Replace("$d\in", "$d\out"); [byte[]]$b = [IO.File]::ReadAllBytes($p); for ($i = $b.Length - 9000; $i -lt $b.Length; $i++) { $b[$i] = 0 }; [IO.File]::WriteAllBytes($p, $b); $two = $c.Files[6]; [IO.File]::WriteAllBytes($two.Path.Replace("$d\in", "$d\out"), (New-Object byte[] 21000)); $two.Set(4, $false); $j = Run (New-Object Dm.EditJob($c.Files, $r1, $null, "$d\in", "$d\out", $false, $false, $null)); Is 'copies that a power failure left empty are made again' "$($j.Already) $($j.Failed) $(Same $first (Sums "$d\out"))" '398 0 same'
@@ -155,9 +158,12 @@ foreach ($k in 'gone', 'short', 'bit') {
     $st = New-Object Dm.State("$d\h", 'x'); $y = $st.Problem; $st.Dispose(); [IO.File]::WriteAllBytes($x, $b); Is "list of typed values $k" ($y -like '*typed*') True
 }
 $st = New-Object Dm.State("$d\h", 'x'); Is 'the list is right again' $st.Problem ''; $st.Dispose(); [IO.File]::Delete("$d\h\typed.dat"); $st = New-Object Dm.State("$d\h", 'x'); $st.Accept(); $st.Apply($c); Is 'going on without it' $st.Problem ''; $r4 = Rec1 $c '4.dcm'; [IO.File]::Delete("$d\copy\4.dcm"); $j = & $go $two $true; Is 'a forgotten typed value is told, not lost in silence' "$($j.Failed) $((Logs $j) -like '*by hand*')" '1 True'; $st.Dispose(); $st = New-Object Dm.State("$d\h", 'x'); Is 'also after a restart' $st.Problem ''; $st.Dispose()
+}
+
 # ---- killed in the middle
 $exe = (Get-Process -Id $PID).Path
 foreach ($mode in 'over', 'overfar', 'copy', 'copyfar') {
+    if (-not (Part $mode.Replace('far', ''))) { continue }
     $d = Dir2 "crash-$mode"; $gen::Many("$d\in", 6000, 40000, $true); $was = Sums "$d\in"; $stops = 0; $broken = 0; $lost = 0
     for ($i = 0; $i -lt $Kills; $i++) {
         foreach ($f in 'ready', 'end') { [IO.File]::Delete("$d\$f") }; $pr = Start-Process $exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Work', "`"$d`"", '-Crash', $mode -PassThru -NoNewWindow; while (-not [IO.File]::Exists("$d\ready") -and -not $pr.HasExited) { Start-Sleep -Milliseconds 5 }; Start-Sleep -Milliseconds (150 + 170 * $i); if (-not $pr.HasExited) { $pr.Kill(); $stops++ }; $pr.WaitForExit()
@@ -169,6 +175,7 @@ foreach ($mode in 'over', 'overfar', 'copy', 'copyfar') {
     Remove-Item -LiteralPath $d -Recurse -Force
 }
 
+if (Part 'rest') {
 # ---- a full disk and a folder that goes away pause the job
 $d = Dir2 'full'; $gen::Many("$d\in", 500, 20000, $true); $c = Scan "$d\in" 'full\h'; [Dm.TestHooks]::DiskFloor = [long]1e17; $j = (New-Object Dm.EditJob($c.Files, $r1, $null, "$d\in", "$d\out", $false, $false, $null)).Start(); $t = [Diagnostics.Stopwatch]::StartNew(); while ($j.Wait -notlike 'The disk is almost full*' -and $j.Running -and $t.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 5 }; Start-Sleep -Milliseconds 700; Is 'full disk pauses' "$($j.Done) $($j.Wait -like 'The disk is almost full*') $(@([IO.Directory]::GetFiles("$d\out", '*', 'AllDirectories')).Count)" '0 True 0'; [Dm.TestHooks]::DiskFloor = [long]1000000; [void]$j.Join(60000); Is 'and continues' "$($j.Done) $($j.Failed) $($j.Wait)" '500 0 '
 [Dm.TestHooks]::DiskFloor = [long]1e17; $j = (New-Object Dm.SortJob($c.Files, [string[]]@('Study'), "$d\s", $false, $nomap)).Start(); Start-Sleep -Milliseconds 300; $j.Stop = $true; Is 'stop while it waits' "$($j.Join(30000)) $($j.Failed)" 'True 0'; [Dm.TestHooks]::DiskFloor = [long]2GB
@@ -212,5 +219,6 @@ $d = Dir2 'list'; $gen::Many("$d\in", 900, 500, $true); $c = Scan "$d\in" 'list\
 foreach ($x in @($null, 'file', 900, 900), @($all, 'file', 900, 0), @($all, 'study', 113, 0), @($all, 'patient', 38, 0), @($null, 'study', 113, 900)) { $j = Run (New-Object Dm.ExportJob("$d\in", $x[0], $tags, "$d\o.csv", 'csv', $x[1])); $a = @(Import-Csv "$d\o.csv" -Delimiter ';'); Is "list per $($x[1]), scanned: $([bool]$x[0])" "$($j.RowCount) $($j.Read) $($a.Count) $($j.Failed) $($a[0].'Patient name' -like 'Pet*')" "$($x[2]) $($x[3]) $($x[2]) 0 True" }
 $j = Run (New-Object Dm.ExportJob("$d\in", $all, [uint32[]](0x00100020, 0x00280010, 0x00111001, 0x00111002), "$d\o.json", 'json', 'study')); $a = [IO.File]::ReadAllText("$d\o.json") | ConvertFrom-Json; Is 'other tags: one file per study' "$($j.RowCount) $($j.Read) $($a[0].Rows) $(@($a[0].psobject.Properties).Count)" '113 113 16 5'
 Is 'text for Excel' ([Dm.Table]::X("a<b&" + [char]0xD83D + [char]0xDC36 + [char]0xD83D + [char]1 + 'c')) ("a&lt;b&amp;" + [char]0xD83D + [char]0xDC36 + 'c'); $t = New-Object Dm.Table("$d\big.xlsx", 'xlsx', [string[]]('A', 'B')); $line = $t.Line([string[]]('x', '1')); $lots = New-Object 'Collections.Generic.List[string]'; $lots.AddRange([string[]](, $line * 100000)); foreach ($i in 1..21) { $t.Add($lots) }; $t.Finish(); $z = [IO.Compression.ZipFile]::OpenRead("$d\big.xlsx"); $n = @(); foreach ($i in 1..3) { $s = New-Object IO.StreamReader($z.GetEntry("xl/worksheets/sheet$i.xml").Open()); $n += ([regex]::Matches($s.ReadToEnd(), '<row>')).Count; $s.Dispose() }; $s = New-Object IO.StreamReader($z.GetEntry('xl/workbook.xml').Open()); $n += ([regex]::Matches($s.ReadToEnd(), '<sheet ')).Count; $s.Dispose(); $z.Dispose(); Is 'more rows than a sheet has room for' ($n -join ' ') '1048576 1048576 2851 3'
+}
 Remove-Item -LiteralPath $Work -Recurse -Force
-Write-Host "$ok passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }
+Write-Host "$ok passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; if ($bad) { exit 1 }; exit 0

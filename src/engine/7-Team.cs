@@ -131,7 +131,7 @@ namespace Dm
     // Some whole studies that one computer sends
     class Load
     {
-        public string Id = ""; public Rec[] R; public bool[] Told; public bool ToEnd; public volatile bool Cancel, Started; public State St; public Dictionary<string, string> Ae; public string DefaultAe = "", Root = ""; public ManualResetEventSlim Ready;   // Ready: set when the files have been looked at
+        public string Id = ""; public Rec[] R; public bool[] Told; public bool ToEnd; public volatile bool Cancel, Started; public State St; public Dictionary<string, string> Ae; public string DefaultAe = "", Root = ""; public HashSet<Rec> Copies; public ManualResetEventSlim Ready;   // Ready: set when the files have been looked at
         public static double Work(Rec r) { return r.Size + 1e5; }   // a small image takes time too
     }
 
@@ -139,7 +139,8 @@ namespace Dm
     sealed class Runner
     {
         readonly Target basis; readonly Func<bool> hold; readonly Func<bool, Load> next; readonly Func<bool> more; readonly Action<Load, int, char, string> tell; readonly Action<Load> end; readonly Action<string> log; readonly Thread th; readonly int[] start; readonly long[] sent, bytes; readonly object sums = new object(); volatile Sender cur; volatile Grant grant, force; double active, work;
-        public volatile bool Stop; public volatile string Wait = ""; public double Rate, MbRate, Speed; public long Sent, Failed; public Target Now { get { Sender s = cur; return s == null ? null : s.Target; } }
+        public volatile bool Stop, Calm; public volatile string Wait = ""; public double Rate, MbRate, Speed;   // Calm: it has been told to hold, and no image is on its way
+        public long Sent, Failed; public Target Now { get { Sender s = cur; return s == null ? null : s.Target; } }
         // hold: nothing new may be sent now. next(true) only gives batches that are cancelled. tell: H = held, it must not be sent as it is, S = sent, K = the PACS already had the UID (0111) and keeps what it has, P (only in the messages) = the same, but this computer was started again and may have sent it itself, N = the corrected copy is damaged and must be made again, F = refused by the PACS, D = cut off or damaged, C = changed since the scan, X = another problem on this computer, R = tried but not finished
         public Runner(Target basis, Func<bool> hold, Func<bool, Load> next, Func<bool> more, Action<Load, int, char, string> tell, Action<Load> end, Action<string> log)
         {
@@ -168,7 +169,7 @@ namespace Dm
         {
             while (!Stop)
             {
-                Load l = null; try { Limits(null); l = next(hold()); } catch (Exception e) { log("error|" + e); Thread.Sleep(1000); } if (l == null) { Rate = MbRate = 0; Wait = ""; Thread.Sleep(40); continue; }
+                Load l = null; try { Limits(null); bool h = hold(); if (!h) Calm = false; l = next(h); if (l != null) Calm = false; else if (h) Calm = true; } catch (Exception e) { log("error|" + e); Thread.Sleep(1000); } if (l == null) { Rate = MbRate = 0; Wait = ""; Thread.Sleep(40); continue; }
                 try { One(l); } catch (Exception e) { log("error|" + e); Wait = e.Message; for (int i = 0; i < 40 && !Stop; i++) Thread.Sleep(50); } try { end(l); } catch (Exception e) { log("error|" + e); }
             }
             Rate = MbRate = 0;
@@ -193,19 +194,19 @@ namespace Dm
         void One(Load l)
         {
             l.Started = true; while (l.Ready != null && !l.Ready.Wait(100)) if (Stop || l.Cancel) return; Harvest(l); if (Stop || l.Cancel || !Open(l).Any()) return; work = active = 0;
-            Target t = Copy(); Limits(t); Sender s = new Sender(t, Open(l), l.Ae, l.DefaultAe, l.Root, l.St); lock (sums) cur = s; string line; bool cut = false; long at = Wire.Ms, seen = at, idle = 0; s.Paused = hold(); s.Start();
+            Target t = Copy(); Limits(t); Sender s = new Sender(t, Open(l), l.Ae, l.DefaultAe, l.Root, l.St); s.Copies = l.Copies; lock (sums) cur = s; string line; bool cut = false; long at = Wire.Ms, seen = at, idle = 0; int still = 0; s.Paused = hold(); s.Start();
             while (s.Running)
             {
                 Thread.Sleep(50); bool rest = hold(); long now = Wire.Ms, d = Math.Min(1000, now - at); at = now; s.Paused = rest; if (Stop || l.Cancel) s.Stop = true; Limits(t); Wait = s.Wait; Rate = s.Rate; MbRate = s.MbRate; if (!rest && s.Wait.Length == 0) active += d; while (s.Log.TryDequeue(out line)) log(line); if (now - seen >= 400) { seen = now; Harvest(l); }
                 // Only images that the PACS has refused are left, and they wait for another try. The rest of the job should not wait for them, so they are taken last of all
-                int fly = 0; bool ill = false; foreach (Node n in t.Nodes) { fly += n.Flying; if (n.Down || n.Trouble) ill = true; } if (l.ToEnd || s.Stop || rest || ill || !s.Prepared || s.Wait.Length > 0 || fly > 0 || s.Done >= s.Total || Limited(t) || !Refused(t)) { idle = 0; continue; }
+                int fly = 0; bool ill = false; foreach (Node n in t.Nodes) { fly += n.Flying; if (n.Down || n.Trouble) ill = true; } if (rest && fly == 0) still++; else still = 0; Calm = still >= 3; if (l.ToEnd || s.Stop || rest || ill || !s.Prepared || s.Wait.Length > 0 || fly > 0 || s.Done >= s.Total || Limited(t) || !Refused(t)) { idle = 0; continue; }
                 idle += d; double slow = t.MaxPerSecond > 0 ? t.MaxPerSecond : 1e9; foreach (Node n in t.Nodes) if (n.MaxPerSecond > 0) slow = Math.Min(slow, n.MaxPerSecond); if (idle > Math.Max(1500, 4000 / slow) && more()) { cut = true; s.Stop = true; }
             }
             while (s.Log.TryDequeue(out line)) log(line); Harvest(l); lock (sums) { for (int i = 0; i < start.Length; i++) { Node n = t.Nodes[i]; if (n.Flow != null) start[i] = n.Flow.Target; sent[i] += n.Sent; bytes[i] += n.Bytes; } cur = null; }
             if (work > 0 && active > 200) { double v = work * 1000 / active; Speed = Speed == 0 ? v : 0.4 * Speed + 0.6 * v; }
             if (s.Error.Length > 0) { Wait = s.Error; for (int i = 0; i < 40 && !Stop; i++) Thread.Sleep(50); } else if (cut) for (int i = 0; i < l.R.Length; i++) if (l.R[i] != null && !l.Told[i]) { l.Told[i] = true; tell(l, i, 'R', ""); }
             // The Sender is ready by itself and still has no answer for them: it holds them, they must not be sent as they are
-            if (s.Error.Length == 0 && !cut && !s.Stop && s.Prepared && s.Done >= s.Total) for (int i = 0; i < l.R.Length; i++) { Rec r = l.R[i]; if (r == null || l.Told[i]) continue; string why = "It needs a correction"; if (!r.Need) try { l.St.PathOf(r, l.Root); why = "It was not sent, for an unknown reason"; } catch (Exception e) { why = e.Message; } l.Told[i] = true; tell(l, i, 'H', why); }
+            if (s.Error.Length == 0 && !cut && !s.Stop && s.Prepared && s.Done >= s.Total) for (int i = 0; i < l.R.Length; i++) { Rec r = l.R[i]; if (r == null || l.Told[i]) continue; string why = r.Need ? l.St.WhyNeed(r) : ""; if (why.Length == 0) why = "It needs a correction"; if (!r.Need) try { l.St.PathOf(r, l.Root); why = "It was not sent, for an unknown reason"; } catch (Exception e) { why = e.Message; } l.Told[i] = true; tell(l, i, 'H', why); }
         }
     }
 
@@ -214,11 +215,12 @@ namespace Dm
     {
         public event System.ComponentModel.PropertyChangedEventHandler PropertyChanged; public void Tell() { System.ComponentModel.PropertyChangedEventHandler h = PropertyChanged; if (h != null) h(this, new System.ComponentModel.PropertyChangedEventArgs("")); }   // Tell: called by the window, on its own thread. A table does not see changes that are told from another thread
         public string Name { get; internal set; } public bool IsMain { get; internal set; } public string Version { get; internal set; }
-        // Ready, Working, Paused, Cannot read the files, Cannot reach the PACS, Waits for an answer, No contact, Another version
+        // Ready, Working, Pausing, Paused, Cannot read the files, Cannot reach the PACS, Waits for an answer, No contact, Another version
         public string Status { get; internal set; } public string Problem { get; internal set; } public double Rate { get; internal set; } public double MbRate { get; internal set; } public long Done { get; internal set; } public long DoneBytes { get; internal set; } public long Failed { get; internal set; } public int Connections { get; internal set; } public string Speed { get { return Status != "Working" ? "" : Rate.ToString("0", CultureInfo.InvariantCulture) + " images/s, " + MbRate.ToString("0", CultureInfo.InvariantCulture) + " MB/s"; } }
         public Computer() { Name = Version = Problem = ""; Status = "Ready"; }
         // Only for the main computer
-        internal string Id = "", Run = "", Dir = "", Why = ""; internal long Beat = -1, RestTo, GoAt; internal double Silent, Fast; internal bool Lost, Left, Known, Files, Pacs, Yes, Held, Tested, GoNow = true; internal int BadRuns, GoBeat, Places; internal Grant Last, Echo; internal readonly List<Grant> Given = new List<Grant>(); internal HashSet<string> Begun = new HashSet<string>(), Hands = new HashSet<string>();   // Hands: the batches it has read, Begun: of them, those it has started with
+        internal string Id = "", Run = "", Dir = "", Why = ""; internal long Beat = -1, RestTo, GoAt, Heard, RestBeat; internal bool Calm, Resting; internal bool Still { get { return Lost || Left || !Known || Why == "version" || Calm && Heard >= RestBeat; } }   // Still: after Pause it has said that nothing is on its way. One that is lost has stopped by itself long ago
+        internal double Silent, Fast; internal bool Lost, Left, Known, Files, Pacs, Yes, Held, Tested, GoNow = true; internal int BadRuns, GoBeat, Places; internal Grant Last, Echo; internal readonly List<Grant> Given = new List<Grant>(); internal HashSet<string> Begun = new HashSet<string>(), Hands = new HashSet<string>();   // Hands: the batches it has read, Begun: of them, those it has started with
         internal long[] Bytes = new long[0], Sent = new long[0], Base = new long[0]; internal double[] Rates = new double[0], Mb = new double[0]; internal int[] Open = new int[0]; internal string[] Down = new string[0];
         internal bool Fit { get { return IsMain || Known && !Lost && !Left && Files && Pacs && Yes && Why != "version" && Wire.Ms >= RestTo; } }
         // The most this computer may use right now, whatever it has heard so far
@@ -309,12 +311,12 @@ namespace Dm
                 string run = s.Str(16); long beat = s.Num(long.MaxValue); if (run == c.Run && beat == c.Beat) { Quiet(c, d); return; }
                 int bits = s.Int(255); string why = Wire.Plain(s.Str(2000), 300); double rate = s.Real(), mb = s.Real(), fast = s.Real(); int places = s.Int(255), conns = s.Int(100000); Grant echo = s.Byte() == 1 ? Grant.Read(s) : null; int n = s.Int(60); bool same = k.Target != null && n == k.Target.Nodes.Count;
                 long[] se = new long[n], by = new long[n]; double[] ra = new double[n], m2 = new double[n]; int[] op = new int[n]; string[] dn = new string[n]; for (int i = 0; i < n; i++) { se[i] = s.Num(long.MaxValue / 1000); by[i] = s.Num(long.MaxValue / 1000); ra[i] = s.Real(); m2[i] = s.Real(); op[i] = s.Int(100000); dn[i] = Wire.Plain(s.Str(1000), 200); }
-                HashSet<string> begun = new HashSet<string>(), has = new HashSet<string>(); int q = s.Int(16); while (q-- > 0) { string id = s.Str(18); has.Add(id); if (s.Byte() == 1) begun.Add(id); }
+                HashSet<string> begun = new HashSet<string>(), has = new HashSet<string>(); int q = s.Int(16); while (q-- > 0) { string id = s.Str(18); has.Add(id); if (s.Byte() == 1) begun.Add(id); } long heard = s.Num(long.MaxValue);
                 // Only now, when the whole message has been understood, is anything in it used
                 bool fresh = !c.Known, back = c.Lost; lock (Gate)
                 {
                     if (run != c.Run) { c.Given.Clear(); c.Last = null; c.GoNow = true; if (c.Bytes.Length > 0) { if (spent.Length != c.Bytes.Length) spent = new long[c.Bytes.Length]; for (int i = 0; i < spent.Length; i++) spent[i] += c.Bytes[i] - c.Base[i]; } c.Size(0); }
-                    c.Version = s.Version; c.Name = name; c.Run = run; c.Beat = beat; c.Silent = 0; c.Lost = false; c.Known = true; c.Files = (bits & 1) != 0; c.Pacs = (bits & 2) != 0; c.Yes = (bits & 4) != 0; if ((bits & 8) != 0 && !c.Left) Say("info|" + name + " has left"); c.Left = (bits & 8) != 0; c.Held = (bits & 16) != 0; c.Tested = (bits & 32) != 0; c.Why = why; c.Rate = rate; c.MbRate = mb; c.Fast = fast; c.Places = places; c.Connections = conns; c.Begun = begun; c.Hands = has; c.Echo = same && echo != null && echo.Per.Length == n ? echo : null;
+                    c.Version = s.Version; c.Name = name; c.Run = run; c.Beat = beat; c.Silent = 0; c.Lost = false; c.Known = true; c.Files = (bits & 1) != 0; c.Pacs = (bits & 2) != 0; c.Yes = (bits & 4) != 0; if ((bits & 8) != 0 && !c.Left) Say("info|" + name + " has left"); c.Left = (bits & 8) != 0; c.Held = (bits & 16) != 0; c.Tested = (bits & 32) != 0; c.Calm = (bits & 64) != 0; c.Heard = heard - 1; c.Why = why; c.Rate = rate; c.MbRate = mb; c.Fast = fast; c.Places = places; c.Connections = conns; c.Begun = begun; c.Hands = has; c.Echo = same && echo != null && echo.Per.Length == n ? echo : null;
                     if (same) { bool first = c.Bytes.Length != n; c.Size(n); for (int i = 0; i < n; i++) { c.Sent[i] = se[i]; c.Bytes[i] = by[i]; if (first && fresh) c.Base[i] = by[i]; c.Rates[i] = ra[i]; c.Mb[i] = m2[i]; c.Open[i] = op[i]; c.Down[i] = dn[i]; } } if (echo != null && echo.Epoch == Epoch) c.Given.RemoveAll(delegate(Grant g) { return g.No <= echo.No; });
                 }
                 if (fresh) Say("info|" + name + " has joined"); else if (back) Say("info|" + name + " is back");
@@ -324,13 +326,13 @@ namespace Dm
         internal long Spent(int i) { lock (Gate) return i < spent.Length ? spent[i] : 0; } internal void NewDay() { lock (Gate) { spent = new long[0]; foreach (Computer c in all.Concat(new Computer[] { Me })) c.Base = (long[])c.Bytes.Clone(); } }
         void Go(Computer c, TeamSend j)
         {
-            long now = Wire.Ms; if (!c.GoNow && now - c.GoAt < 1000) return; c.GoNow = false; Pen p = Wire.Begin('G', Version); p.Str(Epoch); p.Var((ulong)++c.GoBeat); p.Byte((ruling ? 1 : 0) | (j != null && j.Paused ? 2 : 0)); List<KeyValuePair<string, int>> open = j == null ? new List<KeyValuePair<string, int>>() : j.GoOf(c); p.Var((ulong)open.Count); foreach (KeyValuePair<string, int> s in open) { p.Str(s.Key); p.Byte(s.Value); } Grant g = c.Last; p.Byte(g == null ? 0 : 1); if (g != null) g.Write(p);
+            long now = Wire.Ms; bool rest = j != null && j.Paused; if (!c.GoNow && rest == c.Resting && now - c.GoAt < 1000) return; c.GoNow = false; Pen p = Wire.Begin('G', Version); p.Str(Epoch); p.Var((ulong)++c.GoBeat); if (rest && !c.Resting) lock (Gate) c.RestBeat = c.GoBeat; c.Resting = rest; p.Byte((ruling ? 1 : 0) | (rest ? 2 : 0)); List<KeyValuePair<string, int>> open = j == null ? new List<KeyValuePair<string, int>>() : j.GoOf(c); p.Var((ulong)open.Count); foreach (KeyValuePair<string, int> s in open) { p.Str(s.Key); p.Byte(s.Value); } Grant g = c.Last; p.Byte(g == null ? 0 : 1); if (g != null) g.Write(p);
             try { Wire.Post(Win.Join(c.Dir, "go.dat"), p); } catch (Exception) { c.GoNow = true; throw; } c.GoAt = now;
         }
         void Show()
         {
             TeamSend j = Job; if (j == null) { Me.Rate = Me.MbRate = 0; Me.Status = "Ready"; Me.Problem = ""; Me.Connections = 0; }
-            foreach (Computer c in Others) { bool work = j != null && j.OpenOf(c).Length > 0; c.Status = c.Lost ? "No contact" : (c.Why == "version" ? "Another version" : (!c.Yes && c.Tested ? "Waits for an answer" : (c.Tested && !c.Files ? "Cannot read the files" : (c.Tested && !c.Pacs ? "Cannot reach the PACS" : (j != null && j.Paused || c.Held ? "Paused" : (work ? "Working" : "Ready")))))); c.Problem = c.Lost ? "It has not answered for a while. The others do its work" : (c.Why == "version" ? "It has version " + c.Version + " and this computer has " + Version + ". Use the same DICOM-Migrator.ps1 on both" : c.Why); }
+            foreach (Computer c in Others) { bool work = j != null && j.OpenOf(c).Length > 0; c.Status = c.Lost ? "No contact" : (c.Why == "version" ? "Another version" : (!c.Yes && c.Tested ? "Waits for an answer" : (c.Tested && !c.Files ? "Cannot read the files" : (c.Tested && !c.Pacs ? "Cannot reach the PACS" : (j != null && j.Paused ? (c.Resting && c.Still ? "Paused" : "Pausing") : (c.Held ? "Paused" : (work ? "Working" : "Ready"))))))); c.Problem = c.Lost ? "It has not answered for a while. The others do its work" : (c.Why == "version" ? "It has version " + c.Version + " and this computer has " + Version + ". Use the same DICOM-Migrator.ps1 on both" : c.Why); }
         }
         // Answers that come after the job is done are not needed any more
         Key doneJob; volatile bool tidy; long tidyAt; internal void Done(Key job) { doneJob = job; tidy = true; } internal void Begins() { tidy = false; }
@@ -369,7 +371,7 @@ namespace Dm
         sealed class Piece { public Rec[] R; public string Avoid = ""; public bool Main; public double Work; public Computer Stay; }   // Stay: this computer has sent a part of the study, so it sends the rest too, as long as it can. Avoid: this computer has already failed with them. Main: only the main computer can read them
         // Soft: asked for back, but only if it has not begun. Forced: it has begun but cannot go on. Sums: the checksums of the corrected copies that it was given
         // V: 0 nothing yet, 1 sent, 2 failed, 3 not finished, 4 failed here and is tried by another, 5 moved
-        sealed class Batch : Load { public Computer To; public byte[] V; public int[] Cut; public long Moved, Pos, PostedAt, Again; public double Work1; public bool Posted, Lost, Needs, Soft, Forced; public ulong[] Sums; public byte[] Msg; public int MsgN, Good, Odd; public string Why = ""; public Sheet Sheet; }
+        sealed class Batch : Load { public Computer To; public byte[] V; public int[] Cut; public long Moved, Pos, PostedAt, Again; public double Work1; public bool Posted, Lost, Needs, Soft, Forced; public ulong[] Sums; public byte[] Msg; public int MsgN, Good, Odd; public string Why = ""; public Sheet Sheet; public string Cover = ""; }
         readonly Team team; readonly Target t; IEnumerable<Rec> files; readonly Dictionary<string, string> ae; readonly string defaultAe, root; readonly State state; readonly object gate;
         Rec[] recs = new Rec[0]; Unit[] units = new Unit[0]; int at; double free; readonly LinkedList<Piece> back = new LinkedList<Piece>(), last = new LinkedList<Piece>(); readonly Dictionary<string, Batch> live = new Dictionary<string, Batch>(), old = new Dictionary<string, Batch>(); readonly List<Batch> trash = new List<Batch>(); readonly HashSet<Rec> held = new HashSet<Rec>(), dual = new HashSet<Rec>(), counted = new HashSet<Rec>(), once = new HashSet<Rec>();   // dual: more than one computer may answer about it. once: has failed once
         int number, bad, grants; Runner own; Key job; long shareAt; DateTime day = DateTime.Today; long[] used; volatile bool ending, clean;
@@ -408,12 +410,14 @@ namespace Dm
         bool Finished() { lock (gate) return at >= units.Length && back.Count == 0 && last.Count == 0 && live.Count == 0; }
         bool Waits() { lock (gate) return trash.Count > 0 || live.Values.Any(delegate(Batch b) { return b.Posted && !b.To.Lost; }); }
         internal bool Has(Computer c) { lock (gate) return live.Values.Concat(old.Values).Concat(trash).Any(delegate(Batch b) { return b.To == c; }); }
+        // Paused, but some computer has not said yet that nothing is on its way
+        public bool Settling { get { if (!Paused || !Running) return false; Runner o = own; return o != null && !o.Calm || team.Others.Any(delegate(Computer c) { return !(c.Lost || c.Left || !c.Known || c.Why == "version") && !(c.Resting && c.Still); }); } }
         // The numbers of all computers together, once a second
         void Sum()
         {
             double r = 0, m = 0; Computer me = team.Me; lock (gate)
             {
-                if (own != null) { Target x = own.Now; me.Rate = own.Rate; me.MbRate = own.MbRate; me.Connections = 0; me.Status = Paused ? "Paused" : (x != null ? "Working" : "Ready"); me.Problem = own.Wait; me.Fast = own.Speed; for (int i = 0; i < t.Nodes.Count; i++) { Node n = x == null ? null : x.Nodes[i]; me.Sent[i] = own.SentOf(i); me.Bytes[i] = own.BytesOf(i); me.Rates[i] = n == null ? 0 : n.Rate; me.Mb[i] = n == null ? 0 : n.MbRate; me.Open[i] = n == null ? 0 : n.Open; me.Connections += me.Open[i]; me.Down[i] = n == null ? "" : (n.Down ? "!" : "") + n.Message; } }
+                if (own != null) { Target x = own.Now; me.Rate = own.Rate; me.MbRate = own.MbRate; me.Connections = 0; me.Status = Paused ? (own.Calm ? "Paused" : "Pausing") : (x != null ? "Working" : "Ready"); me.Problem = own.Wait; me.Fast = own.Speed; for (int i = 0; i < t.Nodes.Count; i++) { Node n = x == null ? null : x.Nodes[i]; me.Sent[i] = own.SentOf(i); me.Bytes[i] = own.BytesOf(i); me.Rates[i] = n == null ? 0 : n.Rate; me.Mb[i] = n == null ? 0 : n.MbRate; me.Open[i] = n == null ? 0 : n.Open; me.Connections += me.Open[i]; me.Down[i] = n == null ? "" : (n.Down ? "!" : "") + n.Message; } }
                 else { me.Status = "Ready"; me.Problem = "This computer does not send"; }
                 List<Computer> l = team.Others.Where(delegate(Computer c) { return c.Known && !c.Lost && !c.Left && c.Bytes.Length == t.Nodes.Count; }).ToList(); if (own != null) l.Add(me); foreach (Computer c in l) { r += c.Rate; m += c.MbRate; }
                 for (int i = 0; i < t.Nodes.Count; i++)
@@ -455,8 +459,11 @@ namespace Dm
                 for (int from = stop; from < u.End; from += Wire.MostImages) { List<Rec> x = new List<Rec>(); for (int i = from; i < Math.Min(u.End, from + Wire.MostImages); i++) { Rec r = recs[i]; recs[i] = null; if (held.Contains(r)) continue; free -= Load.Work(r); if (!r.Sent) x.Add(r); } Put(back, x, "", false, c); } units[at++] = null;
             }
             if (l.Count == 0) { end = true; while (work < want && Take(last, c, want, ref work, l, cut)) { } } if (l.Count == 0) return null;
-            Batch b = new Batch(); b.Id = team.Epoch + "-" + ++number; b.To = c; b.R = l.ToArray(); b.Told = new bool[l.Count]; b.V = new byte[l.Count]; b.Cut = cut.ToArray(); b.ToEnd = end; b.Work1 = work; b.Moved = Wire.Ms; b.St = state; b.Ae = ae; b.DefaultAe = defaultAe; b.Root = root; foreach (Rec r in b.R) if (r.Error || r.Is(Rec.Keeps)) r.Change(16 | Rec.Keeps, 0); live[b.Id] = b; if (Trace != null) Note("give", b, (end ? " tail" : "") + Parts(b, false)); return b;
+            Batch b = new Batch(); b.Id = team.Epoch + "-" + ++number; b.To = c; b.R = l.ToArray(); b.Told = new bool[l.Count]; b.V = new byte[l.Count]; b.Cut = cut.ToArray(); b.ToEnd = end; b.Work1 = work; b.Moved = Wire.Ms; b.St = state; b.Cover = Cover(); b.Ae = ae; b.DefaultAe = defaultAe; b.Root = root; foreach (Rec r in b.R) if (r.Error || r.Is(Rec.Keeps)) r.Change(16 | Rec.Keeps, 0); live[b.Id] = b; if (Trace != null) Note("give", b, (end ? " tail" : "") + Parts(b, false)); return b;
         }
+        int needSeen = -1; bool Holding(Batch b) { for (int i = 0; i < b.R.Length; i++) { Rec r = b.R[i]; if (r != null && b.V[i] == 0 && !r.Sent && Needs(r)) return true; } return false; }
+        // How Anonymise stands. A batch that was made when it stood in another way is taken back, also when it has been begun
+        string Cover() { int h = state.Hiding; return h == 2 ? "2" + state.Veil : h == 1 ? "1" : "0"; }
         Load Mine(bool hold) { if (hold) return null; lock (gate) return team.Me.Last == null || !Can(team.Me) ? null : Give(team.Me); }
         bool First(Rec r) { return !dual.Contains(r) || counted.Add(r); }
         // Corrected images, with their checksum, that a computer was given and did not answer about. It may have sent them. When the PACS then says that it already has the image, that can be this version or an older one, and nobody can tell
@@ -481,6 +488,7 @@ namespace Dm
             if (what == 'K') { if (!r.Sent) { if (b.Lost && b.V[i] != 0) return; if (!c.IsMain || doubt) state.Kept(r, doubt); } if (!r.Sent) { if (b.V[i] == 0) { b.V[i] = 2; c.Failed++; b.Good++; once.Remove(r); if (Handled(r, false)) { Kept++; no[r] = what; } doubt = State.IsDoubt(state.WhyBad(r)); if (doubt && Final(r) && unsure.Add(r)) Unsure++; Tell(b, r, state.WhyBad(r) + (doubt ? Look : "")); } return; } if (First1(r)) Already++; }
             if (what == 'S' || what == 'K') { if (!r.Sent) state.Sent(r, c.Name); b.V[i] = 1; b.Good++; once.Remove(r); c.Done++; c.DoneBytes += r.Size; if (no.TryGetValue(r, out what)) { no.Remove(r); Count(what, -1); Interlocked.Decrement(ref Failed); Interlocked.Add(ref Bytes, r.Size); } else Handled(r, true); return; }
             if (b.Lost || b.V[i] != 0) return; if (r.Sent) { b.V[i] = 1; Handled(r, true); return; } if (what == 'R') { b.V[i] = 3; return; } if (what == 'H') { b.V[i] = 2; Hold(r, why); return; }
+            if (what == 'N' && (why == State.OldWhy || why == State.BareWhy)) { b.V[i] = 2; state.Need(r, why); Hold(r, why); return; }   // the copy is not anonymised as it should be. It waits, as it does when the main computer sends
             c.Failed++; if (!c.IsMain && what == 'X') { b.Odd++; b.Why = why; if (once.Add(r)) { b.V[i] = 4; return; } }
             b.V[i] = 2; once.Remove(r); if (!c.IsMain) { if (what == 'N') why = Loaded.SpoiledWhy; state.Bad(r, why); if (what == 'N') state.Need(r, why); Tell(b, r, why); } if (Handled(r, false)) { Count(what, 1); no[r] = what; }
         }
@@ -572,6 +580,7 @@ namespace Dm
                 // First one for everybody, then the next one in advance
                 if (!Paused) for (int most = 1; most <= 2; most++) foreach (Computer c in team.Others.OrderByDescending(delegate(Computer x) { return x.Fast; })) if (c.Fit && Can(c) && live.Values.Count(delegate(Batch b) { return b.To == c; }) < most) Give(c);
                 foreach (Batch b in live.Values) if (b.Soft && b.To.Begun.Contains(b.Id)) { b.Cancel = b.Soft = false; b.Moved = Wire.Ms; b.To.GoNow = true; if (Trace != null) Note("keeps", b, ""); }
+                string cover = Cover(); int nv = state.NeedVer; bool look = nv != needSeen; needSeen = nv; foreach (Batch b in live.Values.ToArray()) if (!b.To.IsMain && (b.Cover != cover || look && Holding(b))) { if (!b.Posted) End(b, false); else if (!b.Cancel || b.Soft) { b.Cancel = true; b.Soft = false; b.To.GoNow = true; if (Trace != null) Note("take back", b, " held"); } }
                 Recall(); long ms = Wire.Ms; foreach (Batch b in live.Values.ToArray())
                 {
                     // It answers, but does not have the batch: the file was damaged, or the end of the answers was
@@ -581,7 +590,7 @@ namespace Dm
             }
             foreach (Batch b in post)
             {
-                if (b.Msg == null) { Build(b, k); if (b.Msg == null) { lock (gate) End(b, false); continue; } }
+                if (b.Msg == null) { Build(b, k); if (b.Msg == null) { lock (gate) End(b, false); continue; } } if (!b.Posted && b.Cover != Cover()) { lock (gate) End(b, false); continue; }
                 try { Wire.Post(Of(b, 'b'), b.Msg, b.MsgN); } catch (Exception) { if (Win.Look(team.Dir) != 0) throw; continue; } lock (gate) { b.Again = Wire.Ms; if (!b.Posted) { b.Posted = true; b.PostedAt = b.Again; } } b.To.GoNow = true;
             }
         }
@@ -657,7 +666,7 @@ namespace Dm
                     if (r == null || !r.Ok || r.Dup) continue; Answer y; if (sent.TryGetValue(r.Sop, out y) && y.Size == r.Size && y.Time == r.Time && y.Copy == r.Changed && y.Sum == state.SumOf(r)) { state.Sent(r, "team"); Handled(r, true); continue; }
                     long z; if (!where.Get(r.Sop, out z)) continue; Batch b = l[(int)(z >> 32)]; int k = (int)z; Sheet x = b.Sheet; if (x.Sizes[k] != r.Size || x.Times[k] != r.Time || r.Changed != (x.Kinds[k] == 2) || x.Aes[x.Metas[k]] != AeOf(r.M)) continue; b.R[k] = r; if (x.Sums[k] != 0) { if (b.Sums == null) b.Sums = new ulong[b.R.Length]; b.Sums[k] = x.Sums[k]; } if (x.Maybe[k]) maybe.Add(Tuple.Create(r, x.Sums[k])); b.Work1 += Load.Work(r); held.Add(r); dual.Add(r); free -= Load.Work(r); if (r.Error) r.Set(16, false);
                 }
-                foreach (Batch b in l) { live[b.Id] = b; List<int> cut = new List<int>(); string was = null; for (int i = 0; i < b.R.Length; i++) { string st = b.Sheet.Kinds[i] == 0 ? was : b.Sheet.Studies[b.Sheet.Metas[i]]; if (i == 0 || st != was) { cut.Add(i); was = st; } } b.Cut = cut.ToArray(); b.Sheet = null; b.Cancel = b.R.All(delegate(Rec r) { return r == null; }) || needs.Count > 0 && b.Needs; }
+                foreach (Batch b in l) { live[b.Id] = b; b.Cover = (b.Sheet.Veil.Length > 0 ? "2" : "0") + b.Sheet.Veil; List<int> cut = new List<int>(); string was = null; for (int i = 0; i < b.R.Length; i++) { string st = b.Sheet.Kinds[i] == 0 ? was : b.Sheet.Studies[b.Sheet.Metas[i]]; if (i == 0 || st != was) { cut.Add(i); was = st; } } b.Cut = cut.ToArray(); b.Sheet = null; b.Cancel = b.R.All(delegate(Rec r) { return r == null; }) || needs.Count > 0 && b.Needs; }
             }
             if (l.Count > 0) Log.Enqueue("info|Continues with " + l.Count + " batches that the other computers had when this program was closed");
         }
@@ -723,10 +732,12 @@ namespace Dm
                 while (!Stop) { long now = Wire.Ms, d = Math.Min(2000, now - at); at = now; trouble = Round(d, trouble); for (int i = 0; i < 8 && !Stop; i++) Thread.Sleep(50); }
                 // Leaves in order: what has been sent is told first
                 lock (gate) foreach (Hand h in hands) h.L.Cancel = true; long till = Wire.Ms + 30000; while (Wire.Ms < till && (hands.Count > 0 || trouble.Length > 0 && done.Count > 0)) { trouble = Round(0, trouble); Thread.Sleep(100); } if (runner != null) { runner.Stop = true; while (runner.Alive && Wire.Ms < till) Thread.Sleep(20); }
-                if (trouble.Length == 0 && Win.Exists(own)) try { for (int i = 0; i < 100 && Mine('r').Count > 0; i++) { Tell(true); Thread.Sleep(100); } if (Mine('r').Count == 0) Team.Empty(own); else Tell(true); } catch (Exception) { }
+                if (trouble.Length == 0 && Win.Exists(own)) try { for (int i = 0; i < 100 && Mine('r').Count > 0; i++) { Tell(true); Thread.Sleep(100); } if (Mine('r').Count == 0) Vacate(); else Tell(true); } catch (Exception) { }
             }
             finally { if (runner != null) runner.Stop = true; idLock.Dispose(); me.Status = "Ready"; me.Rate = me.MbRate = 0; }
         }
+        // The main computer may read or write a file in the folder just then. A folder that stays looks like a computer that has not left, so if it cannot be taken away the main computer is told, and takes it away itself
+        void Vacate() { for (int i = 0; i < 20 && Win.Exists(own); i++) { if (i > 0) Thread.Sleep(100); Team.Empty(own); } if (Win.Exists(own)) Tell(true); }
         string Round(long d, string was)
         {
             string bad = ""; try { Tick(d); Interlocked.Exchange(ref contact, Wire.Ms); } catch (Exception e) { bad = e is DmException || e is IOException || e is UnauthorizedAccessException ? e.Message : e.ToString(); if (was.Length == 0) Log.Enqueue("warn|The team folder cannot be used: " + bad + ". Continues when it is back"); } if (was.Length > 0 && bad.Length == 0) Log.Enqueue("info|The team folder can be used again"); Show(bad); return bad;
@@ -794,7 +805,7 @@ namespace Dm
             if (!x.Job.Equals(card.Job)) return; Hand h = new Hand(); h.Id = batch; h.Kinds = x.Kinds; h.Sums = x.Sums; h.Local = Win.Join(Win.Join(home, "work"), batch); Load l = new Load(); l.Id = batch; l.ToEnd = x.ToEnd; l.Root = to[0].Length > 0 ? to[0] : to.First(delegate(string p) { return p.Length > 0; }); l.Ae = new Dictionary<string, string>(StringComparer.Ordinal); int n = x.Kinds.Length; l.R = new Rec[n]; l.Told = new bool[n];
             // The clinic name is not in the message. The AE title takes its place, so the sender finds it in the usual way
             Meta[] m = new Meta[x.Aes.Length]; for (int i = 0; i < m.Length; i++) { string[] v = new string[Meta.T.Length]; for (int k = 0; k < v.Length; k++) v[k] = Meta.T[k] == 0x00020010 ? x.Formats[i] : (Meta.T[k] == 0x00080016 ? x.Classes[i] : (Meta.T[k] == 0x00080080 ? x.Aes[i] : (Meta.T[k] == 0x0020000D ? x.Studies[i] : ""))); m[i] = new Meta(); m[i].V = v; l.Ae[x.Aes[i]] = x.Aes[i]; }
-            string[] full = new string[x.Dirs.Length]; for (int i = 0; i < full.Length; i++) full[i] = x.Dirs[i].Length > 0 ? Win.Join(to[x.Place[i]], x.Dirs[i]) : to[x.Place[i]]; List<Rec> recs = new List<Rec>(n); for (int i = 0; i < n; i++) { if (x.Kinds[i] == 0) continue; Rec r = new Rec(); r.Dir = full[x.DirOf[i]]; r.Name = x.Names[i]; r.Size = x.Sizes[i]; r.Time = x.Times[i]; r.Sop = x.Keys[i]; r.M = m[x.Metas[i]]; l.R[i] = r; recs.Add(r); }
+            string[] full = new string[x.Dirs.Length]; for (int i = 0; i < full.Length; i++) full[i] = x.Dirs[i].Length > 0 ? Win.Join(to[x.Place[i]], x.Dirs[i]) : to[x.Place[i]]; List<Rec> recs = new List<Rec>(n); for (int i = 0; i < n; i++) { if (x.Kinds[i] == 0) continue; Rec r = new Rec(); r.Dir = full[x.DirOf[i]]; r.Name = x.Names[i]; r.Size = x.Sizes[i]; r.Time = x.Times[i]; r.Sop = x.Keys[i]; r.M = m[x.Metas[i]]; l.R[i] = r; recs.Add(r); if ((x.Kinds[i] & 3) == 2) { if (l.Copies == null) l.Copies = new HashSet<Rec>(); l.Copies.Add(r); } }
             bool again = h.Again = Directory.Exists(h.Local); l.St = new State(h.Local, "x"); l.St.Veil = x.Veil; if (again) { Catalog c = new Catalog(); c.Files = recs; l.St.Apply(c); }   // what this computer had sent before it was closed
             for (int i = 0; i < n; i++) if (x.Sums[i] != 0 && l.St.SumOf(l.R[i]) != x.Sums[i]) l.St.Overwritten(l.R[i], l.R[i].Size, l.R[i].Time, x.Sums[i]);   // so the Sender here compares the file with the checksum
             h.L = l; h.O = new Out(Win.Join(own, "r-" + batch + ".dat"), version, x.Job, batch); l.Ready = new ManualResetEventSlim(false); lock (gate) hands.Add(h); ThreadPool.QueueUserWorkItem(delegate(object q) { try { Look(h); } catch (Exception e) { Log.Enqueue("error|" + e); } finally { l.Ready.Set(); } });
@@ -812,9 +823,9 @@ namespace Dm
         // How this computer is doing. The number that grows shows that it is alive
         void Tell(bool leaving)
         {
-            Runner r = runner; Pen p = Wire.Begin('C', version); p.Str(me.Name); p.Str(run); p.Var((ulong)++beat); p.Byte((files ? 1 : 0) | (pacs ? 2 : 0) | (yes ? 4 : 0) | (leaving ? 8 : 0) | (Paused ? 16 : 0) | (tested || !yes && Question.Length > 0 ? 32 : 0)); p.Str(Wire.Plain(Trouble(), 300)); Wire.Real(p, r == null ? 0 : r.Rate); Wire.Real(p, r == null ? 0 : r.MbRate); Wire.Real(p, r == null ? 0 : r.Speed); p.Byte(places); Target t = r == null ? null : r.Now; int c = 0; if (t != null) foreach (Node n in t.Nodes) c += n.Open; p.Var((ulong)c);
+            Runner r = runner; Pen p = Wire.Begin('C', version); p.Str(me.Name); p.Str(run); p.Var((ulong)++beat); p.Byte((files ? 1 : 0) | (pacs ? 2 : 0) | (yes ? 4 : 0) | (leaving ? 8 : 0) | (Paused ? 16 : 0) | (tested || !yes && Question.Length > 0 ? 32 : 0) | (Rest() && (r == null || r.Calm) ? 64 : 0)); p.Str(Wire.Plain(Trouble(), 300)); Wire.Real(p, r == null ? 0 : r.Rate); Wire.Real(p, r == null ? 0 : r.MbRate); Wire.Real(p, r == null ? 0 : r.Speed); p.Byte(places); Target t = r == null ? null : r.Now; int c = 0; if (t != null) foreach (Node n in t.Nodes) c += n.Open; p.Var((ulong)c);
             Grant g = r == null ? null : r.Force; p.Byte(g == null ? 0 : 1); if (g != null) g.Write(p); int k = r == null ? 0 : r.Count; p.Var((ulong)k); for (int i = 0; i < k; i++) { Node n = t == null ? null : t.Nodes[i]; p.Var((ulong)r.SentOf(i)); p.Var((ulong)r.BytesOf(i)); Wire.Real(p, n == null ? 0 : n.Rate); Wire.Real(p, n == null ? 0 : n.MbRate); p.Var((ulong)(n == null ? 0 : n.Open)); p.Str(n == null ? "" : Wire.Plain((n.Down ? "!" : "") + n.Message, 200)); }
-            lock (gate) { p.Var((ulong)hands.Count); foreach (Hand h in hands) { p.Str(h.Id); p.Byte(h.L.Started ? 1 : 0); } } Wire.Post(Win.Join(own, "me.dat"), p); meAt = Wire.Ms;
+            lock (gate) { p.Var((ulong)hands.Count); foreach (Hand h in hands) { p.Str(h.Id); p.Byte(h.L.Started ? 1 : 0); } } p.Var((ulong)(goBeat + 1)); Wire.Post(Win.Join(own, "me.dat"), p); meAt = Wire.Ms;
         }
     }
 }

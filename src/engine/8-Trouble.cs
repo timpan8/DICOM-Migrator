@@ -125,7 +125,7 @@ namespace Dm
         // cat: the scanned files, null when there are none. Then the common formats are tried
         public TroubleJob(string host, int port, bool tls, string thumb, string calling, string called, Catalog cat)
         {
-            this.host = F.Host = (host ?? "").Trim(); F.Port = port; F.Tls = tls; this.thumb = thumb ?? ""; F.Calling = (calling ?? "").Trim(); F.Called = (called ?? "").Trim(); this.called = F.Called.Length > 0 ? F.Called : "ANY-SCP"; this.cat = cat; Title = "Troubleshooting";
+            this.host = F.Host = (host ?? "").Trim(); F.Port = port; F.Tls = tls; this.thumb = thumb ?? ""; F.Calling = (calling ?? "").Trim(); F.Called = (called ?? "").Trim(); this.called = F.Called.Length > 0 ? F.Called : "ANY-SCP"; this.cat = cat; Title = "PACS connection test";
             foreach (string s in new string[] { "This computer", "Address", "Server", "Port " + port, "DICOM", "AE titles", "Connection test", "Image formats" }) Steps.Add(new Step(s));
         }
         void Set(int i, string state, string detail) { Steps[i].Detail = detail; Steps[i].State = state; }
@@ -157,7 +157,7 @@ namespace Dm
         {
             clock.Start(); try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; Look(); } catch (Exception e) { Log.Enqueue("error|" + e); if (!Stop) Result = new Verdict("error", "bad", "The check itself failed", e.Message); }
             if (Stop) Result = new Verdict("stopped", "warn", "Stopped", "The check was stopped before it was done."); else if (Result == null) Result = F.Judge();
-            foreach (Step s in Steps) if (s.State == "wait" || s.State == "run") { s.Detail = "Not checked"; s.State = "skip"; } lock (talks) foreach (Talk t in talks) if (!t.Over) t.Kill(); Log.Enqueue((Result.Level == "bad" ? "warn" : "info") + "|Troubleshooting " + host + ":" + F.Port + ": " + Result.Head);
+            foreach (Step s in Steps) if (s.State == "wait" || s.State == "run") { s.Detail = "Not checked"; s.State = "skip"; } lock (talks) foreach (Talk t in talks) if (!t.Over) t.Kill(); Log.Enqueue((Result.Level == "bad" ? "warn" : "info") + "|PACS connection test, " + host + ":" + F.Port + ": " + Result.Head);
         }
         void Look()
         {
@@ -217,7 +217,7 @@ namespace Dm
 
         public string Report()
         {
-            StringBuilder s = new StringBuilder(); Verdict r = Result; Action<string> l = delegate(string x) { s.Append(x).Append("\r\n"); }; l("DICOM Migrator - Troubleshoot PACS"); l(""); l("Time:            " + At.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)); l("PACS:            " + host + ", port " + F.Port + ", " + (F.Tls ? "TLS" : "no encryption") + ", AE title " + (F.Called.Length > 0 ? F.Called : "(not set)")); l("This computer:   " + (F.Own.Length > 0 ? F.Own : "address unknown") + ", AE title " + F.Calling); l("");
+            StringBuilder s = new StringBuilder(); Verdict r = Result; Action<string> l = delegate(string x) { s.Append(x).Append("\r\n"); }; l("DICOM Migrator - PACS connection test"); l(""); l("Time:            " + At.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)); l("PACS:            " + host + ", port " + F.Port + ", " + (F.Tls ? "TLS" : "no encryption") + ", AE title " + (F.Called.Length > 0 ? F.Called : "(not set)")); l("This computer:   " + (F.Own.Length > 0 ? F.Own : "address unknown") + ", AE title " + F.Calling); l("");
             if (r != null) { l("Result:          " + r.Head); l("What to do:      " + r.Do); if (r.Thumb.Length > 0) { l("Certificate:     " + r.Cert); l("Fingerprint:     " + r.Thumb + " (SHA-1)"); } l(""); }
             foreach (Step x in Steps) l((x.State == "ok" ? "OK      " : (x.State == "warn" ? "NOTE    " : (x.State == "bad" ? "FAILED  " : "-       "))) + x.Name.PadRight(17) + x.Detail); l("");
             l("Details"); lock (talks) foreach (Talk t in talks) l("  Port " + t.Port + (t.Tls ? " with TLS: " : " without TLS: ") + (t.Is == "ok" ? "C-ECHO answered in " + Math.Round(t.Ms) + " ms" : (t.Over ? (t.Why.Length > 0 ? t.Why : t.Is) : "no answer before the check ended"))); l("  Time used: " + Seconds.ToString("0.0", CultureInfo.InvariantCulture) + " seconds"); l(""); l("No images were sent. Only this address was contacted."); return s.ToString();

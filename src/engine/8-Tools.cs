@@ -1,6 +1,6 @@
 namespace Dm
 {
-    // ---------------------------------------------------------------- Problem files and Unpack archives: what the lists show, and the work with the ticked files
+    // ---------------------------------------------------------------- Problem files and Unpack zipped studies: what the lists show, and the work with the ticked files
     // What a file that is not DICOM is. Only for types that are certain
     public static class FileTypes
     {

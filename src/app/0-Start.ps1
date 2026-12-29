@@ -10,11 +10,11 @@
   A settings file on a disk or in a shared folder, or its https address. It is read at this start. The same can be chosen for every start under Settings, Program.
 #>
 [CmdletBinding()]
-param([switch]$Child, [string]$DataDir = '', [string]$Settings = '', [switch]$Test, [switch]$Wait)
+param([switch]$Child, [string]$DataDir = '', [string]$Settings = '', [switch]$Test, [switch]$Wait, [switch]$FromWindows, [switch]$FromCrash, [int]$WatchFor = 0)   # FromWindows: started by Windows. FromCrash: after a crash. WatchFor: waits for that process to end
 $ErrorActionPreference = 'Stop'
 $AppVersion = '#VERSION#'
 $ScriptPath = $PSCommandPath
-# ---- SETTINGS AS CODE. The text from Settings, Import and export, takes the place of the next line. It is used on a computer that has no settings yet
+# ---- SETTINGS AS CODE. The text from Settings, Back up settings, takes the place of the next line. It is used on a computer that has no settings yet
 $Preset = ''
 # A locked down PowerShell cannot show a message box, so the text is shown in a console window
 if ("$($ExecutionContext.SessionState.LanguageMode)" -ne 'FullLanguage') {
@@ -34,7 +34,7 @@ $cfg = @{
     hours = $false; hourFrom = '18:00'; hourTo = '06:00'; hourWeek = $true
     mode = ''; dicom = ''; win = ''; max = $false; work = ''; theme = 0; files = 0; conn = 0; low = $false; ps7 = $false; full = $false; one = $false
     ae = 'MIGRATOR'; rae = ''; tls = $false; thumb = ''; timeout = 60; retries = 3; share = 0; nodes = @(); links = @(); aes = @(); off = @(); clinicTag = $true; nameOff = @(); anon = @('name', 'id', 'birth', 'owner', 'vet', 'acc', 'note', 'private', 'clinic'); anonKey = $false; verTags = $false; menu = @('Files', 'Pacs')
-    copies = ''; sorted = ''; unpacked = ''; moved = ''; repaired = ''; rpend = '.dcm'; pictures = ''; pics = ''; levels = @('Clinic', 'Study date', 'Patient ID'); sortname = 'sop'; sorts = @(); sortdate = 0; sortsame = 0; target = 'pacs'; pacs = ''; known = @(); team = ''; teamdir = ''; teamsend = $true; teamat = @(); teamjob = 0; clDay = ''
+    copies = ''; sorted = ''; unpacked = ''; moved = ''; repaired = ''; rpend = '.dcm'; pictures = ''; pics = ''; levels = @('Clinic', 'Study date', 'Patient ID'); sortname = 'sop'; sorts = @(); sortdate = 0; sortsame = 0; target = 'pacs'; pacs = ''; rlDay = ''; known = @(); team = ''; teamdir = ''; teamsend = $true; teamat = @(); teamjob = 0; clDay = ''; auto = @(); crash = $false
     sqlon = $false; sqlkind = 1; sqlfile = ''; sqltags = $false; sqlsrv = ''; sqldb = 'DicomMigrator'; sqlauth = 0; sqluser = ''; sqlenc = $true; sqltrust = $false
     like = 1; likeRings = $true; likeShort = $true; likeTypos = $true; oneName = 'All files'; clueCols = @('Date', 'Address', 'Station', 'Device', 'Serial', 'Vet', 'Folder')
 }
@@ -73,23 +73,38 @@ function Find-Pwsh {
     foreach ($p in "$env:ProgramFiles\PowerShell\7\pwsh.exe", "$env:LOCALAPPDATA\Microsoft\WindowsApps\pwsh.exe") { if (Test-Path -LiteralPath $p) { $script:pwshAt = $p; return $p } }
     $c = Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $script:pwshAt = $c.Source }; $script:pwshAt
 }
-function New-Start([switch]$Admin, [switch]$Wait, [switch]$Plain) {
+function New-Start([switch]$Admin, [switch]$Wait, [switch]$Plain, [string]$More = '') {
     # A 32-bit PowerShell runs out of memory with large archives
     $exe = "$env:SystemRoot\$(if ([IntPtr]::Size -eq 4 -and [Environment]::Is64BitOperatingSystem) { 'Sysnative' } else { 'System32' })\WindowsPowerShell\v1.0\powershell.exe"; if ($cfg.ps7 -and -not $Plain) { $p = Find-Pwsh; if ($p) { $exe = $p } }
-    $d = $DataDir; if ($d.EndsWith('\')) { $d += '\' }; $i = New-Object Diagnostics.ProcessStartInfo; $i.FileName = $exe; $i.Arguments = '-NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Child -DataDir "{1}"{2}{3}' -f $ScriptPath, $d, $(if ($SharedArg) { ' -Settings "{0}"' -f $(if ($SharedArg.EndsWith('\')) { "$SharedArg\" } else { $SharedArg }) }), $(if ($Wait) { ' -Wait' })
+    $d = $DataDir; if ($d.EndsWith('\')) { $d += '\' }; $i = New-Object Diagnostics.ProcessStartInfo; $i.FileName = $exe; $i.Arguments = '-NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Child -DataDir "{1}"{2}{3}' -f $ScriptPath, $d, $(if ($SharedArg) { ' -Settings "{0}"' -f $(if ($SharedArg.EndsWith('\')) { "$SharedArg\" } else { $SharedArg }) }), "$(if ($Wait) { ' -Wait' })$More"
     $i.UseShellExecute = $true; $i.WindowStyle = 'Hidden'; $i.WorkingDirectory = $env:SystemRoot; if ($Admin) { $i.Verb = 'runas' }; $i
 }
+# ---------------------------------------------------------------- the process that starts the program again after a crash. It has no window. The program takes the file away when it is closed, so a file that is left means that it was not
+if ($WatchFor) {
+    # The process number in the file: -1 when there is no file, 0 when it cannot be read just now
+    function Read-Left { if (-not @('', '.tmp', '.bak' | Where-Object { [IO.File]::Exists($f + $_) }).Count) { return -1 }; try { [int]([IO.File]::ReadAllText($f) | ConvertFrom-Json).pid } catch { 0 } }
+    try { [Diagnostics.Process]::GetProcessById($WatchFor).WaitForExit() } catch { }; Start-Sleep -Milliseconds 1500; $f = [IO.Path]::Combine($DataDir, 'running.json')   # signing out ends this process too
+    # Just after a crash the file can be held by another program, or be between its old and its new text. It is read again for a while before the answer is no
+    $was = 0; for ($i = 0; $i -lt 50 -and -not $was; $i++) { $was = Read-Left; if (-not $was) { Start-Sleep -Milliseconds 200 } }; if ($was -ne $WatchFor) { exit }
+    $c = [IO.Path]::Combine($DataDir, 'crashes.txt'); $now = [DateTime]::UtcNow; $l = @(try { [IO.File]::ReadAllLines($c) } catch { }) + $now.ToString('o'); $l = @($l | Where-Object { $d = [DateTime]::MinValue; [DateTime]::TryParse($_, [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind', [ref]$d) -and $d -le $now -and ($now - $d).TotalHours -lt 24 }); $ten = @($l | Where-Object { ($now - [DateTime]::Parse($_, [Globalization.CultureInfo]::InvariantCulture, 'RoundtripKind')).TotalMinutes -lt 10 }).Count; $ok = $false; for ($i = 0; $i -lt 50 -and -not $ok; $i++) { try { [IO.File]::WriteAllLines($c, [string[]]$l); $ok = $true } catch { Start-Sleep -Milliseconds 200 } }; if (-not $ok) { exit }
+    if ($ten -ge 3 -or $l.Count -ge 6) {   # quickly, or slowly but again and again
+        $g = if ($cfg.logdir -and [IO.Directory]::Exists($cfg.logdir)) { $cfg.logdir } else { [IO.Path]::Combine($DataDir, 'log') }; $t = ''; try { $x = @([IO.Directory]::GetFiles($g, '*.log') | Sort-Object { [IO.File]::GetLastWriteTimeUtc($_) })[-1]; $s = New-Object IO.StreamReader([IO.File]::Open($x, 'Open', 'Read', 'ReadWrite, Delete')); $t = @($s.ReadToEnd().TrimEnd() -split "`r?`n" | Select-Object -Last 4 | ForEach-Object { if ($_.Length -gt 220) { $_.Substring(0, 220) + '...' } else { $_ } }) -join "`n"; $s.Dispose() } catch { }
+        try { [IO.File]::Delete($c) } catch { }; Stop-WithMessage "DICOM Migrator has ended by itself $(if ($ten -ge 3) { "$ten times in 10 minutes" } else { "$($l.Count) times in a day" }), so it is not started again now. What it had saved is still there. Open it yourself to go on.`n`nThe last lines of the log in ${g}:`n`n$t"
+    }
+    # Somebody can be faster and open it first. That copy takes the file away, also when it is closed again soon, so the file is asked every time and not only the lock
+    for ($i = 0; $i -lt 50; $i++) { $mine = Lock-Data 0; $was = Read-Left; if ($was -and $was -ne $WatchFor) { exit }; if ($mine) { Unlock-Data; [void][Diagnostics.Process]::Start((New-Start -More ' -FromCrash')); exit }; Start-Sleep -Milliseconds 200 }; exit
+}
 if (-not $Child -and -not $Test) {
-    if (Lock-Data 0) { Unlock-Data } else {   # it is already open: bring that window to the front
+    if (Lock-Data 0) { Unlock-Data } elseif ($FromWindows) { exit } else {   # it is already open: bring that window to the front
         try { [IO.File]::WriteAllText($ShowFile, '') } catch { }; for ($i = 0; $i -lt 20 -and [IO.File]::Exists($ShowFile); $i++) { Start-Sleep -Milliseconds 200 }
         if ([IO.File]::Exists($ShowFile)) { try { [IO.File]::Delete($ShowFile) } catch { }; Stop-WithMessage 'DICOM Migrator is already open. If you cannot see its window, end PowerShell in Task Manager and start again.' }; exit
     }
-    $p = [Diagnostics.Process]::Start((New-Start))
+    $p = [Diagnostics.Process]::Start((New-Start -More $(if ($FromWindows) { ' -FromWindows' })))
     # A company policy can stop the second start without a word
     if ('Undefined', 'Bypass', 'Unrestricted' -notcontains "$(Get-ExecutionPolicy -Scope MachinePolicy)" -or $cfg.ps7) { if ($p -and $p.WaitForExit(3000) -and $p.ExitCode) { if ($cfg.ps7) { $cfg.ps7 = $false; $p = [Diagnostics.Process]::Start((New-Start -Plain)) } else { Stop-WithMessage 'A company policy stops DICOM-Migrator.ps1 from running. Ask IT to allow it.' } } }
     exit
 }
-if (-not (Lock-Data $(if ($Wait) { 20 } else { 2 }))) { Stop-WithMessage "DICOM Migrator is already open, or your account may not write in $DataDir." }
+if (-not (Lock-Data $(if ($Wait) { 20 } else { 2 }))) { if ($FromWindows -or $FromCrash) { exit }; Stop-WithMessage "DICOM Migrator is already open, or your account may not write in $DataDir." }
 try { [IO.File]::Delete($ShowFile) } catch { }
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase

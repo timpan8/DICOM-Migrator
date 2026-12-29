@@ -1,4 +1,4 @@
-# Tests of "Convert to images". Runs without a window: powershell -File tests\Convert.Tests.ps1
+# Tests of "DICOM to image/video". Runs without a window: powershell -File tests\Convert.Tests.ps1
 # -Speed: only measures. -Make: only writes an invented archive to that folder, for the page test and for speed
 param([string]$Only = '', [string]$Make = '', [int]$Ct = 30, [int]$Cr = 4, [int]$Film = 40, [switch]$Speed)
 $ErrorActionPreference = 'Stop'; Add-Type -AssemblyName PresentationCore, WindowsBase
@@ -130,4 +130,4 @@ Test 'Job: anonymised pictures have no names from the originals' { $home3 = "$wo
 Test 'Example for the page' { $k = New-Object Dm.ConvertLook $null, $null, $src, (New-Options @{ Max = 60; Burn = $true; Tags = [uint32[]](, 0x00100010) }); [void]$k.Start(); [void]$k.Join(20000); "$($k.Error)" -eq ''; $k.Example.W -eq 60; $k.Need -gt 1000; $k.Count -eq 11 }
 Test 'Paths longer than 260 letters' { $deep = ('d' * 60 + '\') * 5; $x = [IO.File]::ReadAllBytes("$src\A0\IM2.dcm"); $p = "\\?\$work\deep\$($deep)x.dcm"; [Dm.Win]::MakeDir("$work\deep\$($deep.TrimEnd('\'))"); $s = $null; $bytes = [IO.File]::ReadAllBytes("$src\A1\film.dcm"); $fs = [Dm.Dc]; [IO.File]::WriteAllBytes("$work\one.dcm", $bytes); $e = [Dm.Win]::Copy("$work\one.dcm", "$work\deep\$($deep)x.dcm"); $j = Run-Job "$work\deep" "$work\t9" (New-Options); $j.Films -eq 1; $j.Failed -eq 0; [Dm.Win]::Exists("$work\t9\$($deep)x.mp4") }
 [GC]::Collect(); cmd /c "rd /s /q `"\\?\$work`"" 2>$null
-"PowerShell $($PSVersionTable.PSVersion): $script:ok passed, $script:no failed"; if ($script:no) { exit 1 }
+"PowerShell $($PSVersionTable.PSVersion): $script:ok passed, $script:no failed"; if ($script:no) { exit 1 }; exit 0

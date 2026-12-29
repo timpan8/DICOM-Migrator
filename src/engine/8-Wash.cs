@@ -13,7 +13,7 @@ namespace Dm
             "acc 00401001 00400253 00402016 00402017 00400009 00080051|note 00104000 001021B0 00102000 00102110 00084000 00184000 00204000 00209158 00284000 00324000 00400280 00401400 00402400 00400310 00081080 00081084|" +
             "desc 00081030 0008103E 0008103F 00082111 00181030 00181400 0018A003 00321060 00400254 00400007 00180010 00180034|clinic 00080080 00080081 00080082 00081010 00081040 00081041 00181000 00181002 00181004 00181005 00181008 00181010 0018700A|" +
             "keep 00100040 00101010 00101020 00101021 00101022 00101030 00102201 00102202 00102203 00102210 00102292 00120062 00120063 00082218 00082220 00082228 00082229 00080005 00080008 00080016 00080018 0020000D 0020000E 00400302 00400306 00400312 00400314 00400316 00400318 00408302|" +
-            "other 00080014 00080054 00080055 00080006 00081032 00081110 00081111 00081115 00081120 00081125 00081130 00081140 00081145 00081199 00081250 00082112 0018A001 0018700C 00091001|" +
+            "other 00080014 00080054 00080055 00080006 00081032 00081110 00081111 00081115 00081120 00081125 00081130 00081140 00081145 00081199 00081250 00082112 0018A001 0018700C|" +
             // names in the standard. A file without types (implicit) does not say that they are names
             "pn 00700084 300E0008 40080102 4008010A 4008010C 40080114 0040A075 0040A123 00404037");
         // These have rules of their own at the top. Inside a sequence they are taken away
@@ -34,7 +34,7 @@ namespace Dm
         }
         static bool Text(string v) { switch (v) { case "LO": case "SH": case "ST": case "LT": case "UT": case "UC": case "UR": case "AE": return true; } return false; }
 
-        readonly byte[] b; readonly HashSet<string> k; readonly bool main; bool collect, dirty;
+        readonly byte[] b; readonly HashSet<string> k; readonly bool main; bool collect, dirty, many;
         // What was found: whole values, and the words of names
         readonly HashSet<string> whole = new HashSet<string>(StringComparer.OrdinalIgnoreCase); readonly List<byte[]> raw = new List<byte[]>();
         Wash(Head h, IEnumerable<string> kinds) { b = h.B; k = new HashSet<string>(kinds); k.Add("other"); main = h.Big; }
@@ -49,10 +49,11 @@ namespace Dm
         // ---- what to look for
         void Found(string kindOf, string vr, int p, int n, Encoding enc)
         {
-            if (n < 2 || n > 4096 || kindOf == "note" || kindOf == "desc" || kindOf == "private" || kindOf == "keep") return; if (vr != "PN" && !Text(vr) && vr != "CS" && vr != "DA" && vr != "UN") return; if (kindOf == "other" && vr != "PN" || kindOf == "clinic" && vr == "UN") return;
+            if (n < 2 || kindOf == "note" || kindOf == "desc" || kindOf == "private" || kindOf == "keep") return; if (kindOf == "other" && vr != "PN" || kindOf == "clinic" && vr == "UN") return; if (vr != "PN" && !Text(vr) && vr != "CS" && vr != "DA" && vr != "UN" && !Readable(p, n)) return; if (n > 1 << 16) { many = true; return; }
             bool name = vr == "PN" || kindOf == "name" || kindOf == "owner" || kindOf == "vet"; string s = enc.GetString(b, p, n); foreach (string one in s.Split('\\', '=')) { string v = Clean(one).Trim('^'); if (v.StartsWith(Anon.Front, StringComparison.Ordinal)) continue; Add(v, enc, 2); if (name) { Add(string.Join(" ", v.Split(new char[] { '^', ' ' }, StringSplitOptions.RemoveEmptyEntries)), enc, 2); foreach (string w in v.Split(' ', '^', ',', '.', '(', ')', '/')) Add(w, enc, 3); } }
         }
-        void Add(string v, Encoding enc, int least) { bool letter = false; foreach (char c in v) if (char.IsLetterOrDigit(c)) letter = true; if (!letter || v.Length < least || v.Length > 200 || whole.Count > 400 || !whole.Add(v) || v.Length < 4) return; byte[] a = enc.GetBytes(v); raw.Add(a); byte[] u = Encoding.UTF8.GetBytes(v); if (u.Length != a.Length) raw.Add(u); }
+        // Every name is looked for in every text, so there is a limit. An image with more is held, because a name could be left
+        void Add(string v, Encoding enc, int least) { if (v.Length < least) return; bool letter = false; foreach (char c in v) if (char.IsLetterOrDigit(c)) { letter = true; break; } if (!letter || !whole.Add(v)) return; if (whole.Count > 5000) { many = true; return; } if (v.Length < 4) return; byte[] a = enc.GetBytes(v); raw.Add(a); byte[] u = Encoding.UTF8.GetBytes(v); if (u.Length != a.Length) raw.Add(u); }
         static bool Part(char c) { return char.IsLetterOrDigit(c); }
         bool Tells(string s)
         {
@@ -76,14 +77,17 @@ namespace Dm
         // Must this value go? vr "UN" = the type is not known
         bool Goes(uint t, string vr, int p, int n, Encoding enc, bool deep, bool big)
         {
-            string a = About(t, false, deep); if (k.Contains(a)) return true; if (vr == "PN" && !top.ContainsKey(t) && !kind.ContainsKey(t)) return true; if (!deep && top.ContainsKey(t) || n == 0) return false;
+            string a = About(t, false, deep); bool calm = a == "keep" || t >> 16 == 0x28; if (k.Contains(a)) return true; if (vr == "PN" && !top.ContainsKey(t) && !kind.ContainsKey(t)) return true; if (!deep && top.ContainsKey(t) || n == 0) return false;
             if (a == "" && Text(vr)) return true; if (a == "" && vr == "UN" && Readable(p, n) && !Number(t, p, n, big)) return true;
-            if (t == 0x00120062 || t == 0x00120063 || t == 0x00080005 || t == 0x00080016 || t == 0x00080018 || t == 0x0020000D || t == 0x0020000E || vr == "UI") return false; if (whole.Count == 0) return false;
-            if (vr == "DS" || vr == "IS" || vr == "DA" || vr == "TM" || vr == "DT" || vr == "AS") return a != "keep" && n < 4096 && Readable(p, n) && Tells(enc.GetString(b, p, n));
-            if (vr == "CS" && (a == "keep" || t >> 16 == 0x28)) return false;   // a code from the standard, like HEAD, is not a name
-            if (vr == "CS" || vr == "PN" || Text(vr)) return Tells(enc.GetString(b, p, n)) || Holds(p, n); if (a == "keep" || t >> 16 == 0x28 || n > 1 << 20) return false; return Holds(p, n) || n <= 4096 && Readable(p, n) && Tells(enc.GetString(b, p, n));
+            if (!deep && (t == 0x00120062 || t == 0x00120063) || t == 0x00080005 || t == 0x00080016 || t == 0x00080018 || t == 0x0020000D || t == 0x0020000E || whole.Count == 0) return false;
+            if (vr == "DS" || vr == "IS" || vr == "DA" || vr == "TM" || vr == "DT" || vr == "AS" || vr == "UI") return (a != "keep" || vr == "UI") && Readable(p, n) && Tells(enc.GetString(b, p, n));
+            if (vr == "CS" && calm) return false;   // a code from the standard, like HEAD, is not a name
+            if (vr == "CS" || vr == "PN" || Text(vr)) return Tells(enc.GetString(b, p, n)) || Holds(p, n);
+            if (calm) return !codes.Contains(t) && Readable(p, n) && !Number(t, p, n, big) && Tells(enc.GetString(b, p, n)); return Holds(p, n) || Readable(p, n) && Tells(enc.GetString(b, p, n));   // a file without types does not say that a harmless tag is a text
         }
-        static string Vr(uint t, string said) { if (said != "UN" && said.Length > 0) return said; string x; return kind.TryGetValue(t, out x) && x == "pn" ? "PN" : Tags.Vr(t); }
+        // A type that does not exist says nothing, like UN
+        static readonly HashSet<string> types = new HashSet<string>("AE AS AT CS DA DS DT FD FL IS LO LT OB OD OF OL OV OW PN SH SL SQ SS ST SV TM UC UI UL UR US UT UV".Split(' '));
+        static string Vr(uint t, string said) { if (types.Contains(said)) return said; string x; return kind.TryGetValue(t, out x) && x == "pn" ? "PN" : Tags.Vr(t); }
         bool Starts(int p, int n) { return n >= 8 && b[p] == 0xFE && b[p + 1] == 0xFF && b[p + 2] == 0 && b[p + 3] == 0xE0; }
 
         // ---- sequences. Both give the place after what they read, or -1 when it cannot be understood. o = null: only read
@@ -118,6 +122,7 @@ namespace Dm
                 if (Goes(t, vr, val, (int)n, enc, true, big)) { dirty = true; continue; } if (o != null) o.Write(b, from, p - from);
             }
         }
+        bool Full(El e) { for (int p = e.Val; p < e.End; p++) if (b[p] != 0 && b[p] != 32) return true; return false; }
         bool Seq(Head h, int i, string vr) { El e = h.E[i]; return e.Len == 0xFFFFFFFF || vr == "SQ" || vr == "UN" && Starts(e.Val, (int)e.Len); }
         int Read(Head h, int i, Encoding enc, MemoryStream o) { El e = h.E[i]; bool un = e.Vr == 0x554E; if (un && main) return -1; int q = Items(e.Val, e.End, e.Len == 0xFFFFFFFF, h.Explicit && !un && e.Vr != 0, main, enc, 0, o); return q == e.End ? q : -1; }
 
@@ -129,14 +134,16 @@ namespace Dm
             {
                 El e = h.E[i]; if (e.Tag >> 16 < 8) continue; string vr = Vr(e.Tag, h.VrOf(i)); if (w.Seq(h, i, vr)) { w.Read(h, i, enc, null); continue; } string a; if (!top.TryGetValue(e.Tag, out a)) a = About(e.Tag, false, false); if (w.k.Contains(a) || vr == "PN" && !top.ContainsKey(e.Tag) && !kind.ContainsKey(e.Tag)) w.Found(w.k.Contains(a) && a != "private" ? a : "other", vr, e.Val, (int)e.Len, enc);
             }
-            w.collect = false; HashSet<uint> did = new HashSet<uint>();
+            w.collect = false; if (w.many) return "The file has too many names to look for, so it cannot be anonymised"; HashSet<uint> did = new HashSet<uint>();
             for (int i = 0; i < end; i++)
             {
-                El e = h.E[i]; uint t = e.Tag; if (t >> 16 < 8 || (t & 0xFFFF) == 0) continue; string vr = Vr(t, h.VrOf(i)); Change c = o.Find(delegate(Change x) { return x.Tag == t; });
+                El e = h.E[i]; uint t = e.Tag; if (t >> 16 < 8 && e.Pos < h.DataStart) continue; if (t >> 16 < 8 || (t & 0xFFFF) == 0 && e.Len != 4) { Take(h, i, r, o, did); continue; } if ((t & 0xFFFF) == 0) continue; string vr = Vr(t, h.VrOf(i)), own; Change c = o.Find(delegate(Change x) { return x.Tag == t; });
+                // A tag with a rule of its own that the rule could not read, or that is there twice. What the rule has changed is written once
+                if (top.TryGetValue(t, out own) && w.k.Contains(own)) { if (c != null && (c.Gone || c.Old != c.New)) continue; if (w.Full(e) && (w.Seq(h, i, vr) || h.Find(t) != i || h.At(i).Trim().Length == 0)) { Take(h, i, r, o, did); continue; } }
                 if (w.Seq(h, i, vr))
                 {
                     if (w.k.Contains(About(t, true, false))) { Take(h, i, r, o, did); continue; } w.dirty = false; MemoryStream s = new MemoryStream(); if (w.Read(h, i, enc, s) < 0) { if (Vital(t)) return "The sequence " + Tags.Show(t) + " cannot be read, and the image needs it. Nobody knows if it has a name in it, so the image cannot be anonymised"; Take(h, i, r, o, did); continue; }
-                    if (!w.dirty) continue; MemoryStream n = new MemoryStream(); Tag(n, t, w.main); if (h.Explicit) { n.WriteByte((byte)(e.Vr >> 8)); n.WriteByte((byte)e.Vr); W16(n, 0, w.main); } W32(n, e.Len == 0xFFFFFFFF ? e.Len : (uint)s.Length, w.main); s.WriteTo(n);
+                    if (!w.dirty || c != null && c.Gone) continue; MemoryStream n = new MemoryStream(); Tag(n, t, w.main); if (h.Explicit) { n.WriteByte((byte)(e.Vr >> 8)); n.WriteByte((byte)e.Vr); W16(n, 0, w.main); } W32(n, e.Len == 0xFFFFFFFF ? e.Len : (uint)s.Length, w.main); s.WriteTo(n);
                     if (c == null) { c = new Change(); c.Tag = t; c.Old = "(data)"; o.Add(c); } c.In = c.Old; c.By = r; c.New = "(cleaned)"; c.Raw = n.ToArray(); did.Add(t); continue;
                 }
                 // A value that a rule has set is the user's own, but it may be a copy of a name

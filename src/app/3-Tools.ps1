@@ -1,5 +1,5 @@
 
-# ---------------------------------------------------------------- the list of images that failed, on the Send page. Problem files and Unpack archives are in 4-Files.ps1, Repair files in 4-Repair.ps1
+# ---------------------------------------------------------------- the list of images that failed, on the Send page. Problem files and Unpack zipped studies are in 4-Files.ps1, Repair files in 4-Repair.ps1
 $fileNone = @{ error = 'No images have failed.' }
 $fixFound = $null; $fixShown = ''; $fixKind = ''; $fixAt = [DateTime]::MinValue; $ui.FixGrid.Add_Sorting({ $_.Handled = $true; Start-Order $ui.FixGrid $_.Column })
 # From the cards on the Scan page and from the report

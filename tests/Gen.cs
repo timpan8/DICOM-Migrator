@@ -41,4 +41,18 @@ namespace Dm
             int next = -1; Thread[] t = new Thread[12]; for (int i = 0; i < t.Length; i++) { t[i] = new Thread(delegate() { while (true) { int k = Interlocked.Increment(ref next); if (k >= count) return; int st = k / 8; string dir = Path.Combine(root, (st / 100).ToString("d4"), st.ToString("d6")); Directory.CreateDirectory(dir); string c = Clinics[st % Clinics.Length]; File.WriteAllBytes(Path.Combine(dir, "IM" + k.ToString("d7") + (mixed && k % 11 == 0 ? "" : ".dcm")), One(mixed ? kinds[k % kinds.Length] : "explicit", "1.2.826.0.1.9." + (k + 1), "1.2.826.0.1.8." + (st + 1), "1.2.826.0.1.7." + (st + 1), (100000 + st / 3).ToString(), "Pet " + st / 3, c, "20190" + (1 + st % 9) + "14", pixels, "ISO_IR 100")); } }); t[i].Start(); } foreach (Thread x in t) x.Join();
         }
     }
+    // Kills the process at the n:th time Auto send comes to a step, like a power failure does
+    public static class AutoKill { [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code); static int n; public static void At(string step, int nth) { AutoHooks.Step = delegate(string s) { if (s == step && Interlocked.Increment(ref n) == nth) { TerminateProcess(new IntPtr(-1), 9); Thread.Sleep(20000); } }; } }
+    // What lies in some folders, whatever the names are: the number of files and one checksum of all contents. The small text files of Auto send are left out
+    public static class Census
+    {
+        public static string Of(params string[] dirs)
+        {
+            List<string> all = new List<string>(); foreach (string d in dirs) if (Directory.Exists(d)) all.AddRange(Files.Tree(d, delegate() { return false; })); all.RemoveAll(delegate(string p) { return p.EndsWith(".why.txt", StringComparison.OrdinalIgnoreCase); }); string[] o = new string[all.Count]; int next = -1;
+            ThreadStart work = delegate() { byte[] b = new byte[1 << 16]; using (System.Security.Cryptography.SHA256 h = System.Security.Cryptography.SHA256.Create()) while (true) { int k = Interlocked.Increment(ref next); if (k >= o.Length) return; int e; using (SafeFileHandle f = Win.OpenRead(all[k], out e)) { if (f.IsInvalid) { o[k] = "cannot be read: " + all[k]; continue; } h.Initialize(); int n; while ((n = Win.Read(f, b, 0, b.Length)) > 0) h.TransformBlock(b, 0, n, null, 0); h.TransformFinalBlock(b, 0, 0); o[k] = BitConverter.ToString(h.Hash); } } }; Thread[] w = new Thread[8]; for (int i = 0; i < 8; i++) { w[i] = new Thread(work); w[i].Start(); } foreach (Thread x in w) x.Join();
+            Array.Sort(o, StringComparer.Ordinal); Key z = Key.New(); foreach (string x in o) z.Add(x); return o.Length + " files " + z;
+        }
+        public static ulong Sum(SafeFileHandle h) { Hash64 s = new Hash64(); byte[] b = new byte[1 << 20]; int n; Win.Seek(h, 0); while ((n = Win.Read(h, b, 0, b.Length)) > 0) s.Add(b, 0, n); return s.Value; } public static string Id(Rec r) { Head h = new Head(); return h.Load(r.Path) == Kind.Ok ? h.Str(0x00080018) : ""; }
+        public static int Count(string dir, string end) { if (!Win.Exists(dir)) return 0; int n = 0; foreach (string p in Files.Tree(dir, delegate() { return false; })) if (p.EndsWith(".why.txt", StringComparison.OrdinalIgnoreCase) == (end == "why")) n++; return n; }
+    }
 }

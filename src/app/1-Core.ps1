@@ -102,7 +102,7 @@ function Set-Menu {
     if ($one) { $x = if ($null -ne $script:navPick) { $script:navPick } elseif ($mine) { $mine } elseif ($open.Count) { $open[-1] }; $open = @($x | Where-Object { $_ }) }
     $rows = $top; foreach ($g in $open) { $rows += $n[$g] }; if (-not $one) { $rows = $all }; $nav = [double][Math]::Max(30, [Math]::Min(34, [Math]::Floor(($h - $rest) / $rows))); if ($win.Resources['NavH'] -ne $nav) { $win.Resources['NavH'] = $nav }
     foreach ($g in $navGroups) {
-        $on = $open -contains $g; $b = $ui["Nav${g}H"]; Set-Vis $b ($use -contains $g); $b.IsChecked = $on; $s = $ui["Nav$g"].Parent; Set-Vis $s $on; $s.MaxHeight = if ($one) { [Math]::Max(3 * $nav, $h - $rest - $top * $nav) } else { [double]::PositiveInfinity }
+        $on = $open -contains $g; $b = $ui["Nav${g}H"]; Set-Vis $b ($use -contains $g); $b.IsChecked = $on; $s = $ui["Nav$g"].Parent; Set-Vis $s $on; $m = $h - $rest - $top * $nav; $s.MaxHeight = if ($one -and $m -ge 3 * $nav) { $m } else { [double]::PositiveInfinity }
         [Windows.Automation.AutomationProperties]::SetItemStatus($b, $(if ($on) { 'Open' } else { 'Closed' })); if ($mine -eq $g -and -not $on) { $b.SetResourceReference([Windows.Controls.Control]::BorderBrushProperty, 'Acc') } else { $b.BorderBrush = [Windows.Media.Brushes]::Transparent }
     }
 }
@@ -112,7 +112,10 @@ foreach ($g in $navGroups) { $ui["Nav${g}H"].Add_Click({ $x = $this.Name -replac
 if ($ui.NavTeam) { $ui.NavTeam.Height = 32 }; $ui.NavScroll.Add_SizeChanged({ if ($_.HeightChanged) { Set-Menu } })
 $forms = 'PDelete', 'PSettings'
 function Set-Layout {
-    $w = $ui.Root.ActualWidth - 216; $h = $ui.Root.ActualHeight; if ($w -lt 100) { return }; $tight = $w -lt 880 -or $h -lt 680; $m = if ($tight) { New-Object Windows.Thickness 18, 12, 18, 0 } else { New-Object Windows.Thickness 28, 20, 28, 0 }; if ($ui.Host.Margin -ne $m) { $ui.Host.Margin = $m; $ui.JobBar.Padding = New-Object Windows.Thickness $m.Left, 10, $m.Left, 10 }
+    $w = $ui.Root.ActualWidth - 236; $h = $ui.Root.ActualHeight; if ($w -lt 100) { return }; $tight = $w -lt 880 -or $h -lt 680; $m = if ($tight) { New-Object Windows.Thickness 18, 12, 18, 0 } else { New-Object Windows.Thickness 28, 20, 28, 0 }; if ($ui.Host.Margin -ne $m) { $ui.Host.Margin = $m; $ui.JobBar.Padding = New-Object Windows.Thickness $m.Left, 10, $m.Left, 10 }
+    $ui.TopQ.Width = if ($w -lt 700) { 226 } else { 270 }; $x = if ($w -lt 700) { 276 } else { 334 }; foreach ($k in 'ClinTabs', 'ClHeadGo') { $ui[$k].Margin = New-Object Windows.Thickness 14, 0, $x, 0 }
+    # In a small window the name of a step stands above its ring, so that it is on one line
+    $small = $w -lt 700; foreach ($c in $ovCard.Values) { [Windows.Controls.DockPanel]::SetDock($c.g, $(if ($small) { 'Bottom' } else { 'Left' })); $c.w.FontSize = if ($small) { 13 } else { 14 }; $c.w.TextWrapping = if ($small) { 'NoWrap' } else { 'Wrap' }; $c.b.Height = if ($small) { 126 } else { 106 }; $c.b.Content.Height = $c.b.Height - 24; $c.g.HorizontalAlignment = 'Left' }
     Set-Menu
     $in = $w - 2 * $m.Left; foreach ($k in $forms) { $ui[$k].HorizontalAlignment = 'Left'; $ui[$k].Width = [Math]::Floor([Math]::Min(900, $in)) - 1 }; $ui.Tiles.Columns = if ($in -ge 1180) { 8 } elseif ($in -ge 560) { 4 } else { 2 }
     $n = [int][Math]::Max(2, [Math]::Min(7, [Math]::Floor(($in - 34) / 230))); if ($ui.ExPick.Tag -ne $n) { $ui.ExPick.Tag = $n }
@@ -139,19 +142,21 @@ function Get-Handle { (New-Object Windows.Interop.WindowInteropHelper $win).Hand
 function Select-Folder([string]$Title, [string]$Start) { if ($Start -and [Dm.Space]::Lost($Start)) { $Start = '' }; $p = [Dm.Desk]::Folder((Get-Handle), $Title, $Start); if ($p) { Wait-For ([Dm.Away]::Unc($p)) } else { '' } }
 # '' when files may be written there
 function Test-Target([string]$Path) {
-    if (-not $Path) { return 'Choose a folder.' }; if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }; $e = Wait-For ([Dm.Away]::Write($Path, $cfg.dicom, ($cfg.mode -eq 'open')))
+    if (-not $Path) { return 'Choose a folder.' }; $e = Test-AutoClash $Path; if ($e) { return $e }; if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }; $e = Wait-For ([Dm.Away]::Write($Path, $cfg.dicom, ($cfg.mode -eq 'open')))
     if ($e.StartsWith('?')) { $e.Substring(1) } elseif ($e) { "The program cannot write in $Path. $($e.TrimEnd('.')). $(Get-Advice $e)" } else { '' }
 }
 # Links, shares and short names can lead to the same folder, so the disk is asked and not only the names. Gives the numbers of the folders in the list
 function Get-Clash([string]$Path, [string[]]$With) { $e = Wait-For ([Dm.Away]::Clash($Path, $With)); if ($e -match '^[\d,]*$') { @($e -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ }) } else { @(0..($With.Count - 1)) } }
+# A folder of Auto send cannot be used for anything else: what is put there is sent and moved away. '' or why not
+function Test-AutoClash([string]$Path) { $l = @(foreach ($a in $cfg.auto) { if ($a) { $a.dir; $a.handled; $a.problems } }) | Where-Object { $_ }; if (-not $Path -or -not @($l).Count) { return '' }; $h = @(Get-Clash $Path ([string[]]@($l))); if ($h.Count) { "Auto send uses $(@($l)[$h[0]]). Files there are sent and moved away, so choose a folder that is not in it or around it." } else { '' } }
 function Test-Room([string]$Path, [double]$Need) { $f = [Dm.Space]::Free($Path); if ($f -lt 0) { return '' }; if ($Need -gt $f * 0.95) { "!Needs $(Size $Need), but only $(Size $f) is free." } else { "Needs $(Size $Need). $(Size $f) is free." } }
 function Restart-Program([switch]$Admin) {
     if ($send -or $job) { Show-Error 'Wait until the job is done, or stop it first.'; return }
     # Network drives like Z: are not there for an administrator, and an administrator may not reach the share either
     if ($Admin) { try { $u = Wait-For ([Dm.Away]::Unc($ScriptPath)); if ($u.StartsWith('\\')) { $c = [IO.Path]::Combine($DataDir, 'DICOM-Migrator.ps1'); [IO.File]::Copy($ScriptPath, $c, $true); $script:ScriptPath = $c }; $script:DataDir = Wait-For ([Dm.Away]::Unc($DataDir)); if ($SharedArg -and -not [Dm.Shared]::IsWeb($SharedArg)) { $script:SharedArg = Wait-For ([Dm.Away]::Unc($SharedArg)) } } catch { Show-Error "The program could not be copied to $DataDir. $($_.Exception.InnerException.Message)"; return } }
-    Save-Config -Now; Stop-Sql; if ($state) { $state.Dispose(); $script:state = $null }; Unlock-Data; $e = Wait-For ([Dm.Away]::Start((New-Start -Admin:$Admin -Wait))) 100000
+    Close-Auto; Save-Config -Now; Stop-Sql; if ($state) { $state.Dispose(); $script:state = $null }; Stop-Life; Unlock-Data; $e = Wait-For ([Dm.Away]::Start((New-Start -Admin:$Admin -Wait))) 100000
     if (-not $e) { $script:quit = $true; $win.Close(); return }
-    [void](Lock-Data 2); if ($cfg.dicom) { Open-Data }; Show-Error $(if ($Admin) { 'The program was not restarted. An administrator has to approve it. You can go on as an ordinary user.' } else { "The program was not restarted: $e" })
+    [void](Lock-Data 2); Open-Auto; Start-Life; if ($cfg.dicom) { Open-Data }; Show-Error $(if ($Admin) { 'The program was not restarted. An administrator has to approve it. You can go on as an ordinary user.' } else { "The program was not restarted: $e" })
 }
 
 # ---------------------------------------------------------------- lists. What is selected, the place in the list and the cell being written in stay when rows are read again
@@ -192,7 +197,7 @@ function Update-Row([string]$k, $j, $m, [double]$bytes) {
     $isSend = $k -eq 'Snd'; $isScan = $j -is [Dm.Scanner]; $gone = -not $isSend -and $script:guard -and $script:guard.Gone
     $total = $j.Total; if ($isScan) { $total = $j.Found }; $t = $j.Title; if ($total -gt 0) { $t += ": $(N $j.Done) of $(N $total)" + $(if ($isScan -and -not $j.Listed) { ' found so far' } elseif ($bytes -gt 0 -and $j.Bytes -gt 0) { ", $(Size $j.Bytes) of $(Size ([Math]::Max($bytes, $j.Bytes)))" }) } elseif ($j.Done) { $t += ": $(N $j.Done)" }; if ($j.Failed) { $t += ", $(N $j.Failed) failed" }; if ($j.Now) { $t += "   $($j.Now)" }
     $r = ''; $ink = 'Mut'; if ($isSend -and $script:state -and $script:state.Problem) { $r = "What has been sent cannot be saved. $($script:state.Problem.TrimEnd('.')).$(if ($script:state.Problem -match 'disk|space|write') { " Free some space on the disk with $DataDir." })"; $ink = 'Err' }
-    elseif ($gone) { $r = "$($script:guard.Gone) cannot be reached. Continues when it is back."; $ink = 'Err' } elseif ($j.Wait) { $r = $j.Wait; $ink = 'Err' } elseif ($j.Stop) { $r = 'Stopping...' } elseif ($j.Paused) { $r = if ($isSend -and $clock -and $clock.Text) { $clock.Text } else { 'Paused' } }
+    elseif ($gone) { $r = "$($script:guard.Gone) cannot be reached. Continues when it is back."; $ink = 'Err' } elseif ($j.Wait) { $r = $j.Wait; $ink = 'Err' } elseif ($j.Stop) { $r = 'Stopping...' } elseif ($j.Paused) { $r = if ($isSend -and $clock -and $clock.Text) { $clock.Text } elseif ($j.Settling) { 'Pausing. The last images are on their way' } else { 'Paused' } }
     elseif ($m -and $j.Done -gt 0 -and $m.Files -gt 0) {
         $f = if ($m.Files -lt 10) { $m.Files.ToString('0.0', $inv) } else { N $m.Files }; $r = "$f $(if ($isSend) { 'images' } else { 'files' })/s"; if ($m.Mb -gt 0) { $r += ", $(if ($m.Mb -lt 10) { $m.Mb.ToString('0.0', $inv) } else { N $m.Mb }) MB/s" }
         if ($total -gt $j.Done -and (-not $isScan -or $j.Listed)) { $s = Get-Left $j $m $total $bytes; if ($s -gt 0) { $r += ", about $(Span $s) left"; if ($s -ge 600) { $r += ", done $([Dm.Meter]::Clock([DateTime]::Now, $s))" } } }
@@ -203,7 +208,7 @@ function Update-Row([string]$k, $j, $m, [double]$bytes) {
 $task = New-Object Windows.Shell.TaskbarItemInfo; $win.TaskbarItemInfo = $task
 function Update-Bar {
     $j = $script:job; $s = $script:send; Set-Vis $ui.JobBar ([bool]($j -or $s)); Set-Vis $ui.SndBar ([bool]$s); Set-Vis $ui.OneBar ([bool]$j); Set-Vis $ui.BarLine ([bool]($j -and $s)); $b = $null
-    if ($j) { $b = Update-Row 'Job' $j $script:meter $script:jobBytes; Set-Vis $ui.JobPause ($j -is [Dm.Trial] -or $j -is [Dm.Scanner] -or $j -is [Dm.EditJob] -or $j -is [Dm.TestJob] -or $j -is [Dm.UncopyJob] -or $j -is [Dm.TagSave] -or $j -is [Dm.SortJob] -or $j -is [Dm.RepairJob] -or $j -is [Dm.FixJob] -or $j -is [Dm.FilesJob] -or $j -is [Dm.PickJob] -or $j -is [Dm.ConvertJob] -or $j -is [Dm.ExportJob] -or $j -is [Dm.ListSave] -or $j -is [Dm.RestoreJob] -or $j -is [Dm.DeleteJob] -or $j -is [Dm.CloneJob] -or $j -is [Dm.CloneList]); if ($j -is [Dm.CloneJob]) { Update-CloneBar }; Set-Vis $ui.JobStop ($j -isnot [Dm.LoadJob] -and $j -isnot [Dm.NameJob]); if ($j -is [Dm.LoadJob] -or $j -is [Dm.NameJob] -or $j -is [Dm.Prep]) { $b = $null } }
+    if ($j) { $b = Update-Row 'Job' $j $script:meter $script:jobBytes; Set-Vis $ui.JobPause ($j -is [Dm.Trial] -or $j -is [Dm.Scanner] -or $j -is [Dm.EditJob] -or $j -is [Dm.TestJob] -or $j -is [Dm.UncopyJob] -or $j -is [Dm.TagSave] -or $j -is [Dm.SortJob] -or $j -is [Dm.RepairJob] -or $j -is [Dm.FixJob] -or $j -is [Dm.FilesJob] -or $j -is [Dm.PickJob] -or $j -is [Dm.ConvertJob] -or $j -is [Dm.ExportJob] -or $j -is [Dm.ListSave] -or $j -is [Dm.RestoreJob] -or $j -is [Dm.DeleteJob] -or $j -is [Dm.CloneJob] -or $j -is [Dm.CloneList] -or $j -is [Dm.RelayJob]); if ($j -is [Dm.CloneJob]) { Update-CloneBar } elseif ($j -is [Dm.RelayJob]) { $ui.JobR.Text = $ui.JobR.Text -replace 'files/s', 'images/s' } elseif ($j -is [Dm.RelayRead] -or $j -is [Dm.RelayLearn]) { $ui.JobR.Text = $ui.JobR.Text -replace 'files/s', $(if ($j.Total) { '/s' } else { 'studies/s' }) -replace ' /s', '/s' }; Set-Vis $ui.JobStop ($j -isnot [Dm.LoadJob] -and $j -isnot [Dm.NameJob]); if ($j -is [Dm.LoadJob] -or $j -is [Dm.NameJob] -or $j -is [Dm.Prep]) { $b = $null } }
     if ($s) { $b = Update-Row 'Snd' $s (Get-SendSpeed) $script:sendBytes }; $st = if ($b) { $b.s } else { 'None' }; if ("$($task.ProgressState)" -ne $st) { $task.ProgressState = $st }; if ($b -and [Math]::Abs($task.ProgressValue - $b.v) -ge 0.002) { $task.ProgressValue = $b.v }
 }
 function Switch-Pause($j) { if ($j) { $j.Paused = -not $j.Paused; Write-AppLog 'info' "$($j.Title): $(if ($j.Paused) { 'paused' } else { 'continues' })"; Update-Bar } }
@@ -223,9 +228,9 @@ function Invoke-Tick {
         $now = [DateTime]::UtcNow; $gap = ($now - $script:lastTick).TotalSeconds; $script:lastTick = $now; if ($gap -gt 90 -and ($job -or $send)) { Write-AppLog 'warn' "The computer was asleep for about $(Span $gap). The job continues" }
         $new = 0; foreach ($j in $script:job, $script:send) { if ($j) { $new += $book.Drain($j.Log, 500) } }; if ($new -and $page -eq 'Log') { $sv = Get-Scroll $ui.LogGrid; if ($sv -and $sv.VerticalOffset -gt 0) { $sv.ScrollToVerticalOffset($sv.VerticalOffset + $new) } }
         # the time to prepare the list says nothing about the speed
-        if ($script:job -is [Dm.CloneJob]) { Update-CloneJob } elseif ($script:job -is [Dm.CloneList] -and $page -eq 'Clone' -and $tickN % 5 -eq 0) { Update-Page }; if ($script:job) { $script:meter.Add(($job.Paused -or [bool]$job.Wait -or $job.Prepared -eq $false), $job.Done, $job.Bytes) }; if ($script:send) { $script:sendMeter.Add(($send.Paused -or [bool]$send.Wait -or $send.Prepared -eq $false), $send.Done, $send.Bytes) }
+        if ($script:job -is [Dm.CloneJob]) { Update-CloneJob } elseif ($script:job -is [Dm.CloneList] -and $page -eq 'Clone' -and $tickN % 5 -eq 0) { Update-Page }; if (Test-Relaying) { Update-RelayJob }; Update-RelayTicks; if ($script:job) { $script:meter.Add(($job.Paused -or [bool]$job.Wait -or $job.Prepared -eq $false), $job.Done, $job.Bytes) }; if ($script:send) { $script:sendMeter.Add(($send.Paused -or [bool]$send.Wait -or $send.Prepared -eq $false), $send.Done, $send.Bytes) }
         if ($script:job -is [Dm.SortJob]) { Update-SortAsk }; if ($script:tickN % 5 -eq 0) { Update-Look; Update-Working; if ($shared.ready -or $shared.show) { Update-Shared }
-            if (-not $Test) { Save-Place }; Update-Team; Update-Sql; if ($script:send) { Update-Sending }; if ($page -eq 'Verify' -and $ui.RepTab.IsChecked) { Read-Report }; if ([IO.File]::Exists($ShowFile)) { try { [IO.File]::Delete($ShowFile) } catch { }; Show-Front }
+            if (-not $Test) { Save-Place }; Update-Team; Update-Sql; Sync-Auto; Update-Share; Update-Life; if ($script:send) { Update-Sending }; if ($page -eq 'Verify' -and $ui.RepTab.IsChecked) { Read-Report }; if ([IO.File]::Exists($ShowFile)) { try { [IO.File]::Delete($ShowFile) } catch { }; Show-Front }
             if ($diskV -ne [Dm.Space]::Version) { $script:diskV = [Dm.Space]::Version; if (-not $send -or $page -ne 'Send') { Update-Page } }
             if ($saver.Problem -and -not $saveTold) { $script:saveTold = $true; Write-AppLog 'warn' "The settings could not be saved: $($saver.Problem)"; Show-Fail 'The settings could not be saved' $saver.Problem }
         }

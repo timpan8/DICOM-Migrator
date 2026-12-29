@@ -1,4 +1,4 @@
-# Troubleshoot PACS against invented servers on this computer. Every ending in the spec is produced, or judged from facts when it needs a real network
+# PACS connection test against invented servers on this computer. Every ending in the spec is produced, or judged from facts when it needs a real network
 # -Window: the page in the built program instead, with pictures in -Work
 param([int]$Port = 21900, [switch]$Show, [switch]$Window, [string]$Work = (Join-Path $env:TEMP 'dm-trouble'))
 $ErrorActionPreference = 'Stop'
@@ -25,7 +25,7 @@ public sealed class Fake
 Add-Type -TypeDefinition $fake -IgnoreWarnings
 if ($Window) {
     $here = Split-Path -Parent $PSScriptRoot; $winWork = $Work; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\app" -Force); $tp = $Port
-    [IO.File]::WriteAllText("$Work\app\settings.json", '{ "theme": 1 }'); . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"; $dll = (Get-ChildItem "$Work\app\engine\*.dll")[0].FullName
+    [IO.File]::WriteAllText("$Work\app\settings.json", '{ "theme": 1 }'); . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"; $dll = (Get-ChildItem "$Work\app\engine\*-$($PSVersionTable.PSVersion.Major).dll")[0].FullName
     $cs = ($EngineSource -split 'namespace Dm')[0] + ([IO.File]::ReadAllText("$PSScriptRoot\TestPacs.cs") -replace '(?m)^\s*public static void Fake.*$', ''); if ($PSVersionTable.PSVersion.Major -ge 6) { $ref = @($dll) + @('System.Collections', 'System.Collections.Concurrent', 'System.Linq', 'System.Net.Primitives', 'System.Net.Sockets', 'System.Net.Security', 'System.Threading', 'System.Threading.Thread', 'System.Runtime', 'System.IO.Compression', 'System.Security.Cryptography', 'Microsoft.Win32.Primitives', 'netstandard', 'System.Net.NameResolution'); Add-Type -TypeDefinition $cs -ReferencedAssemblies $ref -IgnoreWarnings -WarningAction SilentlyContinue } else { Add-Type -TypeDefinition $cs -ReferencedAssemblies $dll, 'System.Core', 'System.IO.Compression' }
     function Pump([int]$ms) { $e = [DateTime]::Now.AddMilliseconds($ms); do { Invoke-Tick; $f = New-Object Windows.Threading.DispatcherFrame; [void]$win.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action] { $f.Continue = $false }); $w = [Diagnostics.Stopwatch]::StartNew(); [Windows.Threading.Dispatcher]::PushFrame($f); if ($w.ElapsedMilliseconds -gt $script:hung) { $script:hung = $w.ElapsedMilliseconds }; Start-Sleep -Milliseconds 15 } while ([DateTime]::Now -lt $e) }
     function Ready { $e = [DateTime]::Now.AddSeconds(40); do { Pump 60 } while (($tr.busy -or $script:job) -and [DateTime]::Now -lt $e); if ($tr.busy -or $script:job) { throw 'The check did not finish' }; Pump 100 }
@@ -120,4 +120,4 @@ Is 'no network' (Judge @{ Adapter = $false; Dns = 'none' }).Code 'net'; Is 'no g
 Is 'firewall, answers ping' (Judge @{ Reach = 'silent'; Ping = $true }).Code 'firewall'; Is 'firewall, another port answers' (Judge @{ Reach = 'silent'; Alive = $true }).Code 'firewall'; Is 'nothing answers' (Judge @{ Reach = 'silent' }).Code 'down'; Is 'stopped on this computer' (Judge @{ Reach = 'denied' }).Head 'This computer stops the connection'
 Is 'no gateway is fine when the port answers' (Judge @{ Gateway = $false; Reach = 'refused' }).Code 'nothing'; Is 'some formats' (Judge @{ Set = $(Check $Port).F.Set; No = 1; Kinds = 5; NoNames = 'RLE' }).Level 'warn'; Is 'no formats' (Judge @{ Set = $(Check $Port).F.Set; No = 5; Kinds = 5 }).Level 'bad'
 $pacs.Close(); foreach ($x in $close) { $x.Close() }
-Write-Host ("$good passed, $bad failed, longest check {0:0.0} s (PowerShell $($PSVersionTable.PSVersion))" -f $longest); if ($bad) { exit 1 }
+Write-Host ("$good passed, $bad failed, longest check {0:0.0} s (PowerShell $($PSVersionTable.PSVersion))" -f $longest); if ($bad) { exit 1 }; exit 0

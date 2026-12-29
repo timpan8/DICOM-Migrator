@@ -2,7 +2,7 @@
 Builds DICOM-Migrator.ps1, the one file that contains the whole program.
   powershell -File build\Build.ps1
 #>
-[CmdletBinding()] param([string]$Version = '0.10.0')
+[CmdletBinding()] param([string]$Version = '0.11.0')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $read = { param($p) [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8).Replace("`r`n", "`n").Trim([char]0xFEFF, "`n") }

@@ -128,4 +128,4 @@ Case 'damaged: a correction and an answer' {
 Case 'damaged: a file that waits for a choice looks as if it does not' {
     $a = New-Pc 'A'; Put "$($a.Root)\a.dcm" (Native 1) 1; Put "$($a.Root)\b.dcm" (Other (Native 1)) 2; Open-Pc $a; Scan $a; Is 'it waits' (Shown $a) 'a.dcm:ready b.dcm:clash'; Is 'A' (Live $a) 'True'; $a.F.Dispose(); $a.F = $null; Harm $a ([Dm.SqlTab]::Files) ([Dm.SqlTab]::KeyOf([string[]]('', 'b.dcm'))) 6 ([byte]0); $b = New-Pc 'B'; Copy-Files $a $b; $j = Go ($world.Fetch($a, $b, $b.Root)); Open-Pc $b; Is 'left out until the next scan' (Shown $b) 'a.dcm:ready'
 }
-foreach ($x in @($pcs)) { if ($x) { $x.Shut() } }; "PowerShell $($PSVersionTable.PSVersion): $good good, $bad bad"; if ($bad) { exit 1 }
+foreach ($x in @($pcs)) { if ($x) { $x.Shut() } }; "PowerShell $($PSVersionTable.PSVersion): $good good, $bad bad"; if ($bad) { exit 1 }; exit 0

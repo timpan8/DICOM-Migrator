@@ -1,4 +1,4 @@
-# The page "Convert to images" in the built program: what it shows, a whole run, and pictures of it in light and dark in many sizes. The window never takes the focus
+# The page "DICOM to image/video" in the built program: what it shows, a whole run, and pictures of it in light and dark in many sizes. The window never takes the focus
 param([string]$Work = (Join-Path $env:TEMP 'dm-convertpage'), [string]$Sizes = '1024x700,1180x780,1366x728,1920x1040,2560x1400', [switch]$NoShots)
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\app", "$Work\work" -Force)
 & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\Convert.Tests.ps1" -Make "$Work\in"; Copy-Item -LiteralPath "$Work\in\2024\P-1002" "$Work\other\P-1002" -Recurse -Force
@@ -27,4 +27,4 @@ $ui.PicFmt.SelectedIndex = 3; Is 'PNG frames' $cfg.pics.Split('|')[0] '1,1,0,1,3
 $cfg.mode = 'read'; $cfg.pictures = "$Work\from other"; [Dm.Mp4]::TestMissing = $true; Set-PicFrom "$Work\other"; Wait-Idle; Is 'no MP4' $ui.PicMiss.IsVisible $true; Shot 'light-no-mp4'; Invoke-Click $ui.PicGo; Wait-Idle; Is 'other folder, read-only' ((Asked) -like '70 pictures ready.*') $true; Invoke-Click $ui.AskOk; [Dm.Mp4]::TestMissing = $false
 $n = (Files-In "$Work\in").Count; Is 'the DICOM folder is as before' $n 97
 $l = @($book.Rows | Where-Object { $_.Word -eq 'Error' } | ForEach-Object X); Is 'no errors in the log' ($l -join '; ') ''
-$script:quit = $true; if ($state) { $state.Dispose() }; $win.Close(); Write-Host "$good passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; Get-ChildItem -LiteralPath $Work | Where-Object Name -ne 'pic' | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; if ($bad) { exit 1 }
+$script:quit = $true; if ($state) { $state.Dispose() }; $win.Close(); Write-Host "$good passed, $bad failed (PowerShell $($PSVersionTable.PSVersion))"; Get-ChildItem -LiteralPath $Work | Where-Object Name -ne 'pic' | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; if ($bad) { exit 1 }; exit 0

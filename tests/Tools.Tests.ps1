@@ -1,4 +1,4 @@
-# Problem files and Unpack archives, without the window: groups, the kept copy, comparing side by side, copy, move, delete, and what is inside archives
+# Problem files and Unpack zipped studies, without the window: groups, the kept copy, comparing side by side, copy, move, delete, and what is inside archives
 param([string]$Work = (Join-Path $env:TEMP 'dm-tools'))
 $ErrorActionPreference = 'Stop'; . "$PSScriptRoot\Load.ps1"; Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem; $good = 0; $bad = 0; $nr = 0
 function Is($n, $g, $w) { if ("$g" -ceq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'. Line $((Get-PSCallStack)[1].ScriptLineNumber)" -ForegroundColor Red } }
@@ -46,4 +46,4 @@ $err = $null; try {
     New-Case; foreach ($i in 1..40) { & $z "d$i\same.zip" ([ordered]@{ '1.dcm' = (Img "3.$i" "N$i"); '2.dcm' = (Img "4.$i" "N$i") }) }; Scan; $j = Go (New-Object Dm.ArchivesJob($cat, '')); $l = $j.List; $u = & $un 'one' "$Work\$nr\u"; $sums = @(Get-ChildItem "$Work\$nr\u" -Recurse -File | Get-FileHash | ForEach-Object Hash | Sort-Object -Unique); Is 'forty archives with the same names' "$($u.Failed) $($u.Made) $(@(Get-ChildItem "$Work\$nr\u" -Recurse -File -Force).Count) $($sums.Count)" '0 80 80 80'
 } catch { $err = $_ }
 if ($err) { $bad++; Write-Host "FAIL $err $($err.ScriptStackTrace)" -ForegroundColor Red }
-if ($st) { $st.Dispose() }; Write-Host "Tools: $good right, $bad wrong"; if ($bad) { exit 1 }
+if ($st) { $st.Dispose() }; Write-Host "Tools: $good right, $bad wrong"; if ($bad) { exit 1 }; exit 0

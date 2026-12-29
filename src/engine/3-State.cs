@@ -102,6 +102,21 @@ namespace Dm
             }
             if (skip == 0) skip = Math.Max(0, top - texts.Count);
         }
+        // Goes through a file that may belong to someone else, and changes nothing. False = something in it cannot be read. length: how far it was read
+        internal static bool Look(string file, Line on, out long length)
+        {
+            length = 0; byte[] b = null; int n; Dictionary<int, string> t = new Dictionary<int, string>(); using (FileStream s = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16)) while (s.Position < s.Length)
+                {
+                    long at = s.Position; if (!Pen.Next(s, ref b, out n)) { s.Position = at; byte[] z = new byte[1 << 16]; int k; while ((k = s.Read(z, 0, z.Length)) > 0) for (int i = 0; i < k; i++) if (z[i] != 0) return false; return true; }
+                    for (int p = 0; p < n; )
+                    {
+                        char op = (char)b[p++]; if (op == 'T') { int id = (int)Pen.GetVar(b, ref p); t[id] = Pack.Get(b, p); p = Pack.Next(b, p); continue; } if (op == 'I') { on(op, new Key(), "", "", 0, 0, 0); continue; } if ("SDKBRUECMONQGWVZXY".IndexOf(op) < 0) return false;
+                        Key x = Pen.GetKey(b, ref p); string text = ""; if (HasText(op) && !t.TryGetValue((int)Pen.GetVar(b, ref p), out text)) text = ""; long v = HasNumber(op) ? (long)Pen.Get(b, ref p) : 0, w = HasTwo(op) ? (long)Pen.Get(b, ref p) : 0; if (HasPath(op)) p = Pack.Next(b, p); on(op, x, text, "", at, v, w);
+                    }
+                    length = s.Position;
+                }
+            return true;
+        }
         // The last word of another status file about the list of corrections. Does not change that file
         public static bool Peek(string file, out Key id, out long n)
         {
@@ -184,6 +199,7 @@ namespace Dm
         // Images that have a corrected copy
         public int EditedCount { get { return edited.Count; } }
         // Images in the catalogue that wait for a correction. Those whose file is away are remembered, but not counted
+        internal int NeedVer { get { return Volatile.Read(ref needVer); } }   // another number when an image has been held or let go
         public int NeedCount { get { return Volatile.Read(ref needHere); } }
         // Corrected images that the PACS did not take because it already had the ID
         public int KeptCount { get { return old; } }
@@ -242,9 +258,9 @@ namespace Dm
         static bool Skip(Rec r) { return r.Dup || r.Kind == Kind.Clash; }   // another file speaks for this ID
         // ---- anonymise. 0 = off. 1 = it is chosen, but the copies are not saved: no image is sent. 2 = the copies are saved: an image without a copy is not sent, and the sender reads in every copy that it is anonymised with these choices (Veil).
         // It is a file of its own in the folder of the archive, so that everything that sends sees it, also after a crash and for files of a later scan. A file that cannot be understood holds all images
-        volatile int hiding; volatile string veil = ""; readonly string hideFile; public const string HideName = "anonymise.txt", HideWhy = "Anonymise is on, and the image has no anonymised copy", BareWhy = "Anonymise is on, and the copy is not anonymised with the choices that are saved";
+        volatile int hiding; volatile string veil = ""; readonly string hideFile; public const string HideName = "anonymise.txt", HideWhy = "Anonymise is on, and the image has no anonymised copy", BareWhy = "Anonymise is on, and the copy is not anonymised with the choices that are saved", OldWhy = "The anonymised copy was made by an older version, which could leave a name in it";
         public int Hiding { get { return hiding; } } internal string Veil { get { return veil; } set { veil = value ?? ""; } }
-        internal static int HidingAt(string home, out string mark) { mark = ""; string[] l; try { string f = Win.Join(home, HideName); if (!Win.Exists(f)) return 0; l = File.ReadAllLines(f); } catch (Exception) { return 1; } if (l.Length != 3 || l[0] != "1" || l[2] != "end" || !l[1].StartsWith("copies\t", StringComparison.Ordinal) || l[1].Length < 8) return 1; mark = l[1].Substring(7); return 2; }
+        internal static int HidingAt(string home, out string mark) { mark = ""; string[] l; try { string f = Win.Join(home, HideName); if (!Win.Exists(f)) return 0; l = File.ReadAllLines(f); } catch (Exception) { return 1; } if (l.Length != 3 || l[0] != "1" || l[2] != "end" || !l[1].StartsWith("copies\t", StringComparison.Ordinal) || !Anon.Now(l[1].Substring(7))) return 1; mark = l[1].Substring(7); return 2; }   // copies that an older version made are not clean enough, so they have to be saved again
         // It is on in memory before it is on the disk, and off on the disk before it is off in memory. Call Cover afterwards, so the lists show it. mark: Anon.Mark of the choices
         public void Hide(int level, string mark)
         {
@@ -375,6 +391,9 @@ namespace Dm
         // A correction is needed but not done: the image must not be sent. Mark all images and call Safe before the first file is changed
         public void Need(Rec r, string why) { lock (gate) { if (closed || Skip(r)) return; why = Line(why); long i; if (needs.Get(r.Sop, out i) && texts[(int)i] == why) { Wait(r, true); return; } Want(r, why); } }
         public void NeedDone(Rec r) { lock (gate) { if (closed || Skip(r)) return; if (needs.Has(r.Sop)) { Do('Q', r.Sop, "", 0); elog.Add('Q', r.Sop, "", "", 0, true); } Wait(r, false); } }
+        // For an image that comes from a PACS and not from the files (PACS to PACS). "", or why the one here is another version of it
+        internal bool Aparts { get { lock (gate) return needs.Count + edited.Count + overs.Count > 0; } }
+        internal string Apart(Key sop) { lock (gate) { if (needs.Count > 0 && needs.Has(sop)) return "This image is in the DICOM folder that is open, and it is held there. The one in the old PACS is not corrected"; return edited.Count > 0 && edited.Has(sop) || overs.Count > 0 && overs.Has(sop) ? "This image is in the DICOM folder that is open, and it is corrected there. Send it from there. The one in the old PACS is not corrected" : ""; } }
         public string WhyNeed(Rec r) { string w = Reason(r); return w.Length > 0 || !Holds(r) ? w : HideWhy; }
         // The same without anonymising, which is not kept for each image. For code that writes the reason back
         internal string Reason(Rec r) { long i; lock (gate) return needs.Get(r.Sop, out i) ? texts[(int)i] : ""; }
