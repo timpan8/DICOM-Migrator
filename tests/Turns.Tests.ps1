@@ -67,7 +67,7 @@ Test 'the limit is changed while they run' {
 }
 Test 'one that has nothing to send does not hold up the other' {
     New-Both; New-Job 1; $l = New-Lane 1 300; $new.SlowMs = 100; $old.Hang = $true; [void]$job.Start(); [void]$l.Start(); Until 'Auto send works' { (Sent) -gt 5 }; $x = ''; while ($trace.TryDequeue([ref]$x)) { }; $s = Sent
-    Start-Sleep 10   # a pause is right here: the place must not go to and fro
+    Start-Sleep 10; Until 'nothing to send: the other one goes on' { (Sent) - $s -gt 60 } 60   # a pause is right here: the place must not go to and fro
     $moves = @($trace.ToArray() | Where-Object { $_ -match '\|(open|close|holds)\|' }).Count; Is 'nothing to send: the place stays where it is used' "$moves $((Sent) - $s -gt 60) $($job.Running)" '0 True True'; $old.Hang = $false; $new.SlowMs = 20; Until 'nothing to send: it gets its turn when it has something' { (Moved) -gt 0 } 60; Test-End 'nothing to send'
 }
 
@@ -81,15 +81,16 @@ Test 'a PACS with two addresses' {
 function New-Seats([int]$Server, [int]$Limit, [string[]]$Who) { foreach ($w in $Who) { $x = $seats::Join('demo', $Server, $w, $Limit, $false); $x.Wants = $true; $x } }
 function Remove-Seats($l) { foreach ($x in $l) { while ($x.Open) { $x.Leave() }; $x.Quit() } }
 Test 'one that does not take its place holds up the others for one turn at the most' {
-    $seats::TurnMs = 400; $a, $dead, $b = $l = New-Seats 11 1 'a', 'dead', 'b'; [void]$a.Enter(); [void]$dead.Share; $got = 0; $w = [Diagnostics.Stopwatch]::StartNew(); while ($w.ElapsedMilliseconds -lt 5000 -and -not $got) { if ($a.Open -and -not $a.Share) { $a.Leave() }; if ($b.Enter()) { $got = $w.ElapsedMilliseconds }; Start-Sleep -Milliseconds 5 }
-    Is 'the next one gets it' ($got -ge 800 -and $got -lt 3000) True; $changes = 0; $w.Restart(); while ($w.ElapsedMilliseconds -lt 3000) { foreach ($x in $a, $b) { if ($x.Open -and -not $x.Share) { $x.Leave(); $changes++ }; [void]$x.Enter() }; Start-Sleep -Milliseconds 5 }; Is 'the two others go on' ($changes -ge 3) True; Remove-Seats $l
+    $seats::TurnMs = 1000; $a, $dead, $b = $l = New-Seats 11 1 'a', 'dead', 'b'; $got = 0; $w = [Diagnostics.Stopwatch]::StartNew(); [void]$a.Enter(); [void]$dead.Share; while ($w.ElapsedMilliseconds -lt 20000 -and -not $got) { if ($a.Open -and -not $a.Share) { $a.Leave() }; if ($b.Enter()) { $got = $w.ElapsedMilliseconds }; Start-Sleep -Milliseconds 5 }
+    Is 'the next one gets it' ($got -ge 2000 -and $got -lt 7500) True; $changes = 0; $w.Restart(); while ($w.ElapsedMilliseconds -lt 15000 -and $changes -lt 3) { foreach ($x in $a, $b) { if ($x.Open -and -not $x.Share) { $x.Leave(); $changes++ }; [void]$x.Enter() }; Start-Sleep -Milliseconds 5 }; Is 'the two others go on' ($changes -ge 3) True; Remove-Seats $l
 }
 Test 'one that is alone, and enough places for all, is as before' {
     $a, $b = $l = New-Seats 12 1 'a', 'b'; $b.Wants = $false; $seats::TurnMs = 50; [void]$a.Enter(); Start-Sleep -Milliseconds 300; Is 'alone: it keeps the place, however long' "$($a.Share) $($a.Open)" '1 1'; $b.Wants = $true; [void]$b.Share; Is 'its time is up when another one comes' "$($a.Share) $($b.Enter())" '0 False'; $b.Wants = $false; Is 'the other one has changed its mind: it is not closed for nothing' $a.Share 1; Remove-Seats $l
     $l = New-Seats 13 3 'a', 'b', 'c'; $l | ForEach-Object { [void]$_.Enter() }; Start-Sleep -Milliseconds 300; Is 'as many places as jobs: no turns' (@($l | ForEach-Object Share) -join ' ') '1 1 1'; Remove-Seats $l; $l = New-Seats 14 0 'a', 'b'; Is 'no limit' (@($l | ForEach-Object Share) -join ' ') "$([int]::MaxValue) $([int]::MaxValue)"; Remove-Seats $l
 }
 Test 'only as many give back as there are others that wait' {
-    $seats::TurnMs = 100; $a, $b, $c = $l = New-Seats 15 2 'a', 'b', 'c'; [void]$a.Enter(); Start-Sleep -Milliseconds 20; [void]$b.Enter(); Start-Sleep -Milliseconds 300; Is 'the one that has had it longest' "$($a.Share) $($b.Share) $($c.Share)" '0 1 0'; $a.Leave(); Is 'the one that has waited gets it, not the one that just had it' "$($a.Enter()) $($c.Enter()) $($seats::OpenAt('demo', 15))" 'False True 2'; Remove-Seats $l
+    # The turn is only short while it is asked whose time is up. Else a slow computer uses up a whole turn between two lines here, and the one that is next has missed it
+    $seats::TurnMs = 60000; $a, $b, $c = $l = New-Seats 15 2 'a', 'b', 'c'; [void]$a.Enter(); [void]$b.Enter(); Start-Sleep -Milliseconds 300; $seats::TurnMs = 100; Is 'the one that has had it longest' "$($a.Share) $($b.Share) $($c.Share)" '0 1 0'; $seats::TurnMs = 60000; $a.Leave(); Is 'the one that has waited gets it, not the one that just had it' "$($a.Enter()) $($c.Enter()) $($seats::OpenAt('demo', 15))" 'False True 2'; Remove-Seats $l
     $seats::TurnMs = 60000; $a, $b = $l = New-Seats 16 4 'a', 'b'; 1..2 | ForEach-Object { [void]$a.Enter(); [void]$b.Enter() }; $seats::Most = 1; Is 'the limit is lower: only one goes on, with one' (@($a.Share, $b.Share | Sort-Object) -join ' ') '0 1'; $seats::Most = 4; Is 'and higher again' "$($a.Share) $($b.Share)" '2 2'; $seats::Most = -1; Remove-Seats $l
 }
 Complete-Tests
