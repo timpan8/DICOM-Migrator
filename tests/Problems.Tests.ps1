@@ -1,5 +1,6 @@
 # The pages Problem files and Unpack zipped studies in the built program, with invented files: every tab, every choice, and pictures in light and dark in two sizes. The window never takes the focus
 param([string]$Work = (Join-Path $env:TEMP 'dm-problems'), [string]$Sizes = '1024x700,1440x900', [switch]$NoShots)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\app", "$Work\work", "$Work\in" -Force)
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem; Add-Type -TypeDefinition @"
 using System; using System.IO; using System.Text; public static class Pix {

@@ -2,7 +2,7 @@
 if (-not $dir -or -not $world) { throw 'Run SqlOffline.Tests.ps1 or Sql.Tests.ps1 instead' }
 [Dm.SqlFollow]::Every = 100; [Dm.SqlFollow]::Retry = 200; [Dm.SqlFollow]::Slowest = 1000; [Dm.SqlFollow]::Beats = 500; [Dm.SqlFollow]::Fill = $false
 $script:bad = 0; $script:good = 0; $script:caseNo = 0; $script:lines = New-Object Collections.Generic.List[string]
-function Say([string]$t) { $script:lines.Add($t); if ($LogFile) { [IO.File]::AppendAllText($LogFile, "$([DateTime]::Now.ToString('HH:mm:ss')) $t`r`n") }; if (-not $Quiet) { $t } }
+function Say([string]$t) { $script:lines.Add($t); if ($LogFile) { [IO.File]::AppendAllText($LogFile, "$([DateTime]::Now.ToString('HH:mm:ss')) $t`r`n") }; if (-not $Quiet -or $t -cmatch '^\s*(WRONG|FAIL)|: phase ') { $t } }   # what is wrong is always said, also with -Quiet
 function Is([bool]$ok, [string]$what, [string]$more = '') { if ($ok) { $script:good++; if ($LogFile) { [IO.File]::AppendAllText($LogFile, "$([DateTime]::Now.ToString('HH:mm:ss'))   ok  $what $more`r`n") } } else { $script:bad++; Say "  WRONG: $what. $more" } }
 function Case([string]$name, [scriptblock]$do) { if ($Only -and $name -notmatch $Only) { return };   # the names here must not be used by the cases
     $script:caseNo++; $caseW = [Diagnostics.Stopwatch]::StartNew(); $caseB = $script:bad; $script:pcs = @(); $script:note = ''
@@ -10,6 +10,8 @@ function Case([string]$name, [scriptblock]$do) { if ($Only -and $name -notmatch 
     foreach ($caseP in $script:pcs) { $p = $caseP; if ($p.F -and $script:bad -gt $caseB) { Say "  $($p.Name): phase $($p.F.Phase), $($p.F.Problem). $($p.Said() -replace '\s+', ' ')" }; try { $p.Shut() } catch { } }
     Say ('{0} {1} ({2:N1} s){3}' -f $(if ($script:bad -gt $caseB) { 'FAIL' } else { 'ok  ' }), $name, $caseW.Elapsed.TotalSeconds, $(if ($note) { ": $note" }))
 }
+# A file can still be open for a moment, by the program that has just been closed or by one that looks for viruses
+function Clear-Home([string]$d) { for ($i = 1; ; $i++) { try { Remove-Item -LiteralPath $d -Recurse -Force; return } catch { if ($i -ge 50) { throw }; Start-Sleep -Milliseconds 200 } } }
 # A computer with $n images that are only in the list
 function New-Pc([string]$name, [int]$images = $n, [Dm.SqlFault]$f = (New-Object Dm.SqlFault), [string]$root = '') { if (-not $root) { $root = "\\files.example.net\archive$caseNo-$([Guid]::NewGuid().ToString('N').Substring(0, 6))" }; $p = $world.Pc("$dir\c$caseNo", $name, $root, $f); if ($images) { [void][Dm.SqlCheck]::Make($p.Home, $root, $images, 40, $caseNo) }; $p.Open(); $script:pcs += $p; $p }
 function Until($p, [scriptblock]$t, [int]$ms = $Max) { $w = [Diagnostics.Stopwatch]::StartNew(); while ($w.ElapsedMilliseconds -lt $ms) { $p.Beat(); if (& $t) { return $true }; Start-Sleep -Milliseconds 20 }; $false }
@@ -26,11 +28,11 @@ Case 'What is sent while it runs gets there, with the time' {
     Is ($r.Count -eq 600 -and $x.Text(3) -eq 'one' -and $y.Text(3) -eq 'two' -and $x.V[4] -and $y.V[4] -gt $x.V[4]) 'answers and times' "$($r.Count) $($x.V[4]) $($y.V[4])"; Is ([Math]::Abs(([DateTime]::UtcNow - $y.V[4]).TotalSeconds) -lt 120) 'the time is right'
 }
 Case 'The server is away at the start and comes back after a restart of the program' {
-    $f = New-Object Dm.SqlFault; $f.Gone = $true; $a = New-Pc 'A' $n $f; $a.Follow(); Is (Until $a { $a.F.Phase -eq 'down' } 5000) 'says that it is away' $a.F.Phase; $h = $false; Is ($a.F.MaySend([ref]$h) -eq '' -and -not $h) 'sending may go on'
+    $f = New-Object Dm.SqlFault; $f.Gone = $true; $a = New-Pc 'A' $n $f; $a.Follow(); Is (Until $a { $a.F.Phase -eq 'down' }) 'says that it is away' $a.F.Phase; $h = $false; Is ($a.F.MaySend([ref]$h) -eq '' -and -not $h) 'sending may go on'
     $a.Send(0, 400, 'x'); $a.Fix(1, ''); $a.Shut(); $a.Open(); $a.Follow(); Is ($a.St.SentCount -eq 399) 'known here' $a.St.SentCount; $a.Send(400, 200, 'y'); $f.Gone = $false; $a.F.TryNow(); Is $a.Done($Max) 'copied'; $s = $world.Same($a); Is (-not $s) 'the same' $s
 }
 Case 'The connection is lost before and after the server has saved, again and again' {
-    $f = New-Object Dm.SqlFault; $a = New-Pc 'A' $n $f; $a.Follow(); for ($i = 0; $i -lt 12; $i++) { $a.Send($i * 50, 50, "t$i"); $a.St.Flush(); if ($i % 3) { $f.Before = 1 + $i % 4 } else { $f.After = 1 + $i % 4 }; if ($i -eq 6) { $a.St.Unsent($a.Cat.Files[20]); $a.Fix(30, '') }; $was = $f.Lost; $w = [Diagnostics.Stopwatch]::StartNew(); while ($f.Lost -eq $was -and $w.ElapsedMilliseconds -lt 8000) { $a.F.TryNow(); Start-Sleep -Milliseconds 50; $a.Beat(); if ($w.ElapsedMilliseconds -gt 1000) { $a.St.Flush(); $a.Fix(40 + $i, '') } } }; $f.Before = $f.After = 0
+    $f = New-Object Dm.SqlFault; $a = New-Pc 'A' $n $f; $a.Follow(); for ($i = 0; $i -lt 12; $i++) { $a.Send($i * 50, 50, "t$i"); $a.St.Flush(); if ($i % 3) { $f.Before = 1 + $i % 4 } else { $f.After = 1 + $i % 4 }; if ($i -eq 6) { $a.St.Unsent($a.Cat.Files[20]); $a.Fix(30, '') }; $was = $f.Lost; $w = [Diagnostics.Stopwatch]::StartNew(); while ($f.Lost -eq $was -and $w.ElapsedMilliseconds -lt $Max) { $a.F.TryNow(); Start-Sleep -Milliseconds 50; $a.Beat(); if ($w.ElapsedMilliseconds -gt 1000) { $a.St.Flush(); $a.Fix(40 + $i, '') } } }; $f.Before = $f.After = 0
     Is $a.Done($Max) 'copied'; $s = $world.Same($a); Is (-not $s) 'nothing is lost and nothing is double' $s; $script:note = "$($f.Lost) times"; Is ($f.Lost -ge 12) 'it was lost' $f.Lost
 }
 Case 'Another computer opens the archive without scanning' {
@@ -42,18 +44,18 @@ Case 'Another computer opens the archive without scanning' {
     $b.Send(700, 60, 'by B'); [void]$b.Done($Max); $b.Shut(); $a.Follow(); Is $a.Done($Max) 'back on the first'; Is ($a.St.SentCount -eq 759) 'the first knows what the second has sent' $a.St.SentCount; Is $a.Cat.Files[710].Sent 'marked in the list'
 }
 Case 'Two computers at once: only one has the archive' {
-    $a = New-Pc 'A'; $a.Follow(); [void]$a.Done($Max); $b = New-Pc 'B' $n (New-Object Dm.SqlFault) $a.Root; $b.Follow(); Is (Until $b { $b.F.Phase -eq 'wait' } 10000) 'the second waits' $b.F.Phase; $h = $false; $t = $b.F.MaySend([ref]$h); Is ($h -and $t -eq 'A') 'it is told who' $t
+    $a = New-Pc 'A'; $a.Follow(); [void]$a.Done($Max); $b = New-Pc 'B' $n (New-Object Dm.SqlFault) $a.Root; $b.Follow(); Is (Until $b { $b.F.Phase -eq 'wait' }) 'the second waits' $b.F.Phase; $h = $false; $t = $b.F.MaySend([ref]$h); Is ($h -and $t -eq 'A') 'it is told who' $t
     $a.Send(0, 200, 'A'); Is $a.Done($Max) 'the first goes on'; $a.Shut(); Is (Until $b { $b.F.Phase -eq 'follow' }) 'the second gets it when the first is closed' $b.F.Phase; Is ($b.St.SentCount -eq 200) 'and knows what was sent' $b.St.SentCount
-    $a.Open(); $a.Follow(); [void](Until $a { $a.F.Phase -eq 'wait' } 10000); $a.F.TakeOver(); Is (Until $a { $a.F.Phase -eq 'follow' }) 'it can be taken over' $a.F.Phase; Is (Until $b { $b.F.LostIt } 20000) 'the other one notices'; Is (Until $b { $b.F.Phase -eq 'wait' } 10000) 'and stops saving'; $s = $world.Same($a); Is (-not $s) 'the same' $s
+    $a.Open(); $a.Follow(); [void](Until $a { $a.F.Phase -eq 'wait' }); $a.F.TakeOver(); Is (Until $a { $a.F.Phase -eq 'follow' }) 'it can be taken over' $a.F.Phase; Is (Until $b { $b.F.LostIt }) 'the other one notices'; Is (Until $b { $b.F.Phase -eq 'wait' }) 'and stops saving'; $s = $world.Same($a); Is (-not $s) 'the same' $s
 }
 Case 'Both have changed the same images while one was cut off' {
-    $f = New-Object Dm.SqlFault; $a = New-Pc 'A' $n $f; $a.Send(0, 100, 'before'); $a.Follow(); [void]$a.Done($Max); $f.Gone = $true; [void](Until $a { $a.F.Phase -eq 'down' } 10000); $b = New-Pc 'B' $n (New-Object Dm.SqlFault) $a.Root; $b.Follow(); [void](Until $b { $b.F.Phase -ne 'start' }); $b.F.TakeOver(); [void]$b.Done($Max)
+    $f = New-Object Dm.SqlFault; $a = New-Pc 'A' $n $f; $a.Send(0, 100, 'before'); $a.Follow(); [void]$a.Done($Max); $f.Gone = $true; [void](Until $a { $a.F.Phase -eq 'down' }); $b = New-Pc 'B' $n (New-Object Dm.SqlFault) $a.Root; $b.Follow(); [void](Until $b { $b.F.Phase -ne 'start' }); $b.F.TakeOver(); [void]$b.Done($Max)
     $a.Send(100, 50, 'A only'); $a.Fix(10, ''); $a.Fix(11, ''); $b.St.Unsent($b.Cat.Files[120]); $b.Send(200, 50, 'B only'); $b.Fix(11, ''); $b.Fix(12, ''); $b.St.Kept($b.Cat.Files[130]); $b.St.Kept($b.Cat.Files[12]); [void]$b.Done($Max); $b.Shut(); $f.Gone = $false; $a.F.TryNow(); Is $a.Done($Max) 'copied'
     $c = $a.Cat.Files; Is $c[110].Sent 'sent by A'; Is $c[210].Sent 'sent by B'; Is (-not $c[10].Sent -and $c[10].Changed) 'corrected here'; Is (-not $c[12].Sent -and $c[12].Changed) 'corrected there'; Is ($c[11].Need -and $a.St.WhyNeed($c[11]) -match 'two computers') 'corrected on both is held' $a.St.WhyNeed($c[11]); $s = $world.Same($a); Is (-not $s) 'the same' $s
 }
 Case 'The status file was written again, and an older copy of the files here' {
     $a = New-Pc 'A'; $a.Send(0, 300, 'x'); $a.Follow(); [void]$a.Done($Max); $a.Shut(); $save = "$($a.Home)-old"; Copy-Item -LiteralPath $a.Home -Destination $save -Recurse
-    $a.Open(); $a.Follow(); $a.Send(300, 100, 'y'); $a.Fix(50, ''); [void]$a.Done($Max); $a.Shut(); Remove-Item -LiteralPath $a.Home -Recurse -Force; Move-Item -LiteralPath $save -Destination $a.Home; $a.Open(); $a.Follow(); Is $a.Done($Max) 'copied'; $s = $world.Same($a); Is (-not $s) 'the same' $s
+    $a.Open(); $a.Follow(); $a.Send(300, 100, 'y'); $a.Fix(50, ''); [void]$a.Done($Max); $a.Shut(); Clear-Home $a.Home; Move-Item -LiteralPath $save -Destination $a.Home; $a.Open(); $a.Follow(); Is $a.Done($Max) 'copied'; $s = $world.Same($a); Is (-not $s) 'the same' $s
     Is ($a.Cat.Files[50].Need) 'a correction that is only known by the server holds the image' $a.St.WhyNeed($a.Cat.Files[50])
 }
 Case 'A new list of files replaces the old one' {
@@ -93,7 +95,7 @@ Case 'The views show what is held, and the same ID' {
 Case 'All tags are saved, small, and come back as they were' {
     $files = "$dir\tags$caseNo"; $k = 400; [Dm.Gen]::Many($files, $k, 64, $true); $a = $world.Pc("$dir\c$caseNo", 'A', $files, (New-Object Dm.SqlFault)); $a.Open(); $script:pcs += $a; $a.All = $true; [Dm.SqlFollow]::Fill = $false; $a.Follow(); $j = New-Object Dm.Scanner($files, $a.Home, $false, $null); $j.St = $a.St; [void]$j.Start(); [void]$j.Join(60000); $a.Cat = $j.Result; $a.F.Cat = $a.Cat; Start-Sleep -Milliseconds 1500; Is $a.Done($Max) 'copied'
     $no = $world.Of($a).No; $x = [Dm.SqlCheck]::Tags($world, $a, $no); Is ($x -eq "$($a.Cat.Images) the same") 'every tag from the scan' $x
-    [void](Ask "DELETE FROM dicom.Tags WHERE ArchiveNo = $no"); $a.F.Dispose(); [Dm.SqlFollow]::Fill = $true; $a.Follow(); $a.F.Busy = $false; Is (Until $a { $a.F.IdsDone } 40000) 'read afterwards'; [Dm.SqlFollow]::Fill = $false; [void]$a.Done($Max); $x = [Dm.SqlCheck]::Tags($world, $a, $no); Is ($x -eq "$($a.Cat.Images) the same") 'every tag from the files afterwards' $x
+    [void](Ask "DELETE FROM dicom.Tags WHERE ArchiveNo = $no"); $a.F.Dispose(); [Dm.SqlFollow]::Fill = $true; $a.Follow(); $a.F.Busy = $false; Is (Until $a { $a.F.IdsDone }) 'read afterwards'; [Dm.SqlFollow]::Fill = $false; [void]$a.Done($Max); $x = [Dm.SqlCheck]::Tags($world, $a, $no); Is ($x -eq "$($a.Cat.Images) the same") 'every tag from the files afterwards' $x
     $f = $a.Cat.Files[0]; $f.Time += 10000000; $x = [Dm.SqlCheck]::Tags($world, $a, $no); Is ($x -eq "$($a.Cat.Images - 1) the same") 'a file that has changed is not believed' $x; $b = [long](One "SELECT SUM(CAST(LEN(Body) AS bigint)) FROM dicom.Tags WHERE ArchiveNo = $no") + [long](One "SELECT SUM(CAST(LEN(Body) AS bigint)) FROM dicom.TagBases WHERE ArchiveNo = $no"); $script:note = "$([Math]::Round($b / $k)) bytes for each image"
 }
 Case 'The settings are saved' {

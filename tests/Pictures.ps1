@@ -1,5 +1,6 @@
 # Every tab of Settings in many sizes, light and dark. Checks that nothing is cut off and that no scroll area is inside another
 param([string]$Work = (Join-Path $env:TEMP 'dm-setpic'), [string]$Sizes = '1024x700,1180x780,1920x1080,2560x1400', [switch]$NoPictures)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot
 if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; foreach ($d in 'pic', 'in', 'work', 'app\history') { [void](New-Item -ItemType Directory "$Work\$d" -Force) }
 $n = { param($h, $p) @{ host = $h; port = $p; share = '50' } }

@@ -1,5 +1,6 @@
 # The PACS says that it already has an image with this ID (0111). The image is fetched and compared: only the same content is handled, everything else is a problem
 param([string]$Work = (Join-Path $env:TEMP 'dm-auto-same'), [int]$Port = 23230)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 . "$PSScriptRoot\AutoTools.ps1"
 $store = New-Object Dm.ArchivePacs ($Port + 1)    # where images are fetched from
 $store.Me = 'ARCHIVE'
@@ -76,7 +77,7 @@ Until 'away: it answers again' { (Get-Names "$d\Handled") -eq 'late.dcm' }
 Is 'away, then back: sent once' $pacs.Got 1
 $store.On = $false
 Save-File "$d\Inbox\never.dcm" (New-Image '3.4.2')
-Until 'away: gives up' { $lane.Problems -eq 1 } 60
+Until 'away: gives up' { $lane.Problems -eq 1 }
 Is 'away for long: sent once' $pacs.Got 2
 Is 'away for long: the reason' ((Get-Reasons) -like "never.dcm: ${there}it could not be fetched to compare*") True
 $store.On = $true
@@ -96,7 +97,7 @@ Save-File "$d\Inbox\same.dcm" $image
 Save-File "$d\Inbox\other.dcm" (New-Image '3.5.2')
 $before = Get-All $d
 Start-Lane (New-Set $d)
-Until 'broken' { $lane.Problems -eq 1 -and (Get-Names "$d\Handled") } 60
+Until 'broken' { $lane.Problems -eq 1 -and (Get-Names "$d\Handled") }
 Is 'broken: only the same is handled' "$(Get-Names "$d\Handled") | $(Get-Names "$d\Problems")" 'same.dcm | other.dcm'
 Is 'broken: nothing lost' (Get-All $d) $before
 $lane.Dispose()

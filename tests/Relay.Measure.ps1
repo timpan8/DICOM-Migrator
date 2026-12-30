@@ -1,5 +1,6 @@
 # Speed of "PACS to PACS" through this computer, against two PACS in memory in the same process (they take a part of the processor too).  tests\Relay.Measure.ps1 [-Quick]
 param([int]$Port = 23130, [string]$Work = (Join-Path $PSScriptRoot '..\work-m'), [switch]$Quick)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 . "$PSScriptRoot\Relay.Tests.ps1" -Only 'none at all' -NoExit -Work $Work -Port $Port
 [void][IO.Directory]::CreateDirectory($Work); $me = [Diagnostics.Process]::GetCurrentProcess()
 foreach ($z in @(@{ n = 'small, 50 KB'; s = 200; i = 25; px = 50000 }, @{ n = 'large, 20 MB'; s = 20; i = 8; px = 20000000 })) {

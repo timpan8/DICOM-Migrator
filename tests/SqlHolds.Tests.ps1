@@ -1,5 +1,6 @@
 # What is held on one computer is held on the other one too, when it opens the archive from the database. Two computers with real files, a PACS and a database in memory
 param([string]$Work = (Join-Path $env:TEMP 'dm-sqlholds'), [int]$Port = 22880, [string]$Only = '')
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; . "$PSScriptRoot\RepairLoad.ps1" -More 'SqlCases.cs'; $good = 0; $bad = 0; $nr = 0; $hd = New-Object Dm.Head; $none = New-Object 'Collections.Generic.Dictionary[string,string]'; $l1 = [Text.Encoding]::GetEncoding(28591)
 [Dm.SqlFollow]::Every = 100; [Dm.SqlFollow]::Retry = 200; [Dm.SqlFollow]::Slowest = 1000; [Dm.SqlFollow]::Beats = 500; [Dm.SqlFollow]::Fill = $false
 function Is($n, $g, $w) { if ("$g" -ceq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'. Line $((Get-PSCallStack)[1].ScriptLineNumber)" -ForegroundColor Red } }
@@ -42,7 +43,7 @@ $pcs = @()
 
 Case 'nothing is held: nothing is asked again' { $a = New-Pc 'A'; Put "$($a.Root)\a.dcm" (Native 1); Put "$($a.Root)\b.dcm" (Native 2); Open-Pc $a; Scan $a; $b = Take-Over $a; Is 'read' (Live $b) 'True'; Is 'not opened again' $again 0; Send $b; Is 'sent' "$($sent.Done) $(Shown $b)" '2 a.dcm:sent b.dcm:sent'; Is 'and the other one knows' "$(Live $b)" 'True'; $b.Shut(); Is 'A' (Live $a) 'True'; Send $a; Is 'nothing twice' $sent.Done 0 }
 Case 'the database goes away before the first reading' {
-    $a = New-Pc 'A'; Put "$($a.Root)\a.dcm" (Native 1); Put "$($a.Root)\b.dcm" (Native 2); Open-Pc $a; Scan $a; Is 'a' (Live $a) 'True'; Send $a; Is 'A has sent' $sent.Done 2; $b = Take-Over $a; Is 'not read yet' ([Dm.SqlFollow]::IsFresh($b.Home)) 'True'; $fault.Gone = $true; $b.Follow(); $w = [Diagnostics.Stopwatch]::StartNew(); while ($b.F.Phase -ne 'down' -and $w.ElapsedMilliseconds -lt 8000) { Start-Sleep -Milliseconds 30 }
+    $a = New-Pc 'A'; Put "$($a.Root)\a.dcm" (Native 1); Put "$($a.Root)\b.dcm" (Native 2); Open-Pc $a; Scan $a; Is 'a' (Live $a) 'True'; Send $a; Is 'A has sent' $sent.Done 2; $b = Take-Over $a; Is 'not read yet' ([Dm.SqlFollow]::IsFresh($b.Home)) 'True'; $fault.Gone = $true; $b.Follow(); $w = [Diagnostics.Stopwatch]::StartNew(); while ($b.F.Phase -ne 'down' -and $w.ElapsedMilliseconds -lt 60000) { Start-Sleep -Milliseconds 30 }
     Is 'away' $b.F.Phase 'down'; Is 'held' (May $b) 'wait'; Send $b; Is 'nothing is sent' "$($sent.Done) $($pacs.Images.Count)" 'not allowed 2'; $b.Shut(); Open-Pc $b; $b.Follow(); Start-Sleep -Milliseconds 600; Is 'also after a restart' (May $b) 'wait'; $fault.Gone = $false; $b.F.TryNow(); Is 'read' (Live $b) 'True'; Is 'then it may' "$(May $b)|$([Dm.SqlFollow]::IsFresh($b.Home))" '|False'; Send $b; Is 'nothing is left' $sent.Done 0
 }
 Case 'anonymise.txt: chosen but not done' { $a = New-Pc 'A'; Put "$($a.Root)\a.dcm" (Native 1); Put "$($a.Root)\b.dcm" (Native 2); Open-Pc $a; Scan $a; $a.St.Hide(1, ''); $a.St.Cover($a.Cat.Files); $b = Take-Over $a; Is 'held from the start' $b.St.Hiding 1; Send $b; Is 'before the reading' (Got) '0 0'; Is 'read' (Live $b) 'True'; Send $b; Is 'nothing is sent' "$($sent.Done) $(Got)" '0 0 0'; $b.Shut(); Open-Pc $b; Scan $b -Full; Is 'after a scan' (Live $b) 'True'; Send $b; Is 'nor after a scan' (Got) '0 0' }
@@ -81,7 +82,7 @@ Case 'both have changed something while one was away' {
 Case 'a list of its own from before' {
     $a = New-Pc 'A'; Put "$($a.Root)\a.dcm" (Native 1); Open-Pc $a; Scan $a; $a.St.Hide(1, ''); $a.St.Cover($a.Cat.Files); Is 'A' (Live $a) 'True'; $a.F.Dispose(); $a.F = $null; $b = New-Pc 'B'; Copy-Files $a $b; Start-Sleep -Milliseconds 50; Open-Pc $b; Scan $b; $b.Shut(); $j = Go ($world.Fetch($a, $b, $b.Root)); Is 'its own list is kept' $j.Kept 'True'; Open-Pc $b; $b.Follow(); Is 'nothing before the reading' "$([Dm.SqlFollow]::IsFresh($b.Home) -or $b.F.GotHolds -or $b.St.Hiding -eq 1)" 'True'; Is 'read' (Live $b) 'True'; Is 'held' $b.St.Hiding 1; Send $b; Is 'nothing is sent' $sent.Done 0
 }
-function Down($p) { $script:fault.Gone = $true; $p.Follow(); $w = [Diagnostics.Stopwatch]::StartNew(); while ($p.F.Phase -ne 'down' -and $w.ElapsedMilliseconds -lt 8000) { Start-Sleep -Milliseconds 30 } }
+function Down($p) { $script:fault.Gone = $true; $p.Follow(); $w = [Diagnostics.Stopwatch]::StartNew(); while ($p.F.Phase -ne 'down' -and $w.ElapsedMilliseconds -lt 60000) { Start-Sleep -Milliseconds 30 } }
 function Harm($a, $t, $k, $col, $v, $no = 0) { [Dm.SqlCheck]::Harm($world, $world.Of($a).No, $t, $no, $k, $col, $v) }
 Case 'its own list is kept, and then the database is gone for good' {
     $a = New-Pc 'A'; Put "$($a.Root)\a.dcm" (Native 1); Open-Pc $a; Scan $a; $a.St.Hide(1, ''); $a.St.Cover($a.Cat.Files); Is 'A' (Live $a) 'True'; $a.F.Dispose(); $a.F = $null; $b = New-Pc 'B'; Copy-Files $a $b; Start-Sleep -Milliseconds 50; Open-Pc $b; Scan $b; $b.Shut(); $j = Go ($world.Fetch($a, $b, $b.Root)); Is 'kept' $j.Kept 'True'

@@ -137,7 +137,7 @@ With very many files the window can stand still for a short moment, up to about 
 - The test for it keeps its limit and fails until the goal is reached.
 - Sending must not become slower.
 
-## 11. Small gaps in 0.11.0
+## 11. Small gaps in 0.11
 
 **Planned for the version after 0.11.0.**
 
@@ -145,3 +145,11 @@ With very many files the window can stand still for a short moment, up to about 
 - Copies that were anonymised with 0.10.0 and are opened as a DICOM folder of their own should be recognised and held.
 - A second start while the first window is still opening should wait longer before it says that the program is already open.
 - PACS to PACS can ask about several studies in one question, or on connections that are open already. Then it needs fewer connections.
+- PACS to PACS and Auto send share the connections to a PACS. If a connection takes more than 3 seconds to open just as the turn ends, there can be one too many for a moment.
+- A job that is running should use more connections at once when the limit is raised, not only after it is started again.
+- Several computers: a helper is called "Ready" a little before it has tried the PACS and the folders. It gets no work until then.
+- Several computers: the text beside a question can be a moment late.
+- "Running" is shown while refused images are tried again. It should say that they are tried again.
+- The check before sending says "No broken files" also when it has not read any file.
+- The list of when nothing was sent can show a gap after the window has been busy for a couple of seconds.
+- When the program closes, it should wait for the filling of the database that is going on.

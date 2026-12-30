@@ -1,5 +1,6 @@
 # Change tags and the comparison of tags: lists, conditions, the test result, joined patients, anonymising, the file with old and new values, taking copies away. Works in Windows PowerShell 5.1 and PowerShell 7.
 param([string]$Work = (Join-Path $env:TEMP 'dm-tags-test'), [int]$Port = 22800, [int]$Many = 200000)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Load.ps1"
 $script:ok = 0; $script:bad = 0; $gen = [Dm.Gen]; $h = New-Object Dm.Head

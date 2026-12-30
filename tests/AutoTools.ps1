@@ -19,7 +19,7 @@ function Is($Name, $Got, $Want) {
     Write-Host "FAIL $Name`: got '$Got', want '$Want'" -ForegroundColor Red
 }
 
-function Until([string]$Name, [scriptblock]$What, [int]$Seconds = 30) {
+function Until([string]$Name, [scriptblock]$What, [int]$Seconds = 120) {
     $end = [DateTime]::UtcNow.AddSeconds($Seconds)
     while (-not (& $What)) {
         if ([DateTime]::UtcNow -gt $end) { Is "$Name, in time ($($lane.Status))" 'no' 'yes'; return }

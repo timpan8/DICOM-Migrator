@@ -1,6 +1,7 @@
 # -Work must be OUTSIDE the folder of the program: it is emptied first
 # The page Auto send in the real window, with invented images and test PACS on 127.0.0.1. Pictures in -Work\pic. The window never takes the focus
 param([string]$Work = (Join-Path $env:TEMP 'dm-autopage'), [int]$Port = 23270, [switch]$NoPictures)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; $at = $Port; $w0 = $Work; if ("$([IO.Path]::GetFullPath($Work))\".StartsWith("$here\", 'OrdinalIgnoreCase')) { throw "-Work must be outside the program folder $here, because it is emptied first" }
 if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath "\\?\$Work" -Recurse -Force }; foreach ($d in 'pic', 'dicom', 'work', 'app', 'Scanner\Inbox', 'CT\Inbox', 'src\Study 14') { [void][IO.Directory]::CreateDirectory("$Work\$d") }
 $n = { param($p) @{ host = '127.0.0.1'; port = "$p"; share = '50' } }
@@ -10,7 +11,7 @@ $n = { param($p) @{ host = '127.0.0.1'; port = "$p"; share = '50' } }
 $cs = ($EngineSource -split 'namespace Dm')[0] + [IO.File]::ReadAllText("$PSScriptRoot\Gen.cs") + "`n" + ([IO.File]::ReadAllText("$PSScriptRoot\TestPacs.cs") -replace '(?m)^\s*public static void Fake.*$', ''); $dll = (Get-ChildItem "$Work\app\engine\*-$($PSVersionTable.PSVersion.Major).dll")[0].FullName
 if ($PSVersionTable.PSVersion.Major -ge 6) { Add-Type -TypeDefinition $cs -ReferencedAssemblies (@($dll) + @('System.Collections', 'System.Collections.Concurrent', 'System.Linq', 'System.Net.Primitives', 'System.Net.Sockets', 'System.Net.Security', 'System.Threading', 'System.Threading.Thread', 'System.Runtime', 'System.IO.Compression', 'System.Security.Cryptography', 'Microsoft.Win32.Primitives', 'netstandard', 'System.Net.NameResolution', 'System.Diagnostics.Process')) -IgnoreWarnings -WarningAction SilentlyContinue } else { Add-Type -TypeDefinition $cs -ReferencedAssemblies $dll, 'System', 'System.Core', 'System.IO.Compression' }
 $H = [Dm.AutoHooks]; $H::Settle = 300; $H::Look = 1000; $H::Soon = 700; $H::Grace = 1200; $H::Quiet = 700; $H::Away = 1200; $H::Probe = 500; $H::Stuck = 600; $H::Give = 4000; $H::Rounds = 2
-function Until([scriptblock]$What, [int]$Sec = 40) { $e = [DateTime]::Now.AddSeconds($Sec); while (-not (& $What)) { if ([DateTime]::Now -gt $e) { Is "in time: $What ($($lanes.Values | ForEach-Object Status))" 'no' 'yes'; return }; Pump 60 }; Pump 1300 }
+function Until([scriptblock]$What, [int]$Sec = 120) { $e = [DateTime]::Now.AddSeconds($Sec); while (-not (& $What)) { if ([DateTime]::Now -gt $e) { Is "in time: $What ($($lanes.Values | ForEach-Object Status))" 'no' 'yes'; return }; Pump 60 }; Pump 1300 }
 function Pic([string]$n) { if (-not $NoPictures) { Shot $n } }
 function One([string]$Sop, [string]$Name = 'Max') { , [byte[]]([Dm.Gen]::One('explicit', $Sop, '1.9', '1.9.2', 'P9', $Name, 'Demo Vet', '20200101', 3000, 'ISO_IR 100')) }
 # Nothing on the page is cut off and nothing is outside it

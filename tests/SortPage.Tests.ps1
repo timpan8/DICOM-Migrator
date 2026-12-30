@@ -1,5 +1,6 @@
 # The page "Sort into folders" in the built program: profiles, levels, names, the example, test run, copy, move, and pictures of it in light and dark. The window never takes the focus
 param([string]$Work = (Join-Path $env:TEMP 'dm-sortpage'), [string]$Sizes = '1024x700,1440x900', [switch]$NoShots)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\app", "$Work\work", "$Work\in" -Force)
 . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"
 $bad = 0; $good = 0; function Is($n, $g, $w) { if ("$g" -eq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'" -ForegroundColor Red } }

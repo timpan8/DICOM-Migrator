@@ -1,6 +1,7 @@
 # Tests of the settings that come from a file: on disk, in a shared folder and at a web address. Every case is a start of its own with invented settings. Only 127.0.0.1 is used, and no certificate is installed
 #   powershell -Sta -ExecutionPolicy Bypass -File tests\Shared.Tests.ps1 -Work C:\Temp\dm-shared
 param([string]$Work = (Join-Path $env:TEMP 'dm-shared'), [string]$Case = '', [int]$Port = 23000, [string]$Only = '')
+. "$PSScriptRoot\Own.ps1" -OwnEmpty -OwnChild:([bool]$Case)
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; $prog = "$here\DICOM-Migrator.ps1"; $exe = (Get-Process -Id $PID).Path; $name = 'DICOM-Migrator-settings.json'
 $cases = 'read', 'web', 'trusted', 'fresh', 'away', 'pacs', 'both', 'raise', 'job', 'readonly', 'save', 'broken', 'card', 'restart', 'tags', 'long', 'many'
 if (-not $Case) {

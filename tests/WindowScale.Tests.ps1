@@ -1,6 +1,7 @@
 # Opens the real window on an invented catalogue with millions of images and measures how long it ever stops answering.
 # No image files are needed. -App measures another build of the program with the same steps.
 param([string]$Work = (Join-Path $env:TEMP 'dm-scale'), [int]$Images = 5000000, [int]$Limit = 100, [int]$Port = 21361, [string]$App = '', [switch]$Shots, [int]$Theme = 1, [int]$W = 1180, [int]$H = 780)
+. "$PSScriptRoot\Own.ps1"
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (-not $App) { $App = "$here\DICOM-Migrator.ps1" }
 if (-not (Test-Path -LiteralPath "$Work\cat\catalog.bin") -and (Test-Path -LiteralPath $Work)) { Remove-Item -LiteralPath $Work -Recurse -Force }
 if (Test-Path -LiteralPath "$Work\app") { Remove-Item -LiteralPath "$Work\app" -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\app", "$Work\pic", "$Work\cat", "$Work\work" -Force)

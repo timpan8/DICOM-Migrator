@@ -1,5 +1,6 @@
 # The page "DICOM to image/video" in the built program: what it shows, a whole run, and pictures of it in light and dark in many sizes. The window never takes the focus
 param([string]$Work = (Join-Path $env:TEMP 'dm-convertpage'), [string]$Sizes = '1024x700,1180x780,1366x728,1920x1040,2560x1400', [switch]$NoShots)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\app", "$Work\work" -Force)
 & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\Convert.Tests.ps1" -Make "$Work\in"; Copy-Item -LiteralPath "$Work\in\2024\P-1002" "$Work\other\P-1002" -Recurse -Force
 . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"

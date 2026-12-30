@@ -1,5 +1,6 @@
 # Problem files and Unpack zipped studies, without the window: groups, the kept copy, comparing side by side, copy, move, delete, and what is inside archives
 param([string]$Work = (Join-Path $env:TEMP 'dm-tools'))
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; . "$PSScriptRoot\Load.ps1"; Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem; $good = 0; $bad = 0; $nr = 0
 function Is($n, $g, $w) { if ("$g" -ceq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'. Line $((Get-PSCallStack)[1].ScriptLineNumber)" -ForegroundColor Red } }
 if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory $Work)

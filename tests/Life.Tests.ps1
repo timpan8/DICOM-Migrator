@@ -2,6 +2,7 @@
 # Start with Windows and Start again after a crash, with real processes: a copy of the program that is killed, crashes, is closed and is started twice. Windows' own Startup folder is never touched: the copy has another folder in its place.
 # The copy has no window, except where it is said. -Work\<case>\do.ps1 is run inside it, stop closes it
 param([string]$Work = (Join-Path $env:TEMP 'dm-life'), [int]$Port = 23290, [int]$RelayPort = 23110, [string]$Only = '')
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; . "$PSScriptRoot\Load.ps1"; if ([IO.Directory]::Exists($Work)) { [IO.Directory]::Delete($Work, $true) }; [void][IO.Directory]::CreateDirectory($Work)
 $script:bad = 0; $script:good = 0; function Is($n, $g, $w) { if ("$g" -ceq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'" -ForegroundColor Red; Show-Trace } }
 # After a failure: what the program and the process that waits did and saw, second by second. Once for each folder

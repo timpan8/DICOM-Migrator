@@ -1,5 +1,6 @@
 # The button Test under Send must work before any image is known: with no folder read, and with a folder that has no images. Only a receiver on this computer
 param([string]$Work = (Join-Path $env:TEMP "dm-testbutton-$PID"), [int]$Port = 21880)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\in", "$Work\app" -Force)
 . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"
 $u = ($EngineSource -split 'namespace Dm')[0]; $dll = (Get-ChildItem "$Work\app\engine\*-$($PSVersionTable.PSVersion.Major).dll")[0].FullName; $cs = $u + [IO.File]::ReadAllText("$PSScriptRoot\Gen.cs") + "`n" + ([IO.File]::ReadAllText("$PSScriptRoot\TestPacs.cs") -replace "(?m)^\s*public static void Fake(Tags|Press)\(.*$", "")   # those two need the inside of the engine

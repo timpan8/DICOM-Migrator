@@ -1,5 +1,6 @@
 # Memory with 10 million files in the list, and speed. The data is removed afterwards
 param([long]$Files = 10000000, [int]$Status = 5000000, [string]$Work = (Join-Path $PSScriptRoot "..\work-m$PID"), [switch]$Speed, [string]$Drive = '', [int]$Port = 24070)
+. "$PSScriptRoot\Own.ps1"
 $ErrorActionPreference = 'Stop'; $Work = [IO.Path]::GetFullPath($Work); [void][IO.Directory]::CreateDirectory($Work); $ver = $PSVersionTable.PSVersion.Major; try { . "$PSScriptRoot\Load.ps1" } catch { if (-not ('Dm.Clone' -as [type])) { throw } }
 if (-not ('Dm.CloneTest' -as [type])) { $d = Get-ChildItem "$PSScriptRoot\..\bin\test-$ver-*.dll" | Sort-Object LastWriteTime | Select-Object -Last 1; throw 'Load.ps1 does not have the test classes' }
 $me = [Diagnostics.Process]::GetCurrentProcess(); $sw = [Diagnostics.Stopwatch]::StartNew(); $peak = 0

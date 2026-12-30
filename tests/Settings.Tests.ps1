@@ -1,6 +1,7 @@
 # Tests of Settings. Every case is a start of its own, with invented settings in a folder of its own. Icons, installation and removal only use pretend folders
 #   powershell -Sta -ExecutionPolicy Bypass -File tests\Settings.Tests.ps1 -Work C:\Temp\dm-settings
 param([string]$Work = (Join-Path $env:TEMP 'dm-settings'), [string]$Case = '', [int]$Port = 21491, [string]$Only = '')
+. "$PSScriptRoot\Own.ps1" -OwnEmpty -OwnChild:([bool]$Case)
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; $prog = "$here\DICOM-Migrator.ps1"; $exe = (Get-Process -Id $PID).Path
 $cases = 'old', 'pacs', 'titles', 'parts', 'files', 'damaged', 'missing', 'broken', 'history', 'power', 'folders', 'log', 'code', 'update', 'install', 'remove'
 if (-not $Case) {

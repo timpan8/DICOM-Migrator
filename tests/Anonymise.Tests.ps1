@@ -1,5 +1,6 @@
 # Anonymising against files that try to hide a name, and that nothing is sent with its original values while Anonymise is on. All names are invented. Works in Windows PowerShell 5.1 and PowerShell 7.
 param([string]$Work = (Join-Path $env:TEMP 'dm-anonymise-test'), [int]$Port = 22810)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Load.ps1"
 # Builds data sets tag by tag, also wrong ones. Mode: e = explicit, i = implicit, b = big endian. Loose: sequences and items without a length

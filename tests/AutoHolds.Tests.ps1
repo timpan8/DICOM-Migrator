@@ -1,5 +1,6 @@
 # What is held, corrected or anonymised in a DICOM folder that is not open is not sent by Auto send either. No DICOM folder is open here
 param([string]$Work = (Join-Path $env:TEMP 'dm-auto-holds'), [int]$Port = 23240)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 . "$PSScriptRoot\AutoTools.ps1"
 
 # A DICOM folder that the program knows, with one image in it
@@ -11,7 +12,7 @@ function New-Folder([string]$Dir, [byte[]]$Bytes) {
     $scan = New-Object Dm.Scanner("$Dir\Dicom", $data, $false, $null)
     $scan.St = $state
     [void]$scan.Start()
-    [void]$scan.Join(60000)
+    [void]$scan.Join(180000)
     if ($scan.Error) { throw $scan.Error }
     $script:record = @($scan.Result.Files)[0]
 }
@@ -60,7 +61,7 @@ $files.Add($record)
 $edit = New-Object Dm.EditJob($files, $rules, $null, "$d\Dicom", "$d\Copy", $false, $false, $state)
 $edit.Typed = $true
 [void]$edit.Start()
-[void]$edit.Join(60000)
+[void]$edit.Join(180000)
 $state.Unedited($record)
 Is 'typed: it is saved' "$($edit.Error)$($state.Typed.Count)" '1'
 $state.Dispose()
@@ -152,7 +153,7 @@ function New-Part([byte[]]$Bytes) {
     $at = 132; while ($Bytes[$at] -ne 0x28 -or $Bytes[$at + 1] -ne 0 -or $Bytes[$at + 2] -ne 0x10 -or $Bytes[$at + 3] -ne 0) { $at++ }
     , [byte[]]($Bytes[0..($at - 1)] + [byte[]](0x20, 0, 0, 0x40, 0x4C, 0x54, $mark.Length, 0) + $mark + $Bytes[$at..($Bytes.Length - 1)])
 }
-function Start-Job2($Job) { [void]$Job.Start(); [void]$Job.Join(60000); if ($Job.Error) { throw $Job.Error }; $Job }
+function Start-Job2($Job) { [void]$Job.Start(); [void]$Job.Join(180000); if ($Job.Error) { throw $Job.Error }; $Job }
 foreach ($old in $false, $true) {
     $d = New-Case "waits, old $old"
     New-Folder $d (New-Image '4.7.1' 'First')

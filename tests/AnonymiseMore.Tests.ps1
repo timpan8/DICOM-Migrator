@@ -1,5 +1,6 @@
 # Anonymise: ways that a name could be left in the copy up to version 0.10.0, and that copies from then are held. All names are invented. Works in Windows PowerShell 5.1 and PowerShell 7.
 param([string]$Work = (Join-Path $env:TEMP 'dm-anonymise-more'), [int]$Port = 22811)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $tokens = $null; $errs = $null; $file = "$PSScriptRoot\Anonymise.Tests.ps1"; $src = [IO.File]::ReadAllText($file)
 # The helpers are those of Anonymise.Tests.ps1: everything before its first files
 . ([scriptblock]::Create($src.Substring(0, $src.IndexOf('# 1. four levels down')).Replace('$PSScriptRoot', "$PSScriptRoot"))) -Work $Work -Port $Port

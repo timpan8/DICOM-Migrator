@@ -1,5 +1,6 @@
 # Auto send against invented images, folders of its own and test PACS on 127.0.0.1. In every case the files are counted and compared before and after: none may be lost. Works in Windows PowerShell 5.1 and PowerShell 7.
 param([string]$Work = (Join-Path $env:TEMP 'dm-auto-test'), [int]$Port = 23200, [string]$Kill = '', [int]$Nth = 1, [int]$Many = 20000, [string]$Only = '', [switch]$Bare)   # Bare: the lane is not told what Send holds, to see that the tests of the holds then fail
+. "$PSScriptRoot\Own.ps1" -OwnEmpty -OwnChild:([bool]$Kill)
 $ErrorActionPreference = 'Stop'; . "$PSScriptRoot\Load.ps1"
 $H = [Dm.AutoHooks]; $H::Settle = 300; $H::Look = 1000; $H::Soon = 700; $H::Grace = 1500; $H::Quiet = 800; $H::Away = 1500; $H::Probe = 600; $H::Stuck = 700; $H::Give = 4000; $H::Rounds = 2
 function New-Set([string]$Dir, [int]$At, [string]$Pacs = 'p1', [string]$Called = 'ARCHIVE') {

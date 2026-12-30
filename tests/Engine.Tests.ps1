@@ -1,5 +1,6 @@
 # Runs the engine against invented files and a small test PACS. Works in Windows PowerShell 5.1 and PowerShell 7.
 param([string]$Work = (Join-Path $env:TEMP 'dm-test'), [int]$Port = 21041)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Load.ps1"
 $script:ok = 0; $script:bad = 0
@@ -51,7 +52,7 @@ Is 'original saved' (Get-FileHash ("$Work\orig" + $r.Path.Substring($src.Length)
 function Target($ports, $share, $conn = 0) { $t = New-Object Dm.Target; $t.Calling = 'MIGRATOR'; $t.Share = $share; $t.Timeout = 5; $t.Retries = 6; $t.Connections = $conn; foreach ($p in $ports) { $t.Nodes.Add([Dm.Node]::Make('127.0.0.1', $p[0], $p[1], $p[2], $p[3], 0)) }; $t }
 $ae = & $dict @{ 'Demo Vet' = 'DEMO'; 'Demo Veterinary Clinic' = 'DEMO' }; $p1 = New-Object Dm.TestPacs $Port; $p2 = New-Object Dm.TestPacs ($Port + 1); [void](New-Item -ItemType Directory "$Work\got" -Force); $p1.SaveTo = "$Work\got"
 $pairs = New-Object 'Collections.Generic.List[string]'; $pairs.Add('1.2.840.10008.5.1.4.1.1.1.1|1.2.840.10008.1.2.1'); Is 'connection test' (([Dm.Pacs]::Test('127.0.0.1', $Port, $false, '', 'MIGRATOR', 'DEMO', $pairs, 5) | ForEach-Object Level) -join ',') 'ok,ok,ok,ok,ok'
-Is 'closed port' ([Dm.Pacs]::Test('127.0.0.1', 21999, $false, '', 'MIGRATOR', 'DEMO', $null, 5) | Select-Object -Last 1).Level 'bad'
+Is 'closed port' ([Dm.Pacs]::Test('127.0.0.1', ($Port + 40), $false, '', 'MIGRATOR', 'DEMO', $null, 5) | Select-Object -Last 1).Level 'bad'
 $j = Wait-Job2 (New-Object Dm.Sender((Target @(, @($Port, 50, 0, 0)) 'auto'), $c.Files, $ae, 'KLINIK01', $src, $st)).Start(); Is 'all sent' "$($p1.Images.Count) $($j.Done) $($j.Failed)" "$($c.Images) $($c.Images) 0"; Is 'AE per clinic' ($p1.PerAe['DEMO'] -gt 300 -and $p1.PerAe['KLINIK01'] -gt 800) $true
 $raw = Get-ChildItem "$Work\got" -Filter '1.2.826.0.1.9.2.*'; $f = $c.Files | Where-Object { $_.Name -eq 'IM0000001.dcm' }; [void]$h.Load($f.Path); $all = [IO.File]::ReadAllBytes($f.Path); $got = [IO.File]::ReadAllBytes($raw.FullName); Is 'received exactly the same bytes' ([Convert]::ToBase64String($all, $h.DataStart, $all.Length - $h.DataStart) -ceq [Convert]::ToBase64String($got)) $true
 $j = Wait-Job2 (New-Object Dm.Sender((Target @(, @($Port, 50, 0, 0)) 'auto'), $c.Files, $ae, 'KLINIK01', $src, $st)).Start(); Is 'nothing is sent twice' $j.Total 0
@@ -67,9 +68,9 @@ $j = Send-Two $two 'even' $null 4; Is 'even: all arrive' $total $n0; Is 'even: h
 $j = Send-Two @(@($Port, 90, 0, 0), @(($Port + 1), 10, 0, 0)) 'weight' $null 4; Is 'weight: all arrive' $total $n0
 $j = Send-Two $two 'reserve'; Is 'reserve: only the first' "$($p1.Images.Count) $($p2.Images.Count)" "$n0 0"
 $p2.DelayMs = 40; $j = Send-Two $two 'auto'; Is 'auto: all arrive' $total $n0; Is 'auto: the fast one gets most' ($p1.Images.Count -gt 1.7 * $p2.Images.Count) $true; $p2.DelayMs = 5; $p1.DelayMs = 5
-$j = Send-Two $two 'auto' { Start-Sleep -Milliseconds 400; $p1.Down() } 4; Is 'one server dies: all arrive' "$total $($j.Failed)" "$n0 0"; Is 'it is noticed' (@(Logs $j | Where-Object { $_ -like '*stopped answering*' }).Count) 1; Is 'it is marked' $j.Target.Nodes[0].Down $true; $p1.Up()
-$j = Send-Two $two 'reserve' { Start-Sleep -Milliseconds 400; $p1.Down() } 4; Is 'reserve takes over' "$total $($p2.Images.Count -gt 0)" "$n0 True"; $p1.Up()
-$j = Send-Two $two 'auto' { param($j) Start-Sleep -Milliseconds 300; $p1.Down(); Start-Sleep -Milliseconds 700; $p1.Up(); $j.Target.Nodes[0].RetryAt = [DateTime]::MinValue } 2; Is 'comes back' "$total $($j.Target.Nodes[0].Down)" "$n0 False"
+$j = Send-Two $two 'auto' { param($j) while ($p1.Images.Count -lt 50 -and $j.Running) { Start-Sleep -Milliseconds 1 }; $p1.Down() } 4; Is 'one server dies: all arrive' "$total $($j.Failed)" "$n0 0"; Is 'it is noticed' (@(Logs $j | Where-Object { $_ -like '*stopped answering*' }).Count) 1; Is 'it is marked' $j.Target.Nodes[0].Down $true; $p1.Up()
+$j = Send-Two $two 'reserve' { param($j) while ($p1.Images.Count -lt 50 -and $j.Running) { Start-Sleep -Milliseconds 1 }; $p1.Down() } 4; Is 'reserve takes over' "$total $($p2.Images.Count -gt 0)" "$n0 True"; $p1.Up()
+$j = Send-Two $two 'auto' { param($j) while ($p1.Images.Count -lt 20 -and $j.Running) { Start-Sleep -Milliseconds 1 }; $p1.Down(); while (-not $j.Target.Nodes[0].Down -and $j.Running) { Start-Sleep -Milliseconds 5 }; $p1.Up(); $j.Target.Nodes[0].RetryAt = [DateTime]::MinValue } 2; Is 'comes back' "$total $($j.Target.Nodes[0].Down)" "$n0 False"
 $p1.DelayMs = 0; $p2.DelayMs = 0; $j = Send-Two @(@($Port, 50, 100, 0), @(($Port + 1), 50, 200, 0)) 'auto'; $sec = $clock.Elapsed.TotalSeconds; Is 'speed limit' ($p1.Images.Count -le 100 * $sec + 30 -and $p2.Images.Count -le 200 * $sec + 60 -and $p1.Images.Count -gt 100 -and $p2.Images.Count -gt 100) $true; Is 'limit: all arrive' $total $n0
 $j = Send-Two @(@($Port, 50, 0, 0.0005), @(($Port + 1), 50, 0, 0)) 'auto'; Is 'data limit' ($p1.Bytes -ge 0 -and $j.Target.Nodes[0].DayBytes -lt 1e6) $true; Is 'data limit: all arrive' $total $n0
 $p1.FailEvery = 7; $p2.FailEvery = 7; $j = Send-Two $two 'auto'; Is 'refused images are tried again' "$total $($j.Failed)" "$n0 0"; $p1.FailEvery = 0; $p2.FailEvery = 0

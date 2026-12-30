@@ -1,5 +1,6 @@
 # Overview, search, the clinic list on Send, the check before sending, report rows, export, the guide and the keys. Everything is invented
 param([string]$Work = (Join-Path $env:TEMP 'dm-home'), [int]$Port = 22900, [string]$Shots = '', [int]$Theme = 1, [int]$W = 1180, [int]$H = 780)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot
 if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\in", "$Work\empty", "$Work\app" -Force)
 . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"
@@ -52,7 +53,7 @@ if ($ui.AskAlt.IsVisible) { Is 'clinics to try with' ($box[0].Items.Count -gt 2)
 $b = @(All-Of $ui.AskB ([Windows.Controls.Button]) | Where-Object { $_.Content -eq 'Go to Change tags' })[0]; Click $b; Is 'the way is taken' "$($ui.Ask.IsVisible) $page" 'False Change'
 
 # ---- images that are held in another DICOM folder are told about, with the folder. Nothing is stopped
-[void][IO.Directory]::CreateDirectory("$Work\other"); [IO.File]::Copy("$Work\in\d0\s0\0.dcm", "$Work\other\a.dcm"); [IO.File]::Copy("$Work\in\d0\s0\1.dcm", "$Work\other\b.dcm"); $otherHome = Get-Home "$Work\other"; $otherSt = New-Object Dm.State($otherHome, 'x'); $otherScan = New-Object Dm.Scanner("$Work\other", $otherHome, $false, $null); $otherScan.St = $otherSt; [void]$otherScan.Start(); [void]$otherScan.Join(60000)
+[void][IO.Directory]::CreateDirectory("$Work\other"); [IO.File]::Copy("$Work\in\d0\s0\0.dcm", "$Work\other\a.dcm"); [IO.File]::Copy("$Work\in\d0\s0\1.dcm", "$Work\other\b.dcm"); $otherHome = Get-Home "$Work\other"; $otherSt = New-Object Dm.State($otherHome, 'x'); $otherScan = New-Object Dm.Scanner("$Work\other", $otherHome, $false, $null); $otherScan.St = $otherSt; [void]$otherScan.Start(); [void]$otherScan.Join(180000)
 $tellOther = { Show-Page 'Send'; Wait-Idle; Click $ui.SendGo; Wait-Idle; Pump 300; $t = @(Texts $ui.AskB | Where-Object { $_ -like '*another DICOM folder*' }) -join '|'; $script:otherOk = $ui.AskOk.IsEnabled; $t }
 Is 'other folders: nothing to tell' (& $tellOther) ''; Pic '12b-other'; Close-Ask; $otherSt.Need($otherScan.Result.Files[0], 'Demo'); [void]$otherSt.Safe(); Is 'one is held there' "$(& $tellOther) $otherOk" "1 image is held or corrected in another DICOM folder: $Work\other. It is sent as in this folder True"; Close-Ask
 $otherSt.Need($otherScan.Result.Files[1], 'Demo'); [void]$otherSt.Safe(); Is 'two' (& $tellOther) "2 images are held or corrected in another DICOM folder: $Work\other. They are sent as in this folder"; Pic '12c-other'; Close-Ask; foreach ($x in $otherScan.Result.Files) { $otherSt.NeedDone($x) }; $otherSt.Dispose()

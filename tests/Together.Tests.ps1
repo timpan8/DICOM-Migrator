@@ -1,6 +1,7 @@
 # One image can be repaired, have the same ID as another one, and be anonymised. The file that is sent: the original, or its repaired file, or a copy of that with a new ID, and last the corrected copy of it.
 # Whatever comes last decides, and what is held by one part is never let through by another. Works in Windows PowerShell 5.1 and PowerShell 7
 param([string]$Work = (Join-Path $env:TEMP 'dm-together'), [int]$Port = 22460)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; . "$PSScriptRoot\RepairLoad.ps1"; $good = 0; $bad = 0; $nr = 0; $hd = New-Object Dm.Head; $none = New-Object 'Collections.Generic.Dictionary[string,string]'; $l1 = [Text.Encoding]::GetEncoding(28591)
 function Is($n, $g, $w) { if ("$g" -ceq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'. Line $((Get-PSCallStack)[1].ScriptLineNumber)" -ForegroundColor Red } }
 if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory $Work); $pacs = New-Object Dm.TestPacs $Port

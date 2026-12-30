@@ -1,6 +1,7 @@
 # Measures the page Clinics with thousands of invented names, and saves pictures of it in light and dark, small and large
 #   powershell -Sta -ExecutionPolicy Bypass -File tests\Clinics.Measure.ps1 -Work C:\Temp\dm-clinics-many -Names 5000
 param([string]$Work = (Join-Path $env:TEMP 'dm-clinics-many'), [int]$Names = 5000)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot
 if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; foreach ($d in 'pic', 'in', 'app', 'work', 'got') { [void][IO.Directory]::CreateDirectory("$Work\$d") }
 . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"; . "$PSScriptRoot\SetTools.ps1"

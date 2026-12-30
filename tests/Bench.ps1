@@ -2,6 +2,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/Bench.ps1 -What scan,send -Work D:\bench
 # scan, edit, sort, delete, send, latency: real files.  big: a catalogue in memory with -Big images, no files.
 param([string[]]$What = @('scan', 'edit', 'sort', 'send', 'latency', 'delete', 'big'), [Parameter(Mandatory = $true)][string]$Work, [int]$Files = 40000, [int]$Bytes = 60000, [int]$Big = 5000000, [int]$Port = 21071, [int]$Threads = 0)
+. "$PSScriptRoot\Own.ps1"
 $ErrorActionPreference = 'Stop'; $What = @($What -split ','); . "$PSScriptRoot\Load.ps1"; [Dm.Speed]::Files = $Threads
 $mx = New-Object Threading.Mutex($false, 'Local\dm-bench'); try { [void]$mx.WaitOne() } catch [Threading.AbandonedMutexException] { }
 $inv = [Globalization.CultureInfo]::InvariantCulture; $me = [Diagnostics.Process]::GetCurrentProcess()

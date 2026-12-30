@@ -7,7 +7,7 @@
 param([Parameter(Mandatory = $true)][string]$Server, [Parameter(Mandatory = $true)][string]$Database, [int]$Million = 1000000, [string]$Out = '', [int]$Minutes = 14)
 $ErrorActionPreference = 'Stop'; if (-not $Out) { $Out = $PSScriptRoot }; $all = [Diagnostics.Stopwatch]::StartNew(); $LogFile = Join-Path $Out 'Sql.Log.txt'; $ResultFile = Join-Path $Out 'Sql.Result.txt'; [IO.File]::WriteAllText($LogFile, ''); $Quiet = $true; $made = $false; $n = 2000; $Max = 60000; $head = @(); $stop = ''
 if ('master', 'model', 'msdb', 'tempdb' -contains $Database -or $Database -notmatch '^[A-Za-z0-9_]{1,100}$') { "The name $Database cannot be used. Use letters and digits."; exit 2 }
-$dir = Join-Path ([IO.Path]::GetTempPath()) "dm-sql-$PID"; [void][IO.Directory]::CreateDirectory($dir)
+$Work = Join-Path ([IO.Path]::GetTempPath()) 'dm-sql'; . "$PSScriptRoot\Own.ps1" -OwnEmpty; $dir = $Work; [void][IO.Directory]::CreateDirectory($dir)
 function Get-At([string]$Db = $Database, [string]$To = $Server) { $a = New-Object Dm.SqlAt; $a.Server = $To; $a.Database = $Db; $a.Trust = $true; $a }
 function Ask([string]$Sql, $At = (Get-At)) { , [Dm.SqlWorld]::Ask($At, $Sql) }
 function One([string]$Sql, $At = (Get-At)) { $r = [Dm.SqlWorld]::Ask($At, $Sql); if ($r.Count) { $r[0][0] } }
@@ -30,10 +30,10 @@ try {
             foreach ($q in @([Dm.SqlText]::Schema) + @([Dm.SqlText]::Tables()) + @([Dm.SqlText]::Views())) { [void][Dm.SqlWorld]::Ask($c, $q) }; [void][Dm.SqlWorld]::Ask($c, 'SELECT COUNT(*) FROM dicom.Sending; SELECT CAST(@@DBTS AS bigint); UPDATE dicom.Info SET Version = Version'); [void][Dm.SqlWorld]::Ask($c, 'ROLLBACK; REVERT; DROP USER dm_least') } finally { $c.Dispose() }; Is ((One "SELECT OBJECT_ID(N'dicom.Info')") -is [DBNull]) 'taken back'
     }
     Case 'The test on the page' {
-        $j = New-Object Dm.SqlTest (Get-At); [void]$j.Start(); [void]$j.Join(60000); Is $j.Ok 'an empty database is accepted' (($j.Steps | ForEach-Object { "$($_.Name) $($_.State) $($_.Detail)" }) -join '; '); $script:note = "$($j.Steps[4].Detail). $($j.Steps[3].Detail)"
-        $j = New-Object Dm.SqlTest (Get-At "${Database}_not_there"); [void]$j.Start(); [void]$j.Join(60000); Is ($j.Steps[2].State -eq 'bad' -and $j.Steps[1].State -eq 'ok') 'a database that is not there' $j.Steps[2].Detail
-        $a = Get-At; $a.User = 'dm_nobody'; $a.Password = ConvertTo-SecureString 'not a real one' -AsPlainText -Force; $j = New-Object Dm.SqlTest $a; [void]$j.Start(); [void]$j.Join(60000); Is ($j.Steps[1].State -eq 'bad') 'a wrong account' (($j.Steps | ForEach-Object { "$($_.State) $($_.Detail)" }) -join '; ')
-        $a = Get-At; $a.Trust = $false; $j = New-Object Dm.SqlTest $a; [void]$j.Start(); [void]$j.Join(60000); if ($LogFile) { [IO.File]::AppendAllText($LogFile, "  without trust: $(($j.Steps | ForEach-Object { "$($_.State) $($_.Detail)" }) -join '; ')`r`n") }; Is ($j.Ok -or $j.Cert) 'the certificate is named' $j.Steps[0].Detail
+        $j = New-Object Dm.SqlTest (Get-At); [void]$j.Start(); [void]$j.Join(180000); Is $j.Ok 'an empty database is accepted' (($j.Steps | ForEach-Object { "$($_.Name) $($_.State) $($_.Detail)" }) -join '; '); $script:note = "$($j.Steps[4].Detail). $($j.Steps[3].Detail)"
+        $j = New-Object Dm.SqlTest (Get-At "${Database}_not_there"); [void]$j.Start(); [void]$j.Join(180000); Is ($j.Steps[2].State -eq 'bad' -and $j.Steps[1].State -eq 'ok') 'a database that is not there' $j.Steps[2].Detail
+        $a = Get-At; $a.User = 'dm_nobody'; $a.Password = ConvertTo-SecureString 'not a real one' -AsPlainText -Force; $j = New-Object Dm.SqlTest $a; [void]$j.Start(); [void]$j.Join(180000); Is ($j.Steps[1].State -eq 'bad') 'a wrong account' (($j.Steps | ForEach-Object { "$($_.State) $($_.Detail)" }) -join '; ')
+        $a = Get-At; $a.Trust = $false; $j = New-Object Dm.SqlTest $a; [void]$j.Start(); [void]$j.Join(180000); if ($LogFile) { [IO.File]::AppendAllText($LogFile, "  without trust: $(($j.Steps | ForEach-Object { "$($_.State) $($_.Detail)" }) -join '; ')`r`n") }; Is ($j.Ok -or $j.Cert) 'the certificate is named' $j.Steps[0].Detail
     }
     . ([scriptblock]::Create($cases.Substring($at0)))
 

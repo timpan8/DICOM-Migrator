@@ -1,6 +1,7 @@
 # Several jobs send to the same PACS, and the user's limit gives fewer places than there are jobs. The real Auto send and the real PACS to PACS, against PACS in this process on 127.0.0.1
 #   powershell -File tests\Turns.Tests.ps1 [-Only 'slow*']
 param([string]$Work = (Join-Path $env:TEMP "dm-turns-$PID"), [int]$Port = 23180, [string]$Only = '*', [switch]$Show)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 . "$PSScriptRoot\AutoTools.ps1"
 $hooks::Give = 600000; $seats = [Dm.Seats]; $at = "127.0.0.1"; $script:lanes = @(); $script:made = @{}
 $trace = New-Object 'Collections.Concurrent.ConcurrentQueue[string]'

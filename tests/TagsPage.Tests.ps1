@@ -1,5 +1,6 @@
 # The pages Change tags and Verify in the real window, with pictures
 param([string]$Work = (Join-Path $env:TEMP 'dm-tagspage'), [int]$Port = 22830, [int]$Theme = 1, [string]$Sizes = '1024x700,1440x900', [int]$Names = 300)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\in", "$Work\app" -Force)
 . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"; . "$PSScriptRoot\SetTools.ps1"
 $u = ($EngineSource -split 'namespace Dm')[0]; $dll = (Get-ChildItem "$Work\app\engine\*-$($PSVersionTable.PSVersion.Major).dll")[0].FullName; $cs = $u + [IO.File]::ReadAllText("$PSScriptRoot\Gen.cs") + "`n" + ([IO.File]::ReadAllText("$PSScriptRoot\TestPacs.cs") -replace "(?m)^\s*public static void Fake.*$", "")

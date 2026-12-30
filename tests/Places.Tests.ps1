@@ -1,6 +1,7 @@
 # Attacks the likeness of clinic names with Swedish places that look alike. What is ticked from the beginning must be the same name in another writing: no two places may ever be ticked as one
 #   powershell -ExecutionPolicy Bypass -File tests\Places.Tests.ps1 -Work C:\Temp\dm-places
 param([string]$Work = (Join-Path $env:TEMP 'dm-places'))
+. "$PSScriptRoot\Own.ps1"
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; [void][IO.Directory]::CreateDirectory("$Work\app"); . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"
 $bad = 0; $good = 0; function Is($n, $g, $w) { if ("$g" -ceq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'" -ForegroundColor Red } }
 # 1, 2 and 3 stand for a with a ring, a with dots and o with dots

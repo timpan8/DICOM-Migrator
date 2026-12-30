@@ -1,6 +1,7 @@
 # PACS connection test against invented servers on this computer. Every ending in the spec is produced, or judged from facts when it needs a real network
 # -Window: the page in the built program instead, with pictures in -Work
 param([int]$Port = 21900, [switch]$Show, [switch]$Window, [string]$Work = (Join-Path $env:TEMP 'dm-trouble'))
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'
 $fake = @"
 using System; using System.IO; using System.Net; using System.Net.Sockets; using System.Threading;

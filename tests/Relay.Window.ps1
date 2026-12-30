@@ -1,5 +1,6 @@
 # The page "PACS to PACS" in the real window, against two invented PACS in this process.  powershell -File tests\Relay.Window.ps1 [-Port 23150] [-Show] [-Hold]. The window never takes the focus
 param([int]$Port = 23150, [string]$Work = (Join-Path $PSScriptRoot '..\work-rw'), [switch]$Show)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $Work = [IO.Path]::GetFullPath($Work); if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; foreach ($d in 'app', 'work', 'in', 'files') { [void][IO.Directory]::CreateDirectory("$Work\$d") }; $pics = [IO.Path]::GetFullPath("$PSScriptRoot\..\shots"); [void][IO.Directory]::CreateDirectory($pics); $good = 0; $bad = 0
 $n = { param($p) @(@{ host = '127.0.0.1'; port = "$p"; share = '50' }) }
 [IO.File]::WriteAllText("$Work\app\settings.json", (@{ theme = 1; mode = 'hybrid'; dicom = "$Work\in"; work = "$Work\work"; ae = 'MIGRATOR'; rae = 'NEW'; target = 'pacs'; nodes = (& $n ($Port + 1)); timeout = 5; servers = @(@{ id = 'pacs'; name = 'New PACS'; ae = 'MIGRATOR'; rae = 'NEW'; nodes = (& $n ($Port + 1)); aes = @("Demo Vet`tNEW") }, @{ id = 'pacs-0011aabb'; name = 'Old PACS'; ae = 'MIGRATOR'; rae = 'OLD'; nodes = (& $n $Port) }) } | ConvertTo-Json -Depth 8))

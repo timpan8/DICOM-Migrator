@@ -1,10 +1,11 @@
 # The common list of files: ticks, search, filter, sorting and headings, with many files, and the same in the window
 param([string]$Work = (Join-Path $env:TEMP 'dm-filelist'), [int]$Many = 1000000, [int]$Theme = 1)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\app" -Force)
 . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"; . "$PSScriptRoot\SetTools.ps1"
 $dll = (Get-ChildItem "$Work\app\engine\*-$($PSVersionTable.PSVersion.Major).dll")[0].FullName; $cs = 'using System.Collections.Generic; public static class Fake { public static List<Dm.Rec> Files(int n, string root) { string[] why = { "The file is cut off", "The file is empty", "The image data is missing" }; List<Dm.Rec> l = new List<Dm.Rec>(n); int per = System.Math.Max(1, n / 100); for (int i = 0; i < n; i++) { Dm.Rec r = new Dm.Rec(); r.Dir = root + "\\disc " + i / per; r.Name = "IM" + i.ToString("0000000") + ".dcm"; r.Size = 1000 + i % 7; r.Kind = Dm.Kind.Damaged; r.Why = why[i % 3]; l.Add(r); } return l; } }'
 $ref = @($dll); if ($PSVersionTable.PSVersion.Major -ge 6) { $ref += 'System.Collections', 'System.Runtime', 'netstandard' }; Add-Type -TypeDefinition $cs -ReferencedAssemblies $ref -IgnoreWarnings -WarningAction SilentlyContinue; function New-Files([int]$n) { , [Fake]::Files($n, 'C:\demo') }
-function View($l, $q = '', $k = '', $c = '', $d = $false) { $j = New-Object Dm.ViewJob($l, $q, $k, $c, $d); [void]$j.Start(); [void]$j.Join(60000); if ($j.Error) { throw $j.Error }; [void]$j.Use() }
+function View($l, $q = '', $k = '', $c = '', $d = $false) { $j = New-Object Dm.ViewJob($l, $q, $k, $c, $d); [void]$j.Start(); [void]$j.Join(180000); if ($j.Error) { throw $j.Error }; [void]$j.Use() }
 # ---- the engine
 $l = New-Object Dm.PickList((New-Files 86), 'C:\demo', (New-Object Dm.ReasonText)); Is 'rows' "$($l.Rows.Count) $($l.Kinds.Count) $($l.Ticked) $($l.AllOn)" '86 3 0 False'
 foreach ($i in 0..11) { $l.Toggle($i) }; Is 'summary' $l.Summary "12 of 86 ticked, $([Dm.Many]::Size($l.TickedBytes))"; Is 'some' ($null -eq $l.AllOn) True

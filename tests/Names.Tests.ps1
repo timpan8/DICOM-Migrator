@@ -1,5 +1,6 @@
 # Every name in the menu can be read whole, also with a number beside it and with the scroll bar, and the tabs of Settings are on one row.  powershell -File tests\Names.Tests.ps1. Nothing is sent, and the window never takes the focus
 param([string]$Work = (Join-Path $env:TEMP 'dm-names'), [switch]$Show)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $Work = [IO.Path]::GetFullPath($Work); if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; foreach ($d in 'app', 'work', 'in', 'pic') { [void][IO.Directory]::CreateDirectory("$Work\$d") }; $good = 0; $bad = 0
 [IO.File]::WriteAllText("$Work\app\settings.json", (@{ theme = 1; mode = 'hybrid'; dicom = "$Work\in"; work = "$Work\work" } | ConvertTo-Json)); $tw = $Work; . "$PSScriptRoot\..\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"; $Work = $tw
 function Pump([int]$ms) { $e = [DateTime]::Now.AddMilliseconds($ms); $next = [DateTime]::MinValue; do { if ([DateTime]::Now -gt $next) { $next = [DateTime]::Now.AddMilliseconds(200); Invoke-Tick }; $f = New-Object Windows.Threading.DispatcherFrame; [void]$win.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [Action] { $f.Continue = $false }); [Windows.Threading.Dispatcher]::PushFrame($f); Start-Sleep -Milliseconds 15 } while ([DateTime]::Now -lt $e) }

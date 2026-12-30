@@ -1,5 +1,6 @@
 # The two choices under Settings, Program: Start with Windows and Start again after a crash, in the real window. Windows' own Startup folder is never touched. Pictures in -Work\pic
 param([string]$Work = (Join-Path $env:TEMP 'dm-lifepage'))
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; $w0 = $Work; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath "\\?\$Work" -Recurse -Force }; foreach ($d in 'pic', 'dicom', 'work', 'app', 'start') { [void][IO.Directory]::CreateDirectory("$Work\$d") }
 [IO.File]::WriteAllText("$Work\app\settings.json", (@{ mode = 'hybrid'; dicom = "$Work\dicom"; work = "$Work\work" } | ConvertTo-Json))
 [IO.File]::WriteAllText("$Work\app\running.json", '{ "pid": 1, "jobs": { "send": { "paused": false, "failed": false, "many": false, "at": "1,200 of 5,000" }, "clone": { "paused": true, "at": "" } }, "auto": true, "other": "Moving, 40 of 900" }')

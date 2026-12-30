@@ -1,6 +1,7 @@
 # Images with the same ID and different content: every choice must hold when they are sent, compared with the PACS, sorted, scanned again and after a restart.
 # Nothing may be called sent that is not. Works in Windows PowerShell 5.1 and PowerShell 7
 param([string]$Work = (Join-Path $env:TEMP 'dm-sameid'), [int]$Port = 22400)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; . "$PSScriptRoot\Load.ps1"; $good = 0; $bad = 0; $nr = 0
 function Is($n, $g, $w) { if ("$g" -ceq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'. Line $((Get-PSCallStack)[1].ScriptLineNumber)" -ForegroundColor Red } }
 if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory $Work); $pacs = New-Object Dm.TestPacs $Port; $pacs.Hash = $true; $h = New-Object Dm.Head

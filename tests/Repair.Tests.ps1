@@ -1,5 +1,6 @@
 # Repair files: makes an archive with damage of many kinds, repairs it, sends it to the small test PACS and checks every byte. Works in Windows PowerShell 5.1 and PowerShell 7.
 param([string]$Work = (Join-Path $env:TEMP 'dm-repair-test'), [int]$Port = 22510, [string]$Only = '', [string]$Crash = '', [int]$Fuzz = 600)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty -OwnChild:([bool]$Crash)
 $ErrorActionPreference = 'Stop'; . "$PSScriptRoot\RepairLoad.ps1"
 $script:ok = 0; $script:bad = 0; $script:name = ''; $hd = New-Object Dm.Head
 function Is($what, $got, $want) { if ("$got" -ceq "$want") { $script:ok++ } else { $script:bad++; Write-Host "FAIL $script:name, $what`: got '$got', want '$want'" -ForegroundColor Red } }

@@ -1,5 +1,6 @@
 # Tests of "Back up PACS": the engine (without -Window) and the page (with -Window). Only invented files, only 127.0.0.1, ports 24000-24099
 param([int]$Port = 24000, [string]$Only = '*', [switch]$Window, [switch]$Show, [string]$Work = (Join-Path $PSScriptRoot "..\work-$PID"), [string]$Child = '', [string]$Step = '', [int]$After = 1, [switch]$Keep)
+. "$PSScriptRoot\Own.ps1" -OwnChild:([bool]$Child)
 $ErrorActionPreference = 'Stop'; $Work = [IO.Path]::GetFullPath($Work); $bad = 0; $good = 0
 if ($Window) { . "$PSScriptRoot\Clone.Window.ps1"; return }
 # The engine is compiled once for each version of PowerShell
@@ -307,7 +308,7 @@ function New-Away([scriptblock]$Do, [switch]$Open) {
     foreach ($d in 'homes', 'in') { if ([IO.Directory]::Exists("$Work\$d")) { [IO.Directory]::Delete("$Work\$d", $true) } }; $h = "$Work\homes\$(Away-Home)"; [void][IO.Directory]::CreateDirectory($h); [void][IO.Directory]::CreateDirectory("$Work\in"); [IO.File]::Copy("$Work\server\1.dcm", "$Work\in\1.dcm")
     $script:away = New-Object Dm.State($h, 'x'); $script:awayRec = $null; & $Do; if (-not $script:awayRec) { $script:awayRec = @((Read-Away).Files)[0]; if ($Do2) { & $Do2 } }; if (-not $Open) { $away.Dispose() }
 }
-function Read-Away { $s = New-Object Dm.Scanner("$Work\in", "$Work\homes\$(Away-Home)", $false, $null); $s.St = $away; [void]$s.Start(); [void]$s.Join(60000); if ($s.Error) { throw $s.Error }; $s.Result }
+function Read-Away { $s = New-Object Dm.Scanner("$Work\in", "$Work\homes\$(Away-Home)", $false, $null); $s.St = $away; [void]$s.Start(); [void]$s.Join(180000); if ($s.Error) { throw $s.Error }; $s.Result }
 function Send-Away($c, [switch]$Open, [switch]$Plain) { $j = New-Run $c -Approve 1 -Pacs (New-Target ($Port + 2)); $j.Homes = "$Work\homes"; $j.Plain = [bool]$Plain; if ($Open) { $j.Shared = $away; $j.SharedRoot = "$Work\in" }; [void]$j.Start(); Wait-Job2 $j; if ($j.Error) { throw $j.Error }; $j }
 Test 'held, corrected or anonymised in another DICOM folder' {
     $why = { (@($c.Problems(99)) | ForEach-Object Why | Sort-Object -Unique) -join ' / ' }

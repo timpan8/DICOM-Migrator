@@ -1,5 +1,6 @@
 # Finds pages that are cut off or scroll without a reason, in windows of many sizes. Also tests how the size and place of the window are chosen
 param([string]$Work = (Join-Path $env:TEMP 'dm-layout'), [int]$Images = 20000, [string]$Sizes = '1024x700,1180x780,1366x728,1920x1040,2560x1400', [int]$Theme = 1, [double]$Zoom = 1, [switch]$NoShots)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 $ErrorActionPreference = 'Stop'; $here = Split-Path -Parent $PSScriptRoot; if (Test-Path -LiteralPath $Work) { Remove-Item -LiteralPath $Work -Recurse -Force }; [void](New-Item -ItemType Directory "$Work\pic", "$Work\app", "$Work\in", "$Work\work" -Force)
 . "$here\DICOM-Migrator.ps1" -Test -DataDir "$Work\app"
 $bad = 0; $good = 0; function Is($n, $g, $w) { if ("$g" -eq "$w") { $script:good++ } else { $script:bad++; Write-Host "FAIL $n`: got '$g', want '$w'" -ForegroundColor Red } }

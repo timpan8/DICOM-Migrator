@@ -1,5 +1,6 @@
 # An archive is handled only when all of it could be read. Images are known by their content, not by their names, and remarks from the PACS are shown
 param([string]$Work = (Join-Path $env:TEMP 'dm-auto-archives'), [int]$Port = 23270)
+. "$PSScriptRoot\Own.ps1" -OwnEmpty
 . "$PSScriptRoot\AutoTools.ps1"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $text = [Text.Encoding]::ASCII.GetBytes('This is a note, not an image')
