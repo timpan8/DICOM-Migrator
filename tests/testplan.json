@@ -1,0 +1,66 @@
+{
+  "name": "DICOM-Migrator",
+  "about": "Groups for the test runner. with: tests that run again when this one failed. lock: one with the lock * runs alone, last. skip: why it is left out. split: a long test in pieces that run side by side. Ports and folders that no other test has come from Own.ps1.",
+  "shells": ["5", "7"],
+  "parallel": 6,
+  "groups": [
+    { "name": "Motor", "tests": [
+      { "name": "Engine" },
+      { "name": "Scan" },
+      { "name": "Files" },
+      { "name": "FileList" },
+      { "name": "SameId" },
+      { "name": "Statics" },
+      { "name": "Start" },
+      { "name": "Tools" },
+      { "name": "Together" },
+      { "name": "Own" }
+    ] },
+    { "name": "Databas", "tests": [
+      { "name": "Sql", "with": ["SqlHolds", "SqlNews", "SqlOffline"], "skip": "behöver en SQL-server, körs för hand med -Server och -Database" },
+      { "name": "SqlText" },
+      { "name": "SqlBuiltIn" },
+      { "name": "SqlHolds" },
+      { "name": "SqlNews" },
+      { "name": "SqlOffline" },
+      { "name": "SqlWindow" }
+    ] },
+    { "name": "Sidor och fönster", "tests": [
+      { "name": "Window", "with": ["WindowScale", "Layout"], "lock": "*" },
+      { "name": "WindowScale" },
+      { "name": "Layout" },
+      { "name": "Home", "with": ["HomeHolds"] },
+      { "name": "HomeHolds" },
+      { "name": "Sort", "with": ["SortPage"] },
+      { "name": "SortPage" },
+      { "name": "Tags", "with": ["TagsPage"] },
+      { "name": "TagsPage" },
+      { "name": "Anonymise" },
+      { "name": "Convert", "with": ["ConvertPage"] },
+      { "name": "ConvertPage" },
+      { "name": "Repair", "with": ["RepairPage"] },
+      { "name": "RepairPage" },
+      { "name": "Report", "with": ["ReportPage"] },
+      { "name": "ReportPage" },
+      { "name": "Problems" },
+      { "name": "Interrupt" },
+      { "name": "Settings" },
+      { "name": "Clinics", "lock": "*" }
+    ] },
+    { "name": "Sändning", "tests": [
+      { "name": "Send", "with": ["Team", "Shared"] },
+      { "name": "Team", "with": ["TeamWindow"], "split": {"find": "(?m)^\\s*Part '(\\w+)'", "args": {"Only": "{parts}", "Port": "{port}"}, "port": 21700, "step": 100, "into": [{"name": "dator dör", "parts": ["unsure"]},{"name": "anonymisering och mapp borta", "parts": ["anonymise", "posted"]},{"name": "stopp", "parts": ["stop"]},{"name": "stora och nekade", "parts": ["large", "refused"]},{"name": "avbrott", "parts": ["needs", "mainkill", "folder", "asleep", "frozen"]},{"name": "vardag", "parts": ["alone", "basic", "back", "killed", "restarted", "hostile", "changed"]},{"name": "versioner och sökvägar", "parts": ["otherpacs", "version", "paths", "nofiles", "run", "sums", "clash"]},{"name": "gränser och fart", "parts": ["limits", "gain"], "lock": "*"}]} },
+      { "name": "TeamWindow" },
+      { "name": "Shared" },
+      { "name": "Follow", "with": ["FollowWindow"] },
+      { "name": "FollowWindow" },
+      { "name": "Trouble" },
+      { "name": "Places" },
+      { "name": "Clone" },
+      { "name": "Both", "lock": "*" },
+      { "name": "AutoPage", "lock": "*" },
+      { "name": "Turns" },
+      { "name": "TestButton" }
+    ] }
+  ]
+}
